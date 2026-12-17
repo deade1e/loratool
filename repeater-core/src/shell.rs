@@ -13,6 +13,8 @@
 //! set txpre 32 / rxpre 32  preamble symbols
 //! set power 22             dBm, -9..22
 //! set beacon 1800          seconds between beacons, 0 = off
+//! preset                   list named presets (MeshCore, Meshtastic)
+//! preset mc-eu-uk-narrow   apply one (not saved)
 //! defaults                 back to built-in defaults (not saved)
 //! save                     store current settings in flash
 //! reboot                   restart
@@ -21,6 +23,7 @@
 //!
 //! `set` and `defaults` apply immediately; they survive a reboot only after `save`.
 
+use crate::presets;
 use crate::settings::{self, BANDWIDTHS_HZ, Settings};
 use core::fmt::Write;
 
@@ -46,6 +49,8 @@ commands:
   set txpre <n> / rxpre <n>  preamble symbols
   set power <dBm>          -9..22
   set beacon <s>           seconds between beacons, 0 = off
+  preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
+  preset <name>            apply a preset (not saved)
   defaults                 built-in defaults (not saved)
   save                     store settings in flash
   reboot
@@ -80,6 +85,51 @@ pub fn handle(line: &str, out: &mut impl Write) -> Action {
                 }
             }
         }
+        "preset" | "presets" => match words.next() {
+            None | Some("list") => {
+                for p in presets::PRESETS {
+                    let khz = p.frequency_hz / 1000;
+                    let _ = writeln!(
+                        out,
+                        "  {:<28} {}.{:03} MHz bw={} sf={} cr=4/{} sync=0x{:02x}  {}",
+                        p.name,
+                        khz / 1000,
+                        khz % 1000,
+                        BwKhz(p.bandwidth_hz),
+                        p.sf,
+                        p.cr,
+                        p.sync_word,
+                        p.label
+                    );
+                }
+                let _ = out.write_str("apply with: preset <name>");
+            }
+            Some(name) => match presets::find(name) {
+                Some(p) => {
+                    let s = Settings {
+                        frequency_hz: p.frequency_hz,
+                        bandwidth_hz: p.bandwidth_hz,
+                        sf: p.sf,
+                        cr: p.cr,
+                        sync_word: p.sync_word,
+                        tx_preamble: p.preamble,
+                        rx_preamble: p.preamble,
+                        ..settings::get()
+                    };
+                    match settings::set(s) {
+                        Ok(()) => {
+                            let _ = write!(out, "ok, {} (applied, not saved): {}", p.label, s);
+                        }
+                        Err(e) => {
+                            let _ = write!(out, "error: {}", e);
+                        }
+                    }
+                }
+                None => {
+                    let _ = write!(out, "unknown preset '{}', type 'preset' for the list", name);
+                }
+            },
+        },
         "defaults" => {
             let _ = settings::set(Settings::DEFAULT);
             let _ = write!(out, "ok (applied, not saved): {}", Settings::DEFAULT);
@@ -92,6 +142,20 @@ pub fn handle(line: &str, out: &mut impl Write) -> Action {
         }
     }
     Action::None
+}
+
+/// Bandwidth in kHz without floats: 62500 -> "62.5", 125000 -> "125".
+struct BwKhz(u32);
+
+impl core::fmt::Display for BwKhz {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let (k, r) = (self.0 / 1000, self.0 % 1000);
+        match r {
+            0 => write!(f, "{}", k),
+            _ if r % 100 == 0 => write!(f, "{}.{}", k, r / 100),
+            _ => write!(f, "{}.{:02}", k, r / 10),
+        }
+    }
 }
 
 fn apply_set(key: &str, val: &str) -> Result<Settings, &'static str> {

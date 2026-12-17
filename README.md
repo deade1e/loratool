@@ -157,6 +157,8 @@ saved to flash
 | `set txpre <n>` / `set rxpre <n>` | preamble symbols |
 | `set power <dBm>` | -9..22 |
 | `set beacon <s>` | seconds between status beacons, `0` = off |
+| `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
+| `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
 | `defaults` | built-in defaults (not saved) |
 | `save` | store in flash (page `0xF3000`, just below the bootloader) |
 | `reboot` | restart |

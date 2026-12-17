@@ -88,7 +88,8 @@ async fn shell_write(text: &str) {
 
 /// Run one command line and carry out the resulting action.
 async fn run_command(line: &str, nvmc: &mut Nvmc<'static>) {
-    let mut out: heapless::String<1024> = heapless::String::new();
+    // Big enough for the `preset` list (~45 lines).
+    let mut out: heapless::String<4096> = heapless::String::new();
     let action = shell::handle(line, &mut out);
     shell_write(&out).await;
     match action {

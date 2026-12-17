@@ -30,6 +30,7 @@
 
 pub mod beacon;
 pub mod config;
+pub mod presets;
 mod repeater;
 pub mod settings;
 pub mod shell;
