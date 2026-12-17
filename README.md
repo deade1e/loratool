@@ -39,7 +39,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 | | |
 |---|---|
-| **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Any node running this firmware logs beacons it hears, decoded. |
+| **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Receivers log it as a `FRAME` line; decoding it is the client's job. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
@@ -206,10 +206,9 @@ saved to flash
 | `set repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
 | `set duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `set presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
-| `set sniff <on\|off>` | also log every received payload as a hex dump (offset, hex, ASCII). Session only: off after every boot, never saved |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
-| `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to ~90 characters from the shell); loratool nodes that hear it log `TEXT from <id>: <text>` |
+| `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to ~90 characters from the shell); receivers log it as a `FRAME` line, a client shows the text |
 | `clear` | unset everything, radio off (`save` then erases the stored settings) |
 | `save` | store in flash (page `0xF3000`, just below the bootloader) |
 | `reboot` | restart |
@@ -222,11 +221,20 @@ picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 ```
 
 ```
-[       2.012] loratool v0.2.0 (Faketec v4, ProMicro nRF52840 + HT-RA62 (TCXO))
-[      96.905] RX #1 len=12 rssi=-15 snr=12 hash=c7953709 QUEUED (q=1)
-[      97.286] TX #1 len=12 hash=c7953709 275ms (q=0)
-[    1812.749] BEACON heard: id=37882e6f fw=0.2.0 up=1862s bat=3128mV temp=24.50C rx=8 tx=7 dup=4 ...
+[      13.390] FRAME rssi=0 snr=10.5 len=12 hash=c7953709 action=queued data=2600ef18246b000000000088
+[      14.502] TX #1 len=12 hash=c7953709 258ms (q=0) airtime this hour 0.2s
+[      25.139] FRAME_ERR crc
 ```
+
+Every received frame is one machine-readable line; decoding protocols (MeshCore,
+Meshtastic, the `LRB` beacon, `LRT` text) is left to a client on the PC:
+
+`[uptime] FRAME rssi=<dBm> snr=<dB> len=<bytes> hash=<hex> action=<action> data=<hex>`
+
+- `action`: `queued` (will be repeated), `heard` (repeat off), `dup` (seen in the last
+  60 s), `queue-full`, `low-battery` (shutting down)
+- `rssi` / `snr` in 0.25 steps; `hash` is the FNV-1a of the payload used for duplicates
+- `FRAME_ERR crc` / `FRAME_ERR header`: a frame failed its check (no bytes available)
 
 ## Status beacon format
 

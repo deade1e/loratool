@@ -20,7 +20,6 @@
 //! set beacon 1800          seconds between beacons, 0 = off
 //! set repeat on|off        retransmit received frames (default off)
 //! set duty 10              max % of each hour transmitting, off = no limit
-//! set sniff on|off         hex dump of every received frame (session only)
 //! set presetduty on|off    `preset` also sets the band's duty limit (default on)
 //! send <text>              transmit a text message (see `text.rs`)
 //! preset                   list named presets (MeshCore, Meshtastic)
@@ -202,7 +201,6 @@ commands:
   set repeat <on|off>      repeat received frames (off = listen/log only)
   set duty <percent|off>   max share of each hour transmitting (EU 869.4-869.65: 10)
   set presetduty <on|off>  'preset' also sets the band's duty limit (default on)
-  set sniff <on|off>       hex dump every received frame (session only, never saved)
   send <text>              transmit a text message, shown by loratool nodes that hear it
   preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
   preset <name>            apply a preset (not saved)
@@ -358,7 +356,6 @@ fn apply_set(key: &str, val: &str) -> Result<Settings, &'static str> {
         "power" => s.tx_power_dbm = val.parse().map_err(|_| "bad power")?,
         "beacon" => s.beacon_interval_s = val.parse().map_err(|_| "bad interval")?,
         "repeat" | "repeater" => s.repeat = parse_on_off(val)?,
-        "sniff" | "sniffer" => s.sniff = parse_on_off(val)?,
         "presetduty" => s.preset_duty = parse_on_off(val)?,
         "duty" | "dutycycle" => {
             s.duty_percent = match val.trim_end_matches('%') {

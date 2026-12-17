@@ -44,10 +44,6 @@ pub struct Settings {
     pub duty_percent: u8,
     /// `preset` also sets `duty_percent` to the preset band's limit.
     pub preset_duty: bool,
-    /// Log the payload of every received frame as a hex dump. Session-only:
-    /// never stored, so every boot starts with it off (the dump only goes to
-    /// the USB log, useful only while someone is watching).
-    pub sniff: bool,
 }
 
 impl Settings {
@@ -65,7 +61,6 @@ impl Settings {
         repeat: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
         preset_duty: true,
-        sniff: false,
     };
 
     /// Reject anything the radio can't do, so a typo can't leave it in an
@@ -221,7 +216,7 @@ impl Settings {
         b[25] = self.duty_percent;
         // Stored inverted so 0 (the old reserved value) means "on", the default.
         b[26] = !self.preset_duty as u8;
-        // b[27] reserved (0); `sniff` is deliberately not stored.
+        // b[27] reserved (0)
         let sum = crate::hash(&b[..28]);
         b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
@@ -251,7 +246,6 @@ impl Settings {
             repeat: b[24] != 0,
             duty_percent: b[25],
             preset_duty: b[26] == 0,
-            sniff: false,
         };
         (s.validate().is_ok() && s.is_complete()).then_some(s)
     }
@@ -293,7 +287,7 @@ impl core::fmt::Display for Settings {
             0 => write!(f, "off")?,
             p => write!(f, "{}%", p)?,
         }
-        write!(f, " presetduty={} sniff={}", onoff(self.preset_duty), onoff(self.sniff))
+        write!(f, " presetduty={}", onoff(self.preset_duty))
     }
 }
 
@@ -361,12 +355,10 @@ mod tests {
             tx_power_dbm: -3,
             duty_percent: 1,
             preset_duty: false,
-            sniff: true,
             ..EU_NARROW
         };
         let b = s.to_bytes();
-        // Everything round-trips except `sniff`, which is session-only.
-        assert_eq!(Settings::from_bytes(&b), Some(Settings { sniff: false, ..s }));
+        assert_eq!(Settings::from_bytes(&b), Some(s));
         // Incomplete settings are never loaded.
         assert_eq!(Settings::from_bytes(&Settings::UNCONFIGURED.to_bytes()), None);
         assert_eq!(Settings::from_bytes(&[0xFF; 28]), None); // erased flash

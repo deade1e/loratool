@@ -1,8 +1,8 @@
 //! The node: the main loop that owns the radio and the board and runs the
 //! features on top of them.
 //!
-//! - always: listen and log every frame, decode status beacons heard
-//! - `sniff on`: also hex dump every received payload
+//! - always: listen and log every frame as a machine-readable `FRAME` line
+//!   (see `log_frame`); decoding protocols is a job for the client
 //! - `repeat on`: forward frames ([`crate::repeater`])
 //! - `beacon <s>`: send our own status beacon ([`crate::beacon`])
 //! - low-battery cutoff ([`crate::battery`])
@@ -66,7 +66,6 @@ struct Node {
     /// Frames to transmit: forwarded ones and our beacons.
     queue: Deque<Frame, QUEUE_LEN>,
     rng: Prng,
-    rx_count: u32,
     tx_count: u32,
     /// Counters reported in status beacons.
     stats: Stats,
@@ -91,7 +90,6 @@ impl Node {
         Self {
             queue: Deque::new(),
             rng: Prng(seed | 1), // xorshift must never be seeded with 0
-            rx_count: 0,
             tx_count: 0,
             stats: Stats {
                 rx_ok: 0,
@@ -120,56 +118,31 @@ impl Node {
     /// so negative SNR (down to about -10 dB at SF8) is normal for weak links.
     /// The chip reports both in quarter units, hence the `/ 4.0`.
     fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, s: &Settings) {
-        let repeat = s.repeat;
-        self.rx_count += 1;
         self.stats.rx_ok += 1;
         let now = Instant::now();
         let h = hash(buf);
-        let verdict = if self.battery.shutdown_pending {
-            "DROP low-battery"
+        let action = if self.battery.shutdown_pending {
+            "low-battery"
         } else {
-            match self.repeater.on_frame(h, now, repeat, self.queue.is_full()) {
+            match self.repeater.on_frame(h, now, s.repeat, self.queue.is_full()) {
                 Verdict::Duplicate => {
                     self.stats.dup += 1;
-                    "DROP dup"
+                    "dup"
                 }
-                Verdict::Heard => "heard (repeat off)",
+                Verdict::Heard => "heard",
                 Verdict::QueueFull => {
                     self.stats.queue_full += 1;
-                    "DROP queue-full"
+                    "queue-full"
                 }
                 Verdict::Forward => {
                     let mut f = Frame { len: buf.len() as u8, hash: h, data: [0; 255] };
                     f.data[..buf.len()].copy_from_slice(buf);
                     let _ = self.queue.push_back(f);
-                    "QUEUED"
+                    "queued"
                 }
             }
         };
-        info!(
-            "RX #{} len={} rssi={} snr={} hash={:08x} {} (q={})",
-            self.rx_count,
-            buf.len(),
-            rssi_q as f32 / 4.0,
-            snr_q as f32 / 4.0,
-            h,
-            verdict,
-            self.queue.len()
-        );
-        if s.sniff {
-            for (i, chunk) in buf.chunks(16).enumerate() {
-                info!("  {}", hexdump_line(i * 16, chunk));
-            }
-        }
-        // Another node's status beacon or text message: show it decoded
-        // (first copy only).
-        if !verdict.starts_with("DROP") {
-            if let Some(st) = Status::decode(buf) {
-                info!("BEACON heard: {}", st);
-            } else if let Some((id, msg)) = text::decode(buf) {
-                info!("TEXT from {:08x}: {}", id, msg);
-            }
-        }
+        log_frame(buf, rssi_q, snr_q, h, action);
     }
 
     /// Build our own status beacon and queue it, so it goes through the same
@@ -229,32 +202,45 @@ impl Node {
     }
 }
 
-/// One line of a `hexdump -C`-style dump: offset, up to 16 bytes in hex,
-/// then the printable ASCII characters (others shown as '.').
-/// e.g. `0010  4c 52 42 00 02 00 a2 70  e3 3d 3e 00 00 00 a8 10  |LRB....p.=>.....|`
-fn hexdump_line(offset: usize, chunk: &[u8]) -> heapless::String<80> {
+/// One machine-readable line per received frame, for clients on the
+/// console (decoding protocols is their job, not the board's):
+///
+/// `FRAME rssi=<dBm> snr=<dB> len=<bytes> hash=<fnv1a hex> action=<a> data=<hex>`
+///
+/// `action`: `queued` (will be repeated), `heard` (repeat off), `dup`
+/// (seen recently), `queue-full`, `low-battery` (shutting down). RSSI and
+/// SNR come in 0.25 steps. Frames that failed the CRC or header check are
+/// `FRAME_ERR crc` / `FRAME_ERR header` (the chip doesn't hand over their
+/// bytes). The log prefix `[seconds.millis]` is the board's uptime.
+fn log_frame(buf: &[u8], rssi_q: i16, snr_q: i16, h: u32, action: &str) {
     use core::fmt::Write;
-    let mut line = heapless::String::new();
-    let _ = write!(line, "{:04x} ", offset);
-    for i in 0..16 {
-        if i == 8 {
-            let _ = line.push(' ');
-        }
-        match chunk.get(i) {
-            Some(b) => {
-                let _ = write!(line, " {:02x}", b);
-            }
-            None => {
-                let _ = line.push_str("   ");
-            }
+    let mut hex: heapless::String<510> = heapless::String::new();
+    for b in buf {
+        let _ = write!(hex, "{:02x}", b);
+    }
+    info!(
+        "FRAME rssi={} snr={} len={} hash={:08x} action={} data={}",
+        Quarter(rssi_q),
+        Quarter(snr_q),
+        buf.len(),
+        h,
+        action,
+        hex
+    );
+}
+
+/// A value in 0.25 units printed as a decimal without floats: -61 -> "-15.25".
+struct Quarter(i16);
+
+impl core::fmt::Display for Quarter {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let a = self.0.unsigned_abs();
+        match a % 4 {
+            0 => write!(f, "{}{}", sign, a / 4),
+            r => write!(f, "{}{}.{}", sign, a / 4, ["", "25", "5", "75"][r as usize]),
         }
     }
-    let _ = line.push_str("  |");
-    for &b in chunk {
-        let _ = line.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
-    }
-    let _ = line.push('|');
-    line
 }
 
 /// Carry out a request from the shell. `node` is `None` while the radio is
@@ -360,14 +346,13 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                     Err(RadioError::CrcError) => {
                         in_flight_until = None;
                         node.stats.crc_err += 1;
-                        node.rx_count += 1;
-                        info!("RX #{} DROP crc-error", node.rx_count);
+                        info!("FRAME_ERR crc");
                     }
                     // Header corrupted: the chip couldn't even read the length.
                     Err(RadioError::HeaderError) => {
                         in_flight_until = None;
                         node.stats.header_err += 1;
-                        info!("RX DROP header-error");
+                        info!("FRAME_ERR header");
                     }
                     Err(e) => return Err(e),
                 }
@@ -591,13 +576,15 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
 
 #[cfg(test)]
 mod tests {
-    use super::hexdump_line;
+    use super::Quarter;
+    extern crate std;
+    use std::format;
 
     #[test]
-    fn hexdump_format() {
-        let full = hexdump_line(0x10, b"LRB\x00\x02\x00\xa2\x70\xe3\x3d\x3e\x00\x00\x00\xa8\x10");
-        assert_eq!(full.as_str(), "0010  4c 52 42 00 02 00 a2 70  e3 3d 3e 00 00 00 a8 10  |LRB....p.=>.....|");
-        let short = hexdump_line(0x20, b"hi");
-        assert_eq!(short.as_str(), "0020  68 69                                             |hi|");
+    fn quarter_units() {
+        assert_eq!(format!("{}", Quarter(-61)), "-15.25");
+        assert_eq!(format!("{}", Quarter(47)), "11.75");
+        assert_eq!(format!("{}", Quarter(-2)), "-0.5");
+        assert_eq!(format!("{}", Quarter(0)), "0");
     }
 }

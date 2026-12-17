@@ -31,8 +31,8 @@ pub static LOG_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
 
 fn write_line(args: core::fmt::Arguments) {
     // Fixed-capacity string on the stack (no heap in no_std). Lines longer
-    // than 256 bytes are truncated.
-    let mut s: heapless::String<256> = heapless::String::new();
+    // than 640 bytes (a full 255-byte FRAME line is ~580) are truncated.
+    let mut s: heapless::String<640> = heapless::String::new();
     let ms = embassy_time::Instant::now().as_millis();
     let _ = write!(s, "[{:>8}.{:03}] ", ms / 1000, ms % 1000);
     let _ = s.write_fmt(args);

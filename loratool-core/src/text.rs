@@ -1,9 +1,10 @@
 //! Plain text messages: the `send` shell command.
 //!
 //! Frame: magic `b"LRT"` (LoRa Text), sender node id (4 bytes, little
-//! endian), then the message as UTF-8. Any loratool node that hears one logs
-//! `TEXT from <id>: <message>`; repeaters forward it like any other frame.
-//! Other LoRa software just sees an unknown packet.
+//! endian), then the message as UTF-8. Receivers log it as a normal `FRAME`
+//! line; showing it as text is the client's job (`decode` is here for that
+//! and for tests). Repeaters forward it like any other frame; other LoRa
+//! software just sees an unknown packet.
 
 pub const MAGIC: [u8; 3] = *b"LRT";
 const HEADER: usize = 7;
