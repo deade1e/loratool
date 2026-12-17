@@ -1,6 +1,8 @@
-//! Text command shell, transport-independent: the board feeds it one line at
-//! a time (from USB serial, UART, ...) and gets the reply text back, plus an
-//! [`Action`] for things only the board can do (flash, reboot).
+//! Text command shell, transport-independent. The board feeds it the raw
+//! bytes it receives (USB serial, UART, ...) through [`Shell::feed`]; the
+//! shell does the line editing (echo, backspace, Ctrl-C), runs commands, and
+//! calls back into the board through [`Platform`] for output and for what
+//! only the board can do (write flash, reboot, enter the bootloader).
 //!
 //! ```text
 //! help                     this list
@@ -30,13 +32,125 @@
 use crate::presets;
 use crate::settings::{self, BANDWIDTHS_HZ, Settings};
 use core::fmt::Write;
+use core::future::Future;
 
-/// What the board must do after a command.
+/// What the shell needs from the board. Implemented once per board crate.
+pub trait Platform {
+    /// Send text to the user. Line endings are already `\r\n`. May wait
+    /// for room in the output buffer.
+    fn write(&mut self, text: &str) -> impl Future<Output = ()>;
+
+    /// Store complete settings in non-volatile memory, or erase the stored
+    /// settings when `s` is incomplete (the board then boots unconfigured).
+    fn save_settings(&mut self, s: &Settings) -> Result<(), ()>;
+
+    /// Restart the board.
+    fn reboot(&mut self) -> !;
+
+    /// Restart into the board's firmware-update bootloader. Boards without
+    /// one can just reboot.
+    fn enter_bootloader(&mut self) -> !;
+}
+
+/// Line editor + command runner. One per console (e.g. per serial port).
+pub struct Shell {
+    line: heapless::String<96>,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shell {
+    pub const fn new() -> Self {
+        Self { line: heapless::String::new() }
+    }
+
+    /// Process received bytes: echo printable characters, handle backspace
+    /// and Ctrl-C/Ctrl-U, and run the line on Enter.
+    pub async fn feed<P: Platform>(&mut self, bytes: &[u8], p: &mut P) {
+        for &c in bytes {
+            match c {
+                b'\r' | b'\n' => {
+                    p.write("\r\n").await;
+                    if !self.line.is_empty() {
+                        let line = core::mem::take(&mut self.line);
+                        run(&line, p).await;
+                    }
+                }
+                // Ctrl-C / Ctrl-U: discard the line.
+                0x03 | 0x15 => {
+                    self.line.clear();
+                    p.write("^C\r\n> ").await;
+                }
+                // Backspace / DEL: erase the last character on screen too.
+                0x08 | 0x7f => {
+                    if self.line.pop().is_some() {
+                        p.write("\x08 \x08").await;
+                    }
+                }
+                c if c == b' ' || c.is_ascii_graphic() => {
+                    if self.line.push(c as char).is_ok() {
+                        let buf = [c];
+                        // Printable ASCII, so always valid UTF-8.
+                        p.write(core::str::from_utf8(&buf).unwrap_or("")).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Write `text`, turning `\n` into the `\r\n` terminals expect.
+async fn write_text<P: Platform>(p: &mut P, text: &str) {
+    for (i, part) in text.split('\n').enumerate() {
+        if i > 0 {
+            p.write("\r\n").await;
+        }
+        p.write(part).await;
+    }
+}
+
+/// Run one command line and carry out its action through the platform.
+async fn run<P: Platform>(line: &str, p: &mut P) {
+    // Big enough for the `preset` list (~45 lines).
+    let mut out: heapless::String<4096> = heapless::String::new();
+    let action = handle(line, &mut out);
+    write_text(p, &out).await;
+    match action {
+        Action::None => {}
+        Action::Save => {
+            let s = settings::get();
+            let msg = match p.save_settings(&s) {
+                Ok(()) if s.is_complete() => "saved",
+                Ok(()) => "stored settings erased: the board will boot unconfigured",
+                Err(()) => "error: saving failed",
+            };
+            write_text(p, msg).await;
+        }
+        Action::Reboot | Action::Bootloader => {
+            let bootloader = action == Action::Bootloader;
+            write_text(p, if bootloader { "rebooting into the bootloader" } else { "rebooting" }).await;
+            // Let the reply reach the host before the connection drops.
+            embassy_time::Timer::after_millis(200).await;
+            if bootloader {
+                p.enter_bootloader()
+            } else {
+                p.reboot()
+            }
+        }
+    }
+    write_text(p, "\n> ").await;
+}
+
+/// What has to happen after a command, besides its text reply.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Action {
+enum Action {
     None,
-    /// Write `settings::get()` to flash, or erase the stored settings if
-    /// they're incomplete.
+    /// Save `settings::get()` (see [`Platform::save_settings`]).
     Save,
     Reboot,
     /// Reboot into the bootloader.
@@ -66,7 +180,7 @@ Changes apply immediately; use 'save' to keep them after a reboot.";
 
 /// Run one command line, writing the reply (possibly several lines, without
 /// a trailing newline) into `out`.
-pub fn handle(line: &str, out: &mut impl Write) -> Action {
+fn handle(line: &str, out: &mut impl Write) -> Action {
     let mut words = line.split_ascii_whitespace();
     let Some(cmd) = words.next() else {
         return Action::None;
@@ -241,6 +355,54 @@ fn parse_u8(s: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::string::String;
+
+    /// Records what the shell writes; no flash, no reboots.
+    struct Mock {
+        out: String,
+        saved: Option<Settings>,
+    }
+
+    impl Platform for Mock {
+        async fn write(&mut self, text: &str) {
+            self.out.push_str(text);
+        }
+        fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
+            self.saved = Some(*s);
+            Ok(())
+        }
+        fn reboot(&mut self) -> ! {
+            panic!("reboot")
+        }
+        fn enter_bootloader(&mut self) -> ! {
+            panic!("bootloader")
+        }
+    }
+
+    #[test]
+    fn line_editing_and_commands() {
+        let mut m = Mock { out: String::new(), saved: None };
+        let mut sh = Shell::new();
+        embassy_futures::block_on(async {
+            // Typo corrected with backspace, then Enter.
+            sh.feed(b"set sf 99\x7f\x7f9\r", &mut m).await;
+            assert!(m.out.contains("set sf 9"), "{}", m.out);
+            assert_eq!(settings::get().sf, 9);
+            // Ctrl-C discards a half-typed line.
+            m.out.clear();
+            sh.feed(b"set sf 1\x03", &mut m).await;
+            assert!(m.out.ends_with("^C\r\n> "), "{}", m.out);
+            assert_eq!(settings::get().sf, 9);
+            // save goes through the platform.
+            sh.feed(b"save\r", &mut m).await;
+            assert_eq!(m.saved.map(|s| s.sf), Some(9));
+            // Replies use \r\n line endings only.
+            m.out.clear();
+            sh.feed(b"help\r", &mut m).await;
+            assert!(!m.out.replace("\r\n", "").contains('\n'));
+        });
+    }
 
     #[test]
     fn parsers() {

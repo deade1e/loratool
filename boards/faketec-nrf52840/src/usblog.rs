@@ -8,9 +8,9 @@
 //! to the host. If nobody is reading, the pipe fills and new lines are
 //! dropped, so the radio loop is never slowed down by logging.
 //!
-//! Shell: typed characters are echoed and collected into a line; on Enter the
-//! line goes to `loratool_core::shell::handle`, and the board carries out what
-//! only it can do (save to flash, reboot, enter the bootloader).
+//! Shell: received bytes are passed to `loratool_core::shell::Shell`, which
+//! does the line editing and runs commands; this module implements its
+//! `Platform` trait (output, flash, reboot, bootloader).
 
 use crate::board;
 use core::fmt::Write as _;
@@ -24,8 +24,8 @@ use embassy_sync::pipe::Pipe;
 use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
-use loratool_core::settings;
-use loratool_core::shell::{self, Action};
+use loratool_core::settings::Settings;
+use loratool_core::shell::{self, Shell};
 use static_cell::StaticCell;
 
 // `CriticalSectionRawMutex` = safe to touch from any task or interrupt
@@ -75,51 +75,39 @@ pub fn init() {
     }
 }
 
-/// Shell output: waits for room in the pipe (the user is at the terminal, so
-/// it is being read) and turns `\n` into the `\r\n` terminals expect.
-async fn shell_write(text: &str) {
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            LOG_PIPE.write_all(b"\r\n").await;
-        }
-        LOG_PIPE.write_all(line.as_bytes()).await;
-    }
+/// What the core shell needs from this board: output on the USB serial
+/// port, settings in flash, and the two kinds of reboot.
+struct UsbShellPlatform {
+    nvmc: Nvmc<'static>,
 }
 
-/// Run one command line and carry out the resulting action.
-async fn run_command(line: &str, nvmc: &mut Nvmc<'static>) {
-    // Big enough for the `preset` list (~45 lines).
-    let mut out: heapless::String<4096> = heapless::String::new();
-    let action = shell::handle(line, &mut out);
-    shell_write(&out).await;
-    match action {
-        Action::None => {}
-        Action::Save => {
-            let s = settings::get();
-            match board::save_settings(nvmc, &s) {
-                Ok(()) if s.is_complete() => shell_write("saved to flash").await,
-                Ok(()) => shell_write("stored settings erased: the board will boot unconfigured").await,
-                Err(()) => shell_write("error: flash write failed").await,
-            }
-        }
-        Action::Reboot | Action::Bootloader => {
-            if action == Action::Bootloader {
-                shell_write("rebooting into the UF2 bootloader (NICENANO drive)").await;
-                pac::POWER.gpregret().write(|w| w.set_gpregret(DFU_MAGIC_UF2_RESET));
-            } else {
-                shell_write("rebooting").await;
-            }
-            Timer::after_millis(200).await; // let the reply reach the host
-            cortex_m::peripheral::SCB::sys_reset();
-        }
+impl shell::Platform for UsbShellPlatform {
+    /// Waits for room in the pipe: the user is at the terminal, so it's
+    /// being read (unlike logs, which are dropped when the pipe is full).
+    async fn write(&mut self, text: &str) {
+        LOG_PIPE.write_all(text.as_bytes()).await;
     }
-    shell_write("\n> ").await;
+
+    fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
+        board::save_settings(&mut self.nvmc, s)
+    }
+
+    fn reboot(&mut self) -> ! {
+        cortex_m::peripheral::SCB::sys_reset()
+    }
+
+    /// The Adafruit UF2 bootloader stays in UF2 mode (NICENANO drive) when
+    /// it finds this value in GPREGRET, a register that survives a reset.
+    fn enter_bootloader(&mut self) -> ! {
+        pac::POWER.gpregret().write(|w| w.set_gpregret(DFU_MAGIC_UF2_RESET));
+        cortex_m::peripheral::SCB::sys_reset()
+    }
 }
 
 type UsbDriver = Driver<'static, HardwareVbusDetect>;
 
 #[embassy_executor::task]
-pub async fn usb_task(driver: UsbDriver, mut nvmc: Nvmc<'static>) {
+pub async fn usb_task(driver: UsbDriver, nvmc: Nvmc<'static>) {
     // USB device descriptor: vendor/product IDs and the strings the host shows.
     let mut config = Config::new(0x1209, 0x0001); // pid.codes test VID/PID
     config.manufacturer = Some("loratool");
@@ -175,43 +163,15 @@ pub async fn usb_task(driver: UsbDriver, mut nvmc: Nvmc<'static>) {
         }
     };
 
-    // Line editor: echo, backspace, Enter runs the command.
+    // Typed bytes go straight to the core shell, which does the rest.
     let in_fut = async {
         let mut pkt = [0u8; 64];
-        let mut line: heapless::String<96> = heapless::String::new();
+        let mut sh = Shell::new();
+        let mut platform = UsbShellPlatform { nvmc };
         loop {
             rx.wait_connection().await;
-            loop {
-                let Ok(n) = rx.read_packet(&mut pkt).await else { break };
-                for &c in &pkt[..n] {
-                    match c {
-                        b'\r' | b'\n' => {
-                            shell_write("\n").await;
-                            if !line.is_empty() {
-                                run_command(&line, &mut nvmc).await;
-                                line.clear();
-                            }
-                        }
-                        // Ctrl-C / Ctrl-U: discard the line.
-                        0x03 | 0x15 => {
-                            line.clear();
-                            shell_write("^C\n> ").await;
-                        }
-                        // Backspace / DEL: erase the last character on screen too.
-                        0x08 | 0x7f => {
-                            if line.pop().is_some() {
-                                shell_write("\x08 \x08").await;
-                            }
-                        }
-                        c if c == b' ' || c.is_ascii_graphic() => {
-                            if line.push(c as char).is_ok() {
-                                let ch = [c];
-                                LOG_PIPE.write_all(&ch).await;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            while let Ok(n) = rx.read_packet(&mut pkt).await {
+                sh.feed(&pkt[..n], &mut platform).await;
             }
         }
     };
