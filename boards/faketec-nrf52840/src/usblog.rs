@@ -37,8 +37,11 @@ fn write_line(args: core::fmt::Arguments) {
     let _ = write!(s, "[{:>8}.{:03}] ", ms / 1000, ms % 1000);
     let _ = s.write_fmt(args);
     let _ = s.push_str("\r\n");
-    // Drop the line if the host isn't reading and the pipe is full.
-    let _ = LOG_PIPE.try_write(s.as_bytes());
+    // Whole line or nothing: a partial write would leave a cut-off line.
+    // (Dropped when the host isn't reading and the pipe is full.)
+    if LOG_PIPE.free_capacity() >= s.len() {
+        let _ = LOG_PIPE.try_write(s.as_bytes());
+    }
 }
 
 /// `log` crate backend. Info lines are printed as-is; other levels get a

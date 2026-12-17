@@ -70,7 +70,9 @@ set of settings.
 
 ## Hardware
 
-Currently supported: **[Faketec v4](https://github.com/gargomoma/fakeTec_pcb)**, a ProMicro /
+### Faketec v4
+
+**[Faketec v4](https://github.com/gargomoma/fakeTec_pcb)**, a ProMicro /
 nice!nano-clone nRF52840 with one of two SX1262 modules:
 
 | Module | Clock | Build |
@@ -83,6 +85,17 @@ DIO1 P0.10, RXEN P0.17, DIO2 as RF switch, battery on P0.31 through a 2× 1 MΩ 
 
 > ⚠️ **Attach the antenna before powering the board.** It transmits within a minute of boot
 > (first beacon), and transmitting without an antenna can damage the radio.
+
+### Heltec WiFi LoRa 32 V3
+
+ESP32-S3 + SX1262 (1.8 V TCXO). Pins from the Meshtastic/MeshCore `heltec_v3` variants:
+SCK 9, MOSI 10, MISO 11, NSS 8, RESET 12, BUSY 13, DIO1 14, DIO2 as RF switch. Battery on
+GPIO1 (divider switched by GPIO37, polarity auto-detected for V3.0/3.1 vs V3.2).
+The console (logs + shell) is UART0 through the CP2102 on the USB-C port:
+`/dev/ttyUSB0`, 115200 baud. Settings are stored at 0x9000 (the `nvs` partition).
+
+Note: like most ESP32 boards, opening the serial port can reset it (the CP2102's DTR/RTS
+lines drive the auto-reset circuit).
 
 ## Repository layout
 
@@ -103,6 +116,11 @@ boards/faketec-nrf52840/    firmware for the Faketec
   src/usblog.rs             USB serial: log backend + command shell
   memory.x                  flash layout for the UF2 bootloader (app at 0x26000)
   tools/uf2conv.py          Microsoft's UF2 converter
+boards/heltec-v3/           firmware for the Heltec V3 (ESP32-S3)
+  src/main.rs               clocks/runtime (esp-rtos), pins, SPI, watchdog, startup
+  src/board.rs              battery ADC, temperature, flash settings, reset reason
+  src/console.rs            UART console: log backend + shell
+  fhs.nix / shell.nix       FHS environment for the Xtensa Rust toolchain on NixOS
 ```
 
 ## Building
@@ -122,6 +140,25 @@ Host tests for the beacon format:
 ```sh
 cd loratool-core && cargo test
 ```
+
+## Building and flashing the Heltec V3 (ESP32-S3)
+
+The ESP32-S3 needs Espressif's Rust fork (Xtensa). On NixOS its prebuilt binaries only run
+in an FHS environment, provided by `boards/heltec-v3/fhs.nix`:
+
+```sh
+cd boards/heltec-v3
+nix-shell                                   # FHS shell (shell.nix)
+espup install --targets esp32s3             # once: installs the "esp" toolchain
+. ~/export-esp.sh
+cargo build --release
+espflash flash --port /dev/ttyUSB0 target/xtensa-esp32s3-none-elf/release/heltec-v3
+```
+
+`espflash` writes the ESP-IDF second-stage bootloader, the partition table and the app;
+saved settings (0x9000) are kept. The chip's ROM bootloader can't be overwritten, so the
+board can always be reflashed. The `dfu` shell command just reboots on this board:
+`espflash` enters the ROM download mode by itself.
 
 ## Flashing (UF2 bootloader, no debug probe)
 
