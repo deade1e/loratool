@@ -16,7 +16,6 @@ use crate::board;
 use core::fmt::Write as _;
 use embassy_futures::join::join3;
 use embassy_nrf::nvmc::Nvmc;
-use embassy_nrf::pac;
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -31,10 +30,6 @@ use static_cell::StaticCell;
 // `CriticalSectionRawMutex` = safe to touch from any task or interrupt
 // (briefly disables interrupts while accessing the buffer).
 pub static LOG_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
-
-/// Adafruit nRF52 bootloader: if this value is in the GPREGRET register
-/// (a register that survives a soft reset) the bootloader stays in UF2 mode.
-const DFU_MAGIC_UF2_RESET: u8 = 0x57;
 
 fn write_line(args: core::fmt::Arguments) {
     // Fixed-capacity string on the stack (no heap in no_std). Lines longer
@@ -75,8 +70,8 @@ pub fn init() {
     }
 }
 
-/// What the core shell needs from this board: output on the USB serial
-/// port, settings in flash, and the two kinds of reboot.
+/// Connects the core shell to this board: output goes to the USB serial
+/// port, everything else is in `board.rs`.
 struct UsbShellPlatform {
     nvmc: Nvmc<'static>,
 }
@@ -93,14 +88,11 @@ impl shell::Platform for UsbShellPlatform {
     }
 
     fn reboot(&mut self) -> ! {
-        cortex_m::peripheral::SCB::sys_reset()
+        board::reboot()
     }
 
-    /// The Adafruit UF2 bootloader stays in UF2 mode (NICENANO drive) when
-    /// it finds this value in GPREGRET, a register that survives a reset.
     fn enter_bootloader(&mut self) -> ! {
-        pac::POWER.gpregret().write(|w| w.set_gpregret(DFU_MAGIC_UF2_RESET));
-        cortex_m::peripheral::SCB::sys_reset()
+        board::enter_bootloader()
     }
 }
 

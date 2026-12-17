@@ -218,3 +218,20 @@ pub fn save_settings(nvmc: &mut Nvmc<'static>, s: &Settings) -> Result<(), ()> {
     // Read back to be sure.
     if load_settings(nvmc).as_ref() == Some(s) { Ok(()) } else { Err(()) }
 }
+
+// ---- Reboots ----
+
+/// Adafruit nRF52 bootloader: if this value is in the GPREGRET register
+/// (a register that survives a soft reset) the bootloader stays in UF2 mode.
+const DFU_MAGIC_UF2_RESET: u8 = 0x57;
+
+pub fn reboot() -> ! {
+    cortex_m::peripheral::SCB::sys_reset()
+}
+
+/// Restart into the UF2 bootloader: the NICENANO drive appears, ready for a
+/// new firmware. Same as double-tapping reset.
+pub fn enter_bootloader() -> ! {
+    pac::POWER.gpregret().write(|w| w.set_gpregret(DFU_MAGIC_UF2_RESET));
+    cortex_m::peripheral::SCB::sys_reset()
+}
