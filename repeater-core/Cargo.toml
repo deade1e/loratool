@@ -11,5 +11,6 @@ description = "Hardware-independent blind LoRa repeater logic (no_std)"
 lora-phy = { git = "https://github.com/lora-rs/lora-rs", rev = "fdc0f74" }
 embassy-time = "0.5"
 embassy-futures = "0.1"
+embassy-sync = "0.9"
 heapless = "0.9"
 log = "0.4"

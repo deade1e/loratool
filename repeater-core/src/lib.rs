@@ -31,6 +31,8 @@
 pub mod beacon;
 pub mod config;
 mod repeater;
+pub mod settings;
+pub mod shell;
 
 pub use repeater::{Repeater, run_forever};
 

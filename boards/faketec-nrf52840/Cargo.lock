@@ -511,6 +511,7 @@ dependencies = [
  "embassy-time",
  "embassy-usb",
  "embedded-hal-bus",
+ "embedded-storage",
  "heapless",
  "log",
  "lora-phy",
@@ -790,6 +791,7 @@ name = "repeater-core"
 version = "0.1.0"
 dependencies = [
  "embassy-futures",
+ "embassy-sync 0.9.0",
  "embassy-time",
  "heapless",
  "log",

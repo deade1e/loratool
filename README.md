@@ -46,8 +46,8 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 ## Radio settings
 
-Defaults in [`repeater-core/src/config.rs`](repeater-core/src/config.rs), all of them
-compile-time constants:
+Defaults in [`repeater-core/src/config.rs`](repeater-core/src/config.rs). They can be
+changed at runtime from the USB shell and saved in flash (see [Configuration](#configuration)):
 
 | Setting | Value |
 |---|---|
@@ -86,11 +86,13 @@ repeater-core/              portable no_std library
   src/config.rs             radio + repeater settings
   src/repeater.rs           RX → back-off → CAD → TX state machine, cutoff
   src/beacon.rs             status beacon format (+ host tests)
+  src/settings.rs           runtime radio settings, flash format
+  src/shell.rs              command parser (transport-independent)
   src/lib.rs                `Board` trait a board crate implements
 boards/faketec-nrf52840/    firmware for the Faketec
   src/main.rs               clocks, pins, SPI, watchdog, startup
   src/board.rs              module options, battery ADC, temperature, low power
-  src/usblog.rs             `log` backend over USB CDC-ACM
+  src/usblog.rs             USB serial: log backend + command shell
   memory.x                  flash layout for the UF2 bootloader (app at 0x26000)
   tools/uf2conv.py          Microsoft's UF2 converter
 ```
@@ -124,12 +126,41 @@ different version means a different start address.
    llvm-objcopy -O binary target/thumbv7em-none-eabihf/release/faketec-nrf52840 target/repeater.bin
    python3 tools/uf2conv.py -c -b 0x26000 -f 0xADA52840 -o target/repeater.uf2 target/repeater.bin
    ```
-2. **Double-tap** RST to GND. A `NICENANO` drive appears.
+2. Type `dfu` in the USB shell, or **double-tap** RST to GND. A `NICENANO` drive appears.
 3. Copy `target/repeater.uf2` to the drive. The board reboots into the new firmware.
 
 This only writes the application area: the bootloader and SoftDevice are untouched.
-The watchdog may keep running in the bootloader, so copy the file within 5 minutes of the
-double-tap.
+The watchdog may keep running in the bootloader, so copy the file within 5 minutes.
+
+## Configuration
+
+Open the USB serial port and type `help`. Changes apply immediately (the radio is
+re-configured without a reboot) and are kept across reboots and firmware updates once
+you `save` them.
+
+```
+> show
+freq=869.618 MHz bw=62.50 kHz sf=8 cr=4/5 sync=0x12 txpre=32 rxpre=32 power=22 dBm beacon=1800s
+> set rxpre 18
+ok (applied, not saved): ... rxpre=18 ...
+> save
+saved to flash
+```
+
+| Command | |
+|---|---|
+| `show` | current settings |
+| `set freq <MHz\|Hz>` | e.g. `set freq 869.618` |
+| `set bw <kHz>` | 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 |
+| `set sf <7..12>` / `set cr <5..8>` | spreading factor / coding rate 4/5..4/8 |
+| `set sync <byte>` | legacy sync word, e.g. `0x12` |
+| `set txpre <n>` / `set rxpre <n>` | preamble symbols |
+| `set power <dBm>` | -9..22 |
+| `set beacon <s>` | seconds between status beacons, `0` = off |
+| `defaults` | built-in defaults (not saved) |
+| `save` | store in flash (page `0xF3000`, just below the bootloader) |
+| `reboot` | restart |
+| `dfu` | restart into the UF2 bootloader, no double-tap needed |
 
 ## Logs
 

@@ -30,7 +30,7 @@ use log::{error, info};
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use repeater_core::config::*;
+use repeater_core::settings;
 use repeater_core::{Repeater, run_forever};
 
 // Hook hardware interrupt vectors to the Embassy drivers that need them.
@@ -98,19 +98,26 @@ async fn main(spawner: Spawner) {
     // clear it (write back) after reading. Also bumps the watchdog counter.
     let reset_reason = pac::POWER.resetreas().read();
     pac::POWER.resetreas().write_value(reset_reason);
-    let reset = reset_info_at_boot(reset_reason.0);
+    let reset_info = reset_info_at_boot(reset_reason.0);
+
+    // Radio settings saved with the shell's `save` command, else defaults.
+    let mut nvmc = embassy_nrf::nvmc::Nvmc::new(p.NVMC);
+    let saved = load_settings(&mut nvmc);
+    if let Some(s) = saved {
+        let _ = settings::init(s);
+    }
 
     // USB serial for logs. VBUS detection = notice the cable being plugged.
     usblog::init();
     let driver = Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
-    spawner.spawn(usblog::usb_task(driver).unwrap());
+    spawner.spawn(usblog::usb_task(driver, nvmc).unwrap());
     spawner.spawn(heartbeat().unwrap());
     info!("boot: usb up");
     info!(
         "boot: reset reason {:?} (0x{:08x}), watchdog resets {}, watchdog {}",
-        reset.reason,
+        reset_info.reason,
         reset_reason.0,
-        reset.watchdog_resets,
+        reset_info.watchdog_resets,
         if wdt_handle.is_some() { "on" } else { "NOT started" }
     );
 
@@ -130,7 +137,7 @@ async fn main(spawner: Spawner) {
     let adc = saadc::Saadc::new(p.SAADC, Irqs, adc_cfg, [ch]);
     adc.calibrate().await;
     let temp = temp::Temp::new(p.TEMP, Irqs);
-    let mut board = Faketec { adc, temp, wdt: wdt_handle, reset };
+    let mut board = Faketec { adc, temp, wdt: wdt_handle, reset: reset_info };
 
     // ProMicro: P0.13 switches the external 3V3 rail. Turn it on and give the
     // radio a moment to power up. Kept in a variable so the pin isn't released.
@@ -165,21 +172,19 @@ async fn main(spawner: Spawner) {
     // Give the host time to open the serial port before the banner.
     Timer::after_secs(2).await;
     info!(
-        "lora-repeater v{} ({}): {} Hz SF{} BW{} CR4/{} sync=0x{:02x} txpre={} rxpre={} pwr={}dBm",
+        "lora-repeater v{} ({})",
         env!("CARGO_PKG_VERSION"),
-        if TCXO_1V8 { "HT-RA62, TCXO" } else { "RA-01SH, XTAL" },
-        FREQUENCY_HZ,
-        SF,
-        BANDWIDTH_HZ,
-        CR_DENOM_MINUS_4 + 4,
-        SYNC_WORD,
-        TX_PREAMBLE_SYMBOLS,
-        RX_PREAMBLE_SYMBOLS,
-        TX_POWER_DBM
+        if TCXO_1V8 { "HT-RA62, TCXO" } else { "RA-01SH, XTAL" }
     );
+    info!(
+        "settings ({}): {}",
+        if saved.is_some() { "from flash" } else { "defaults" },
+        settings::get()
+    );
+    info!("type 'help' + Enter for commands");
 
     // Reset the chip, start the TCXO, calibrate, set the sync word.
-    let mut lora = match LoRa::with_syncword(Sx126x::new(spi, iv, radio_cfg), SYNC_WORD, Delay).await {
+    let mut lora = match LoRa::with_syncword(Sx126x::new(spi, iv, radio_cfg), settings::get().sync_word, Delay).await {
         Ok(l) => l,
         Err(e) => {
             error!("radio init failed: {:?}, rebooting", e);

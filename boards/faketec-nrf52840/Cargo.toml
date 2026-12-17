@@ -23,6 +23,8 @@ cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-sing
 cortex-m-rt = "0.7.3"
 heapless = "0.9"
 static_cell = "2"
+# Flash read/write traits implemented by embassy-nrf's NVMC driver.
+embedded-storage = "0.3"
 log = "0.4"
 
 [features]

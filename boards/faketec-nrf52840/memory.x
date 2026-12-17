@@ -4,7 +4,8 @@
  *   0x00000 - 0x26000  MBR + Nordic SoftDevice S140 6.1.1 (BLE stack, unused
  *                      here, but the bootloader expects it and jumps to the
  *                      app right after it)
- *   0x26000 - 0xF4000  our application
+ *   0x26000 - 0xF3000  our application
+ *   0xF3000 - 0xF4000  saved settings (one 4 KB page, see board.rs)
  *   0xF4000 - end      UF2 bootloader + its settings (must never be overwritten)
  * The SoftDevice version is in INFO_UF2.TXT on the bootloader drive; a
  * different version means a different app start address.
@@ -14,6 +15,6 @@
  */
 MEMORY
 {
-  FLASH : ORIGIN = 0x00026000, LENGTH = 0xF4000 - 0x26000
+  FLASH : ORIGIN = 0x00026000, LENGTH = 0xF3000 - 0x26000
   RAM   : ORIGIN = 0x20020000, LENGTH = 128K
 }

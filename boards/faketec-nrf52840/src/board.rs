@@ -171,3 +171,35 @@ pub fn reset_info_at_boot(resetreas: u32) -> ResetInfo {
         ResetInfo { reason, watchdog_resets: v.watchdog_resets.min(u16::MAX as u32) as u16 }
     }
 }
+
+// ---- Settings storage in flash ----
+
+use embassy_nrf::nvmc::{Nvmc, PAGE_SIZE};
+use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
+use repeater_core::settings::Settings;
+
+/// One 4 KB flash page just below the UF2 bootloader (0xF4000), excluded
+/// from the application in `memory.x`. Flashing a UF2 only writes the pages
+/// the file contains, so saved settings survive firmware updates.
+const SETTINGS_ADDR: u32 = 0xF3000;
+
+/// Settings saved with the `save` shell command, or `None` (erased page,
+/// leftovers from another firmware, invalid values) -> use the defaults.
+pub fn load_settings(nvmc: &mut Nvmc<'static>) -> Option<Settings> {
+    let mut b = [0u8; Settings::STORED_LEN];
+    nvmc.read(SETTINGS_ADDR, &mut b).ok()?;
+    Settings::from_bytes(&b)
+}
+
+/// Erase the page and write the settings. Skipped if they're already stored,
+/// to spare the flash (rated ~10,000 erase cycles). The CPU stalls ~85 ms
+/// during the erase, which USB and the radio tolerate.
+pub fn save_settings(nvmc: &mut Nvmc<'static>, s: &Settings) -> Result<(), ()> {
+    if load_settings(nvmc).as_ref() == Some(s) {
+        return Ok(());
+    }
+    nvmc.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE as u32).map_err(|_| ())?;
+    nvmc.write(SETTINGS_ADDR, &s.to_bytes()).map_err(|_| ())?;
+    // Read back to be sure.
+    if load_settings(nvmc).as_ref() == Some(s) { Ok(()) } else { Err(()) }
+}

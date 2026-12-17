@@ -3,7 +3,8 @@
 use crate::Board;
 use crate::beacon::{self, Stats, Status};
 use crate::config::*;
-use embassy_futures::select::{Either, select};
+use crate::settings::{self, Settings};
+use embassy_futures::select::{Either3, select3};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Deque;
 use log::{info, warn};
@@ -21,7 +22,7 @@ struct Frame {
 
 /// FNV-1a 32-bit hash of the whole payload. Only used to recognise frames we
 /// already forwarded; not security-relevant, so a tiny fast hash is enough.
-fn hash(data: &[u8]) -> u32 {
+pub(crate) fn hash(data: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in data {
         h ^= *b as u32;
@@ -178,7 +179,10 @@ impl Repeater {
     /// in the dedup table so we don't re-forward it if another repeater echoes it.
     async fn queue_beacon<B: Board>(&mut self, board: &mut B) {
         let now = Instant::now();
-        self.next_beacon = Some(now + Duration::from_secs(BEACON_INTERVAL_S));
+        self.next_beacon = match settings::get().beacon_interval_s {
+            0 => None,
+            s => Some(now + Duration::from_secs(s as u64)),
+        };
         let st = Status {
             node_id: board.node_id(),
             uptime_s: now.as_secs() as u32,
@@ -212,17 +216,21 @@ impl Repeater {
 ///
 /// How waiting works: the SX1262 raises its DIO1 pin when something happens
 /// (preamble detected, frame done, CRC error...). We `select` between "DIO1
-/// went high" and "timer expired", whichever comes first. Waiting on the pin
-/// is safe to cancel; the lora-phy calls that talk to the chip are not, so
-/// those only run outside the `select`.
+/// went high", "timer expired" and "settings changed from the shell",
+/// whichever comes first. Waiting on the pin is safe to cancel; the lora-phy
+/// calls that talk to the chip are not, so those only run outside the `select`.
+///
+/// Returns `Ok(true)` if the settings changed (the caller re-configures the
+/// radio), `Ok(false)` when it's time to transmit or power down.
 async fn rx_phase<RK: RadioKind, DLY: DelayNs, B: Board>(
     lora: &mut LoRa<RK, DLY>,
     rep: &mut Repeater,
     board: &mut B,
+    s: &Settings,
     mdl: &ModulationParams,
     rx_params: &PacketParams,
     buf: &mut [u8; 255],
-) -> Result<(), RadioError> {
+) -> Result<bool, RadioError> {
     // Continuous RX: the chip keeps listening after each frame instead of
     // returning to standby, so we never miss a frame between reads.
     lora.prepare_for_rx(RxMode::Continuous, mdl, rx_params).await?;
@@ -255,8 +263,9 @@ async fn rx_phase<RK: RadioKind, DLY: DelayNs, B: Board>(
             }
         };
 
-        match select(lora.wait_for_irq(), timer).await {
-            Either::First(r) => {
+        match select3(lora.wait_for_irq(), timer, settings::CHANGED.wait()).await {
+            Either3::Third(()) => return Ok(true),
+            Either3::First(r) => {
                 r?;
                 // Read which interrupt flags are set, then clear them so DIO1
                 // goes low again (otherwise the next wait returns immediately).
@@ -272,7 +281,7 @@ async fn rx_phase<RK: RadioKind, DLY: DelayNs, B: Board>(
                     // Preamble or header seen: a frame is on its way.
                     Ok(Some(IrqState::PreambleReceived)) => {
                         if in_flight_until.is_none() {
-                            in_flight_until = Some(Instant::now() + Duration::from_millis(RX_IN_PROGRESS_GUARD_MS));
+                            in_flight_until = Some(Instant::now() + Duration::from_millis(s.rx_guard_ms()));
                         }
                     }
                     Ok(_) => {}
@@ -296,7 +305,7 @@ async fn rx_phase<RK: RadioKind, DLY: DelayNs, B: Board>(
                     deadline = Some(Instant::now() + rep.rng.delay());
                 }
             }
-            Either::Second(()) => {
+            Either3::Second(()) => {
                 // Beacon / battery check due (the radio keeps receiving meanwhile).
                 if rep.next_beacon.is_some_and(|b| Instant::now() >= b) {
                     rep.queue_beacon(board).await;
@@ -313,11 +322,11 @@ async fn rx_phase<RK: RadioKind, DLY: DelayNs, B: Board>(
                     in_flight_until = None;
                 }
                 if in_flight_until.is_none() && deadline.is_some_and(|d| now >= d) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 // Cutoff armed and everything sent: let `run` power down.
                 if rep.shutdown_pending && rep.queue.is_empty() && in_flight_until.is_none() {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -325,19 +334,31 @@ async fn rx_phase<RK: RadioKind, DLY: DelayNs, B: Board>(
 }
 
 /// Main repeater loop: listen -> channel check -> transmit -> listen ...
-/// Returns only on a radio error; [`run_forever`] then re-initialises the chip.
+/// Returns `Ok` when the settings changed (so [`run_forever`] calls it again
+/// with the new ones) or `Err` on a radio error ([`run_forever`] then
+/// re-initialises the chip).
 async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(
     lora: &mut LoRa<RK, DLY>,
     rep: &mut Repeater,
     board: &mut B,
 ) -> Result<(), RadioError> {
+    // Snapshot of the settings for this run; a change ends the run.
+    let s = settings::get();
+    lora.set_lora_sync_word(s.sync_word_sx126x()).await?;
     // "Modulation params" = how bits become chirps (SF, BW, CR, frequency).
     // "Packet params" = frame layout (preamble, header mode, CRC, IQ).
     // 255 = max payload length we accept.
-    let mdl = lora.create_modulation_params(SPREADING_FACTOR, BANDWIDTH, CODING_RATE, FREQUENCY_HZ)?;
-    let rx_params = lora.create_rx_packet_params(RX_PREAMBLE_SYMBOLS, IMPLICIT_HEADER, 255, CRC_ON, IQ_INVERTED, &mdl)?;
-    let mut tx_params = lora.create_tx_packet_params(TX_PREAMBLE_SYMBOLS, IMPLICIT_HEADER, CRC_ON, IQ_INVERTED, &mdl)?;
+    let mdl = lora.create_modulation_params(s.spreading_factor(), s.bandwidth(), s.coding_rate(), s.frequency_hz)?;
+    let rx_params = lora.create_rx_packet_params(s.rx_preamble, IMPLICIT_HEADER, 255, CRC_ON, IQ_INVERTED, &mdl)?;
+    let mut tx_params = lora.create_tx_packet_params(s.tx_preamble, IMPLICIT_HEADER, CRC_ON, IQ_INVERTED, &mdl)?;
     let mut buf = [0u8; 255];
+
+    // Beacons switched on or off since the last run?
+    match (s.beacon_interval_s, rep.next_beacon) {
+        (0, _) => rep.next_beacon = None,
+        (_, None) => rep.next_beacon = Some(Instant::now() + Duration::from_secs(BEACON_FIRST_S)),
+        _ => {}
+    }
 
     loop {
         // Low-battery cutoff armed and the final beacon (and anything else
@@ -346,7 +367,10 @@ async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(
             low_power(lora, rep, board).await?;
         }
 
-        rx_phase(lora, rep, board, &mdl, &rx_params, &mut buf).await?;
+        if rx_phase(lora, rep, board, &s, &mdl, &rx_params, &mut buf).await? {
+            info!("settings changed: {}", settings::get());
+            return Ok(());
+        }
         if rep.queue.is_empty() {
             continue; // returned only to power down (see top of loop)
         }
@@ -368,7 +392,7 @@ async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(
             let t0 = Instant::now();
             // Load payload into the chip's buffer, set power, then transmit
             // and wait for the "TX done" interrupt. The bytes are unchanged.
-            lora.prepare_for_tx(&mdl, &mut tx_params, TX_POWER_DBM, data).await?;
+            lora.prepare_for_tx(&mdl, &mut tx_params, s.tx_power_dbm as i32, data).await?;
             lora.tx().await?;
             board.feed_watchdog();
             rep.tx_count += 1;
@@ -433,7 +457,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     rep.low_batt_readings = 0;
     rep.next_batt_check = Some(now + Duration::from_secs(BATT_CHECK_S));
     // Announce we're back soon, like after a boot.
-    if BEACON_ENABLED {
+    if settings::get().beacon_interval_s != 0 {
         rep.next_beacon = Some(now + Duration::from_secs(BEACON_FIRST_S));
     }
     Ok(())
@@ -478,15 +502,14 @@ impl Repeater {
 /// `board` supplies the node id and battery reading for status beacons.
 ///
 /// On a radio error it logs, re-initialises the chip and resumes; the queue,
-/// dedup table and counters survive.
+/// dedup table and counters survive. Settings changed from the shell are
+/// applied between runs, without a reboot.
 pub async fn run_forever<RK: RadioKind, DLY: DelayNs, B: Board>(
     lora: &mut LoRa<RK, DLY>,
     rep: &mut Repeater,
     board: &mut B,
 ) -> ! {
-    if BEACON_ENABLED {
-        rep.next_beacon = Some(Instant::now() + Duration::from_secs(BEACON_FIRST_S));
-    }
+    // The first beacon is scheduled by `run` from the current settings.
     rep.next_batt_check = Some(Instant::now() + Duration::from_secs(BATT_CHECK_S));
     loop {
         if let Err(e) = run(lora, rep, board).await {
