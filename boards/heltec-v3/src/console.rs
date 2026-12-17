@@ -11,16 +11,22 @@
 
 use core::fmt::Write as _;
 use embassy_futures::join::join;
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::pipe::Pipe;
 use esp_hal::Async;
 use esp_hal::uart::Uart;
+use loratool_core::rnode;
 use loratool_core::shell::{self, Shell};
 
 // `CriticalSectionRawMutex` = safe to touch from any task or interrupt.
 static OUT_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
 
 fn write_line(args: core::fmt::Arguments) {
+    // In RNode mode the port carries only binary KISS frames.
+    if rnode::active() {
+        return;
+    }
     // Fixed-capacity string on the stack (no heap), big enough for a full
     // 255-byte FRAME line (~580 chars); longer lines are truncated.
     let mut s: heapless::String<640> = heapless::String::new();
@@ -81,11 +87,19 @@ pub async fn uart_task(uart: Uart<'static, Async>) {
     let (mut rx, mut tx) = uart.split();
     let out = async {
         let mut buf = [0u8; 64];
+        let mut kiss = [0u8; 64];
         loop {
-            let n = OUT_PIPE.read(&mut buf).await;
+            // Text logs/shell, or binary RNode frames when a host drives the
+            // board as an RNode (logs are discarded then).
+            let data = match select(OUT_PIPE.read(&mut buf), rnode::HOST_OUT.read(&mut kiss)).await {
+                Either::First(_) if rnode::active() => continue,
+                Either::First(n) => &buf[..n],
+                Either::Second(n) => &kiss[..n],
+            };
+            let n = data.len();
             let mut sent = 0;
             while sent < n {
-                match tx.write_async(&buf[sent..n]).await {
+                match tx.write_async(&data[sent..n]).await {
                     Ok(k) => sent += k,
                     Err(_) => break,
                 }

@@ -57,6 +57,8 @@ pub(crate) enum Request {
     Save,
     /// Queue a text message; the result comes back on [`REPLY`].
     Send(Line),
+    /// RNode mode: transmit a packet from the host.
+    HostData(heapless::Vec<u8, { crate::rnode::MTU }>),
     Reboot,
     Bootloader,
 }
@@ -71,6 +73,8 @@ pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str
 /// Line editor + command runner. One per console (e.g. per serial port).
 pub struct Shell {
     line: Line,
+    /// RNode mode input (see `rnode.rs`).
+    kiss: crate::rnode::Decoder,
 }
 
 impl Default for Shell {
@@ -81,13 +85,24 @@ impl Default for Shell {
 
 impl Shell {
     pub const fn new() -> Self {
-        Self { line: heapless::String::new() }
+        Self { line: heapless::String::new(), kiss: crate::rnode::Decoder::new() }
     }
 
     /// Process received bytes: echo printable characters, handle backspace
     /// and Ctrl-C/Ctrl-U, and run the line on Enter.
     pub async fn feed<C: Console>(&mut self, bytes: &[u8], p: &mut C) {
         for &c in bytes {
+            // A KISS frame byte switches the console to RNode mode (it never
+            // occurs in typed text); from then on bytes go to the KISS decoder.
+            if c == crate::rnode::FEND || crate::rnode::active() {
+                self.line.clear();
+                match self.kiss.feed(c).await {
+                    crate::rnode::HostAction::Data(v) => REQUESTS.send(Request::HostData(v)).await,
+                    crate::rnode::HostAction::Reboot => REQUESTS.send(Request::Reboot).await,
+                    crate::rnode::HostAction::None => {}
+                }
+                continue;
+            }
             match c {
                 b'\r' | b'\n' => {
                     p.write("\r\n").await;

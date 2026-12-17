@@ -1,0 +1,55 @@
+# RNode protocol notes (for the RNode-compatible mode, USB only)
+
+Sources read: markqvist/RNode_Firmware (Framing.h, RNode_Firmware.ino, Utilities.h,
+Config.h) and markqvist/Reticulum (RNS/Interfaces/RNodeInterface.py).
+
+## KISS framing
+FEND 0xC0, FESC 0xDB, TFEND 0xDC, TFESC 0xDD. Frame = FEND cmd payload FEND,
+payload bytes escaped (FEND -> FESC TFEND, FESC -> FESC TFESC).
+
+## Commands Reticulum uses (host -> device, device must reply as noted)
+| cmd | byte | host sends | device replies |
+|---|---|---|---|
+| DATA | 0x00 | packet (<= 508 bytes) | (transmits) |
+| FREQUENCY | 0x01 | u32 BE Hz (0 = query) | echo u32 BE, escaped |
+| BANDWIDTH | 0x02 | u32 BE Hz (0 = query) | echo u32 BE, escaped |
+| TXPOWER | 0x03 | u8 dBm (0xFF = query) | echo u8 (clamped to 22 on SX1262) |
+| SF | 0x04 | u8 (0xFF = query) | echo u8 (clamped 5..12) |
+| CR | 0x05 | u8 5..8 (0xFF = query) | echo u8 |
+| RADIO_STATE | 0x06 | 0x00 off / 0x01 on / 0xFF query | u8 radio_online |
+| DETECT | 0x08 | 0x73 | 0x46 |
+| LEAVE | 0x0A | 0xFF | none |
+| ST_ALOCK / LT_ALOCK | 0x0B / 0x0C | u16 BE, percent*100 (0 = off) | echo u16 BE |
+| READY | 0x0F | query | 0x01 if queue not full |
+| FW_VERSION | 0x50 | 0x00 | 2 bytes maj, min — Reticulum needs >= 1.52 (official fw: 1.86) |
+| PLATFORM | 0x48 | 0x00 | 0x70 nRF52 / 0x80 ESP32 |
+| MCU | 0x49 | 0x00 | 0x71 nRF52 / 0x81 ESP32 |
+| RESET | 0x55 | 0xF8 | (reboots) |
+| ERROR | 0x90 | — | device->host: 0x01 init radio, 0x02 TX failed, 0x04 queue full |
+
+Detect bundle from Reticulum (one write):
+`C0 08 73 C0 50 00 C0 48 00 C0 49 00 C0`
+
+Reticulum then sends freq, bw, txpower, sf, cr, st/lt alock (if configured), radio state ON,
+waits ~0.25 s, and requires echoed bw, txpower, sf and state to match exactly
+(freq within 100 Hz). Mismatch -> interface aborts.
+
+## Received packet -> host
+In this order: `C0 23 <rssi+157 as u8, escaped> C0`, `C0 24 <snr raw i8 quarter dB, escaped> C0`,
+then `C0 00 <payload escaped> C0`.
+
+## Over-the-air format (non-promiscuous)
+Every LoRa frame starts with a 1-byte header: high nibble random sequence
+(`random(256) & 0xF0`), low nibble flags, FLAG_SPLIT = 0x01.
+Packets with size > 254 are split: frame 1 = header + first 254 bytes, frame 2 =
+header (same) + rest. Receiver: split flag + new seq -> start buffer; same seq -> append,
+deliver; non-split -> deliver directly (discarding any half split). Header is stripped
+before delivering to the host. Explicit header, CRC on, sync 0x1424 (0x12).
+
+## Preamble
+symbols = max(18, ceil(24 ms / symbol_time_ms)); if bitrate > LORA_FAST_THRESHOLD_BPS the
+24 ms target is reduced by 18 ms. (SF8/62.5 kHz -> 18 symbols.)
+
+## Design decisions agreed
+- USB only, no BLE. Board console must switch to a pure binary KISS mode (no logs/shell
+  text) while in RNode mode.

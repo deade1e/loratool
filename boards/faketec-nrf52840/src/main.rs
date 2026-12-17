@@ -108,6 +108,8 @@ async fn main(spawner: Spawner) {
 
     // USB serial for logs. VBUS detection = notice the cable being plugged.
     usblog::init();
+    // RNode mode reports an nRF52 to the host.
+    loratool_core::rnode::set_platform(loratool_core::rnode::Platform::Nrf52);
     let driver = Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
     spawner.spawn(usblog::usb_task(driver).unwrap());
     spawner.spawn(heartbeat().unwrap());

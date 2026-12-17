@@ -214,6 +214,37 @@ saved to flash
 | `reboot` | restart |
 | `dfu` | restart into the UF2 bootloader, no double-tap needed |
 
+## RNode mode (Reticulum)
+
+The boards also work as an [RNode](https://unsigned.io/rnode/) modem over USB, so
+[Reticulum](https://reticulum.network/) (and other software speaking the RNode protocol)
+can use them as their radio. Point an `RNodeInterface` at the board's serial port:
+
+```
+[[loratool RNode]]
+  type = RNodeInterface
+  port = /dev/serial/by-id/usb-loratool_loratool_0001-if00   # Heltec V3: /dev/ttyUSB0
+  frequency = 869618000
+  bandwidth = 62500
+  txpower = 14
+  spreadingfactor = 8
+  codingrate = 5
+```
+
+- The board switches to RNode mode by itself on the first KISS frame from the host; the
+  console then carries only binary KISS frames (logs and shell are off). It returns to
+  normal on the host's `LEAVE`, when the port is closed (Faketec) or on reboot.
+- While in RNode mode the host owns the radio settings (never saved), and repeating and
+  beacons pause. Packets up to 508 bytes are split over two LoRa frames exactly like a
+  real RNode, so loratool boards and RNodes interoperate. The duty-cycle limit still
+  applies (an `airtime_limit_long` from the host sets it).
+- Reported as firmware 1.86 on nRF52 / ESP32. Not supported: Bluetooth, display,
+  statistics commands, `rnodeconf` provisioning and firmware updates.
+- Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
+  3/3 replies over LoRa.
+
+Protocol notes: [`docs/rnode-protocol-notes.md`](docs/rnode-protocol-notes.md).
+
 ## Logs
 
 ```sh

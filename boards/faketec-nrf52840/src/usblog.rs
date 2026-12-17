@@ -14,7 +14,7 @@
 
 use core::fmt::Write as _;
 use embassy_futures::join::join3;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -22,6 +22,7 @@ use embassy_sync::pipe::Pipe;
 use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
+use loratool_core::rnode;
 use loratool_core::shell::{self, Shell};
 use static_cell::StaticCell;
 
@@ -30,6 +31,10 @@ use static_cell::StaticCell;
 pub static LOG_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
 
 fn write_line(args: core::fmt::Arguments) {
+    // In RNode mode the port carries only binary KISS frames.
+    if rnode::active() {
+        return;
+    }
     // Fixed-capacity string on the stack (no heap in no_std). Lines longer
     // than 640 bytes (a full 255-byte FRAME line is ~580) are truncated.
     let mut s: heapless::String<640> = heapless::String::new();
@@ -123,6 +128,7 @@ pub async fn usb_task(driver: UsbDriver) {
     // Copy log/shell bytes to the host, max 64 bytes per USB packet.
     let out_fut = async {
         let mut buf = [0u8; 64];
+        let mut kiss = [0u8; 64];
         loop {
             tx.wait_connection().await;
             // Wait until a program opens the port (DTR), then a bit more: a
@@ -137,14 +143,22 @@ pub async fn usb_task(driver: UsbDriver) {
             }
             Timer::after_millis(300).await;
             loop {
-                match select(LOG_PIPE.read(&mut buf), ctrl.control_changed()).await {
-                    Either::First(n) => {
-                        if tx.write_packet(&buf[..n]).await.is_err() {
-                            break;
-                        }
+                // Text logs/shell, or binary RNode frames when a host drives
+                // the board as an RNode (logs are discarded then).
+                let n = match select3(LOG_PIPE.read(&mut buf), rnode::HOST_OUT.read(&mut kiss), ctrl.control_changed()).await
+                {
+                    Either3::First(_) if rnode::active() => continue,
+                    Either3::First(n) => &buf[..n],
+                    Either3::Second(n) => &kiss[..n],
+                    Either3::Third(()) if !ctrl.dtr() => {
+                        // Port closed: a host in RNode mode is gone.
+                        rnode::host_disconnected();
+                        break;
                     }
-                    Either::Second(()) if !ctrl.dtr() => break, // port closed
-                    Either::Second(()) => {}
+                    Either3::Third(()) => continue,
+                };
+                if tx.write_packet(n).await.is_err() {
+                    break;
                 }
             }
         }

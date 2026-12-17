@@ -45,6 +45,7 @@ mod dutycycle;
 mod node;
 pub mod presets;
 mod repeater;
+pub mod rnode;
 pub mod settings;
 pub mod shell;
 pub mod text;

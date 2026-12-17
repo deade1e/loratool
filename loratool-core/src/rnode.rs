@@ -1,0 +1,545 @@
+//! RNode-compatible modem mode (USB serial only), so Reticulum (and other
+//! software that speaks the RNode protocol) can use a loratool board as its
+//! radio. Protocol details: `docs/rnode-protocol-notes.md`, taken from the
+//! official RNode firmware and Reticulum's `RNodeInterface`.
+//!
+//! Entering and leaving: the console switches to this mode by itself when
+//! the first KISS frame byte (`0xC0`) arrives, which never occurs when typing
+//! shell commands. In this mode the console carries only binary KISS frames:
+//! logs are muted and the text shell is off. It ends with the host's `LEAVE`
+//! command, when the host closes the port (boards that can tell), or a reboot.
+//!
+//! While active, the host owns the radio settings (they're never saved), and
+//! the node stops repeating and beaconing: received frames go to the host,
+//! frames from the host go on air. Packets up to 508 bytes are split over two
+//! LoRa frames exactly like a real RNode, so both interoperate.
+
+use crate::settings::{self, Settings};
+use core::cell::RefCell;
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::pipe::Pipe;
+
+// ---- KISS framing ----
+
+pub const FEND: u8 = 0xC0;
+const FESC: u8 = 0xDB;
+const TFEND: u8 = 0xDC;
+const TFESC: u8 = 0xDD;
+
+// ---- RNode commands (Framing.h) ----
+
+const CMD_DATA: u8 = 0x00;
+const CMD_FREQUENCY: u8 = 0x01;
+const CMD_BANDWIDTH: u8 = 0x02;
+const CMD_TXPOWER: u8 = 0x03;
+const CMD_SF: u8 = 0x04;
+const CMD_CR: u8 = 0x05;
+const CMD_RADIO_STATE: u8 = 0x06;
+const CMD_DETECT: u8 = 0x08;
+const CMD_LEAVE: u8 = 0x0A;
+const CMD_ST_ALOCK: u8 = 0x0B;
+const CMD_LT_ALOCK: u8 = 0x0C;
+const CMD_READY: u8 = 0x0F;
+const CMD_STAT_RSSI: u8 = 0x23;
+const CMD_STAT_SNR: u8 = 0x24;
+const CMD_PLATFORM: u8 = 0x48;
+const CMD_MCU: u8 = 0x49;
+const CMD_FW_VERSION: u8 = 0x50;
+const CMD_RESET: u8 = 0x55;
+const CMD_ERROR: u8 = 0x90;
+
+const DETECT_REQ: u8 = 0x73;
+const DETECT_RESP: u8 = 0x46;
+const RESET_BYTE: u8 = 0xF8;
+const ERROR_QUEUE_FULL: u8 = 0x04;
+
+/// Reported firmware version: same as the official firmware these notes come
+/// from (1.86); Reticulum requires at least 1.52.
+const FW_VERSION: [u8; 2] = [0x01, 0x56];
+/// RSSI is sent as `dBm + 157` in one byte.
+const RSSI_OFFSET: i16 = 157;
+
+/// Largest packet the host may send (two LoRa frames minus their headers).
+pub const MTU: usize = 508;
+/// LoRa frame payload: one header byte + 254 data bytes.
+const SINGLE_DATA: usize = 254;
+const FLAG_SPLIT: u8 = 0x01;
+
+/// Platform / MCU bytes reported to the host (Boards.h).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    Nrf52,
+    Esp32,
+}
+
+impl Platform {
+    fn bytes(self) -> (u8, u8) {
+        match self {
+            Platform::Nrf52 => (0x70, 0x71),
+            Platform::Esp32 => (0x80, 0x81),
+        }
+    }
+}
+
+// ---- Mode state ----
+
+#[derive(Clone, Copy)]
+struct State {
+    active: bool,
+    radio_on: bool,
+    platform: Platform,
+    /// Host-provided radio settings (never saved).
+    settings: Settings,
+    st_alock: u16,
+    lt_alock: u16,
+}
+
+static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State {
+    active: false,
+    radio_on: false,
+    platform: Platform::Nrf52,
+    settings: Settings::UNCONFIGURED,
+    st_alock: 0,
+    lt_alock: 0,
+}));
+
+/// Everything for the host in RNode mode (command replies, received
+/// packets). The board's console task sends it out.
+pub static HOST_OUT: Pipe<CriticalSectionRawMutex, 2048> = Pipe::new();
+
+/// Board init: which platform/MCU bytes to report.
+pub fn set_platform(p: Platform) {
+    STATE.lock(|s| s.borrow_mut().platform = p);
+}
+
+/// Is the console in RNode mode? Boards mute their logs while it is.
+pub fn active() -> bool {
+    STATE.lock(|s| s.borrow().active)
+}
+
+/// The host went away (e.g. closed the port): back to normal operation.
+pub fn host_disconnected() {
+    leave();
+}
+
+fn enter() {
+    let base = settings::get();
+    STATE.lock(|s| {
+        let mut s = s.borrow_mut();
+        if s.active {
+            return;
+        }
+        s.active = true;
+        s.radio_on = false;
+        // Host decides the network; keep only the duty limit as a default.
+        s.settings = Settings { duty_percent: base.duty_percent, ..Settings::UNCONFIGURED };
+        s.st_alock = 0;
+        s.lt_alock = 0;
+    });
+    settings::CHANGED.signal(());
+}
+
+fn leave() {
+    let was = STATE.lock(|s| core::mem::replace(&mut s.borrow_mut().active, false));
+    if was {
+        settings::CHANGED.signal(());
+    }
+}
+
+/// Radio settings the node should use in RNode mode: `None` while the host
+/// hasn't turned the radio on (or the configuration is incomplete).
+pub(crate) fn radio_settings() -> Option<Settings> {
+    STATE.lock(|s| {
+        let s = s.borrow();
+        (s.radio_on && s.settings.is_complete()).then_some(s.settings)
+    })
+}
+
+/// RNode's preamble: enough symbols for ~24 ms (6 ms above 30 kbps), at
+/// least 18 (RNode_Firmware `Utilities.h`).
+fn rnode_preamble(s: &Settings) -> u16 {
+    let bw = s.bandwidth_hz as f32;
+    let sym_ms = (1u32 << s.sf) as f32 / bw * 1000.0;
+    let bitrate = s.sf as f32 * ((4.0 / s.cr as f32) / ((1u32 << s.sf) as f32 / (bw / 1000.0))) * 1000.0;
+    let target_ms = if bitrate > 30_000.0 { 24.0 - 18.0 } else { 24.0 };
+    let symbols = target_ms / sym_ms;
+    if symbols < 18.0 { 18 } else { libm_ceil(symbols) as u16 }
+}
+
+fn libm_ceil(x: f32) -> f32 {
+    let t = x as i32 as f32;
+    if t < x { t + 1.0 } else { t }
+}
+
+// ---- Output helpers ----
+
+/// One KISS frame: FEND, command, escaped payload, FEND.
+fn encode(cmd: u8, payload: &[u8]) -> heapless::Vec<u8, { 2 * MTU + 4 }> {
+    let mut buf = heapless::Vec::new();
+    let _ = buf.push(FEND);
+    let _ = buf.push(cmd);
+    for &b in payload {
+        let _ = match b {
+            FEND => buf.extend_from_slice(&[FESC, TFEND]),
+            FESC => buf.extend_from_slice(&[FESC, TFESC]),
+            b => buf.extend_from_slice(&[b]),
+        };
+    }
+    let _ = buf.push(FEND);
+    buf
+}
+
+/// Write one frame to the host (waits for room: the host is reading).
+async fn send(cmd: u8, payload: &[u8]) {
+    HOST_OUT.write_all(&encode(cmd, payload)).await;
+}
+
+/// Same, but never waits: used from the radio loop for received packets
+/// (dropped whole if the host isn't reading).
+fn try_send(cmd: u8, payload: &[u8]) {
+    let buf = encode(cmd, payload);
+    if HOST_OUT.free_capacity() >= buf.len() {
+        let _ = HOST_OUT.try_write(&buf);
+    }
+}
+
+// ---- Host -> device: KISS decoder and command handling ----
+
+/// What the console must hand to the node after a frame from the host.
+pub(crate) enum HostAction {
+    None,
+    /// Transmit this packet.
+    Data(heapless::Vec<u8, MTU>),
+    Reboot,
+}
+
+/// KISS frame decoder for the console's input. One per console.
+pub struct Decoder {
+    in_frame: bool,
+    escape: bool,
+    cmd: Option<u8>,
+    buf: heapless::Vec<u8, MTU>,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decoder {
+    pub const fn new() -> Self {
+        Self { in_frame: false, escape: false, cmd: None, buf: heapless::Vec::new() }
+    }
+
+    /// Feed one byte from the host. On the closing FEND of a complete frame,
+    /// returns `(command, payload)`.
+    fn push(&mut self, b: u8) -> Option<(u8, heapless::Vec<u8, MTU>)> {
+        if b == FEND {
+            let done = match (self.in_frame, self.cmd) {
+                (true, Some(c)) => Some((c, core::mem::take(&mut self.buf))),
+                _ => None,
+            };
+            self.in_frame = true;
+            self.escape = false;
+            self.cmd = None;
+            self.buf.clear();
+            return done;
+        }
+        if !self.in_frame {
+            return None;
+        }
+        if self.cmd.is_none() {
+            self.cmd = Some(b);
+            return None;
+        }
+        let b = if self.escape {
+            self.escape = false;
+            match b {
+                TFEND => FEND,
+                TFESC => FESC,
+                other => other,
+            }
+        } else if b == FESC {
+            self.escape = true;
+            return None;
+        } else {
+            b
+        };
+        let _ = self.buf.push(b);
+        None
+    }
+
+    /// Feed host bytes in RNode mode (enters it on the first FEND). Replies go
+    /// to [`HOST_OUT`]; packets and resets are returned for the node.
+    pub(crate) async fn feed(&mut self, b: u8) -> HostAction {
+        if b == FEND {
+            enter();
+        }
+        match self.push(b) {
+            Some((cmd, payload)) => handle(cmd, &payload).await,
+            None => HostAction::None,
+        }
+    }
+}
+
+fn u32_be(p: &[u8]) -> Option<u32> {
+    (p.len() >= 4).then(|| u32::from_be_bytes([p[0], p[1], p[2], p[3]]))
+}
+
+fn u16_be(p: &[u8]) -> Option<u16> {
+    (p.len() >= 2).then(|| u16::from_be_bytes([p[0], p[1]]))
+}
+
+/// Update the host settings, re-check whether the radio can run, and tell
+/// the node (it restarts its radio session).
+fn update(f: impl FnOnce(&mut State)) -> State {
+    let s = STATE.lock(|s| {
+        let mut s = s.borrow_mut();
+        f(&mut s);
+        // Like the real firmware: radio stays off with an invalid config.
+        if s.radio_on && (!s.settings.is_complete() || s.settings.validate().is_err()) {
+            s.radio_on = false;
+        }
+        // Network-neutral bits a real RNode uses.
+        s.settings.sync_word = 0x12;
+        s.settings.repeat = false;
+        s.settings.beacon_interval_s = 0;
+        if s.settings.is_complete() {
+            let pre = rnode_preamble(&s.settings);
+            s.settings.tx_preamble = pre;
+            s.settings.rx_preamble = pre;
+        }
+        *s
+    });
+    settings::CHANGED.signal(());
+    s
+}
+
+async fn handle(cmd: u8, p: &[u8]) -> HostAction {
+    let arg = p.first().copied();
+    match cmd {
+        CMD_DATA => {
+            if p.is_empty() {
+                return HostAction::None;
+            }
+            let mut v = heapless::Vec::new();
+            let _ = v.extend_from_slice(p);
+            return HostAction::Data(v);
+        }
+        CMD_DETECT if arg == Some(DETECT_REQ) => send(CMD_DETECT, &[DETECT_RESP]).await,
+        CMD_FW_VERSION => send(CMD_FW_VERSION, &FW_VERSION).await,
+        CMD_PLATFORM | CMD_MCU => {
+            let (platform, mcu) = STATE.lock(|s| s.borrow().platform).bytes();
+            send(cmd, &[if cmd == CMD_PLATFORM { platform } else { mcu }]).await
+        }
+        CMD_FREQUENCY => {
+            if let Some(f) = u32_be(p) {
+                let s = if f == 0 { STATE.lock(|s| *s.borrow()) } else { update(|s| s.settings.frequency_hz = f) };
+                send(CMD_FREQUENCY, &s.settings.frequency_hz.to_be_bytes()).await
+            }
+        }
+        CMD_BANDWIDTH => {
+            if let Some(bw) = u32_be(p) {
+                // Only bandwidths the SX126x has are accepted; the echo then
+                // differs and the host rejects the setup, as with a real RNode.
+                let s = if bw == 0 || !settings::BANDWIDTHS_HZ.contains(&bw) {
+                    STATE.lock(|s| *s.borrow())
+                } else {
+                    update(|s| s.settings.bandwidth_hz = bw)
+                };
+                send(CMD_BANDWIDTH, &s.settings.bandwidth_hz.to_be_bytes()).await
+            }
+        }
+        CMD_TXPOWER => {
+            if let Some(v) = arg {
+                let s = if v == 0xFF {
+                    STATE.lock(|s| *s.borrow())
+                } else {
+                    update(|s| s.settings.tx_power_dbm = (v as i8).clamp(-9, 22))
+                };
+                send(CMD_TXPOWER, &[s.settings.tx_power_dbm as u8]).await
+            }
+        }
+        CMD_SF => {
+            if let Some(v) = arg {
+                // Clamped to what this firmware supports (7..12).
+                let s = if v == 0xFF { STATE.lock(|s| *s.borrow()) } else { update(|s| s.settings.sf = v.clamp(7, 12)) };
+                send(CMD_SF, &[s.settings.sf]).await
+            }
+        }
+        CMD_CR => {
+            if let Some(v) = arg {
+                let s = if v == 0xFF { STATE.lock(|s| *s.borrow()) } else { update(|s| s.settings.cr = v.clamp(5, 8)) };
+                send(CMD_CR, &[s.settings.cr]).await
+            }
+        }
+        CMD_RADIO_STATE => {
+            let s = match arg {
+                Some(0x00) => update(|s| s.radio_on = false),
+                Some(0x01) => update(|s| s.radio_on = true),
+                _ => STATE.lock(|s| *s.borrow()),
+            };
+            send(CMD_RADIO_STATE, &[s.radio_on as u8]).await
+        }
+        CMD_ST_ALOCK | CMD_LT_ALOCK => {
+            if let Some(at) = u16_be(p) {
+                let at = if at >= 10_000 { 0 } else { at };
+                let s = update(|s| {
+                    if cmd == CMD_ST_ALOCK {
+                        s.st_alock = at;
+                    } else {
+                        s.lt_alock = at;
+                        // Long-term limit (percent * 100) -> our duty cycle.
+                        if at != 0 {
+                            s.settings.duty_percent = at.div_ceil(100).clamp(1, 100) as u8;
+                        }
+                    }
+                });
+                let v = if cmd == CMD_ST_ALOCK { s.st_alock } else { s.lt_alock };
+                send(cmd, &v.to_be_bytes()).await
+            }
+        }
+        CMD_READY => send(CMD_READY, &[0x01]).await,
+        CMD_LEAVE => leave(),
+        CMD_RESET if arg == Some(RESET_BYTE) => return HostAction::Reboot,
+        // Stats, display, Bluetooth, ROM, firmware update...: not supported.
+        _ => {}
+    }
+    HostAction::None
+}
+
+/// Report a full transmit queue to the host.
+pub(crate) fn queue_full() {
+    try_send(CMD_ERROR, &[ERROR_QUEUE_FULL]);
+}
+
+// ---- Over the air ----
+
+/// Split a host packet into one or two LoRa frames, each starting with the
+/// RNode header byte (random sequence nibble + split flag).
+pub(crate) fn frames(packet: &[u8], random: u8) -> heapless::Vec<heapless::Vec<u8, 255>, 2> {
+    let mut out = heapless::Vec::new();
+    let split = packet.len() > SINGLE_DATA;
+    let header = (random & 0xF0) | if split { FLAG_SPLIT } else { 0 };
+    for chunk in packet.chunks(SINGLE_DATA).take(2) {
+        let mut f = heapless::Vec::new();
+        let _ = f.push(header);
+        let _ = f.extend_from_slice(chunk);
+        let _ = out.push(f);
+    }
+    out
+}
+
+/// Reassembles received LoRa frames into host packets (RNode receive logic),
+/// with one addition: a repeated copy of the first half (e.g. echoed by a
+/// repeater) is ignored instead of being glued on as the second half.
+pub(crate) struct Reassembler {
+    seq: Option<u8>,
+    first_hash: u32,
+    buf: heapless::Vec<u8, MTU>,
+}
+
+impl Reassembler {
+    pub(crate) const fn new() -> Self {
+        Self { seq: None, first_hash: 0, buf: heapless::Vec::new() }
+    }
+
+    /// Feed one received LoRa frame; returns a complete packet when ready.
+    pub(crate) fn push(&mut self, frame: &[u8]) -> Option<heapless::Vec<u8, MTU>> {
+        let (&header, data) = frame.split_first()?;
+        let seq = header >> 4;
+        if header & FLAG_SPLIT == 0 {
+            self.seq = None;
+            self.buf.clear();
+            let mut v = heapless::Vec::new();
+            let _ = v.extend_from_slice(data);
+            return Some(v);
+        }
+        if self.seq == Some(seq) {
+            if crate::hash(data) == self.first_hash {
+                return None; // the first half again: keep waiting
+            }
+            let _ = self.buf.extend_from_slice(data);
+            self.seq = None;
+            return Some(core::mem::take(&mut self.buf));
+        }
+        // First half (or a new split packet replacing a stale half).
+        self.seq = Some(seq);
+        self.first_hash = crate::hash(data);
+        self.buf.clear();
+        let _ = self.buf.extend_from_slice(data);
+        None
+    }
+}
+
+/// Deliver a received packet to the host: RSSI, SNR, then the data.
+pub(crate) fn deliver(packet: &[u8], rssi_q: i16, snr_q: i16) {
+    let rssi = ((rssi_q >> 2) + RSSI_OFFSET).clamp(0, 255) as u8;
+    let snr = snr_q.clamp(-128, 127) as i8 as u8;
+    try_send(CMD_STAT_RSSI, &[rssi]);
+    try_send(CMD_STAT_SNR, &[snr]);
+    try_send(CMD_DATA, packet);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed_all(d: &mut Decoder, bytes: &[u8]) -> heapless::Vec<(u8, heapless::Vec<u8, MTU>), 8> {
+        let mut out = heapless::Vec::new();
+        for &b in bytes {
+            if let Some(f) = d.push(b) {
+                let _ = out.push(f);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn kiss_decoding() {
+        let mut d = Decoder::new();
+        // Reticulum's detect bundle.
+        let f = feed_all(&mut d, &[0xC0, 0x08, 0x73, 0xC0, 0x50, 0x00, 0xC0, 0x48, 0x00, 0xC0, 0x49, 0x00, 0xC0]);
+        assert_eq!(f.len(), 4);
+        assert_eq!((f[0].0, f[0].1.as_slice()), (0x08, &[0x73][..]));
+        assert_eq!(f[3].0, 0x49);
+        // Escaped data.
+        let f = feed_all(&mut d, &[0xC0, 0x00, 0x01, 0xDB, 0xDC, 0xDB, 0xDD, 0x02, 0xC0]);
+        assert_eq!(f[0].1.as_slice(), &[0x01, 0xC0, 0xDB, 0x02]);
+    }
+
+    #[test]
+    fn split_and_reassemble() {
+        let packet: heapless::Vec<u8, MTU> = (0..400u16).map(|i| i as u8).collect();
+        let fr = frames(&packet, 0xA7);
+        assert_eq!(fr.len(), 2);
+        assert_eq!(fr[0][0], 0xA1); // seq 0xA, split flag
+        assert_eq!(fr[0].len(), 255);
+        assert_eq!(fr[1].len(), 1 + 400 - 254);
+        let mut r = Reassembler::new();
+        assert!(r.push(&fr[0]).is_none());
+        // A repeater's echo of the first half must not complete the packet.
+        assert!(r.push(&fr[0]).is_none());
+        assert_eq!(r.push(&fr[1]).unwrap().as_slice(), packet.as_slice());
+        // Small packet: one frame, no split flag.
+        let fr = frames(b"hello", 0x30);
+        assert_eq!(fr.len(), 1);
+        assert_eq!(fr[0].as_slice(), b"\x30hello");
+        assert_eq!(r.push(&fr[0]).unwrap().as_slice(), b"hello");
+    }
+
+    #[test]
+    fn preamble_like_rnode() {
+        let s = Settings { frequency_hz: 869_618_000, bandwidth_hz: 62_500, sf: 8, cr: 5, ..Settings::UNCONFIGURED };
+        assert_eq!(rnode_preamble(&s), 18);
+        // SF12 @ 125 kHz: 32.8 ms symbols -> still the 18 minimum.
+        let s = Settings { sf: 12, bandwidth_hz: 125_000, ..s };
+        assert_eq!(rnode_preamble(&s), 18);
+        // SF7 @ 500 kHz: 21.9 kbps (below RNode's 30 kbps "fast" threshold),
+        // so 24 ms / 0.256 ms = 93.75 -> 94 symbols.
+        let s = Settings { sf: 7, bandwidth_hz: 500_000, ..s };
+        assert_eq!(rnode_preamble(&s), 94);
+    }
+}

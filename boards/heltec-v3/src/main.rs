@@ -76,6 +76,8 @@ async fn main(spawner: Spawner) {
 
     // Console: UART0 on the CP2102 (USB-C), 115200 baud.
     console::init();
+    // RNode mode reports an ESP32 to the host.
+    loratool_core::rnode::set_platform(loratool_core::rnode::Platform::Esp32);
     let uart = Uart::new(p.UART0, UartConfig::default().with_baudrate(115_200))
         .unwrap()
         .with_tx(p.GPIO43)

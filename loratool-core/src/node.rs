@@ -7,6 +7,8 @@
 //! - `beacon <s>`: send our own status beacon ([`crate::beacon`])
 //! - low-battery cutoff ([`crate::battery`])
 //! - duty-cycle limit on everything we transmit ([`crate::dutycycle`])
+//! - RNode modem mode: a host on the console drives the radio
+//!   ([`crate::rnode`]); repeating and beacons pause meanwhile
 //! - hardware requests from the shell: save settings, reboot, bootloader
 //!
 //! Radio cycle: listen -> (random back-off) -> CAD -> transmit -> listen ...
@@ -20,6 +22,7 @@ use crate::config::*;
 use crate::dutycycle::DutyCycle;
 use crate::hash;
 use crate::repeater::{Repeater, Verdict};
+use crate::rnode::{self, Reassembler};
 use crate::settings::{self, Settings};
 use crate::shell::{self, Request};
 use crate::text;
@@ -73,6 +76,8 @@ struct Node {
     beacons: beacon::Schedule,
     battery: Battery,
     duty: DutyCycle,
+    /// RNode mode: halves of split packets.
+    rnode_rx: Reassembler,
 }
 
 /// Why the listen phase ended.
@@ -107,6 +112,7 @@ impl Node {
             beacons: beacon::Schedule::new(),
             battery: Battery::new(),
             duty: DutyCycle::new(),
+            rnode_rx: Reassembler::new(),
         }
     }
 
@@ -119,6 +125,13 @@ impl Node {
     /// The chip reports both in quarter units, hence the `/ 4.0`.
     fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, s: &Settings) {
         self.stats.rx_ok += 1;
+        if rnode::active() {
+            // Modem mode: whole packets to the host, nothing else.
+            if let Some(packet) = self.rnode_rx.push(buf) {
+                rnode::deliver(&packet, rssi_q, snr_q);
+            }
+            return;
+        }
         let now = Instant::now();
         let h = hash(buf);
         let action = if self.battery.shutdown_pending {
@@ -150,6 +163,9 @@ impl Node {
     /// we don't forward it if another repeater echoes it back.
     async fn queue_beacon<B: Board>(&mut self, board: &mut B) {
         let now = Instant::now();
+        if rnode::active() {
+            return; // the host owns the channel
+        }
         self.beacons.sent(settings::get().beacon_interval_s, now);
         let st = Status {
             node_id: board.node_id(),
@@ -252,6 +268,22 @@ fn serve<B: Board>(req: Request, board: &mut B, node: Option<&mut Node>) {
             Some(n) => n.queue_text(board, &t),
             None => Err("radio is off (not configured, or low battery)"),
         }),
+        // RNode mode: queue the packet as one or two RNode frames (both, or
+        // none, so a half never goes out alone). Dropped while the radio is off.
+        Request::HostData(p) => {
+            if let Some(n) = node {
+                let fr = rnode::frames(&p, n.rng.next() as u8);
+                if QUEUE_LEN - n.queue.len() < fr.len() {
+                    rnode::queue_full();
+                    return;
+                }
+                for f in fr {
+                    let mut data = [0u8; 255];
+                    data[..f.len()].copy_from_slice(&f);
+                    let _ = n.queue.push_back(Frame { len: f.len() as u8, hash: hash(&f), data });
+                }
+            }
+        }
         Request::Reboot => board.reboot(),
         Request::Bootloader => board.enter_bootloader(),
     }
@@ -399,7 +431,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
     board: &mut B,
 ) -> Result<(), RadioError> {
     // Snapshot of the settings for this session; a change ends it.
-    let s = settings::get();
+    let Some(s) = effective() else { return Ok(()) };
     info!("radio ON: {}", s);
     lora.set_lora_sync_word(s.sync_word_sx126x()).await?;
     // "Modulation params" = how bits become chirps (SF, BW, CR, frequency).
@@ -485,14 +517,17 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
 async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B) {
     let _ = lora.enter_standby().await;
     loop {
-        let s = settings::get();
-        if s.is_complete() {
+        if effective().is_some() {
             return;
         }
-        warn!(
+        let s = settings::get();
+        // In RNode mode the host turns the radio on; the console is binary.
+        if !rnode::active() {
+            warn!(
             "radio OFF, not configured (missing: {}). Pick a network: 'preset' to list, 'preset <name>' or 'set ...', then 'save'",
-            s.missing()
-        );
+                s.missing()
+            );
+        }
         board.feed_watchdog();
         let wait = Timer::after_secs(WATCHDOG_FEED_S);
         if let Either3::Third(req) = select3(settings::CHANGED.wait(), wait, shell::REQUESTS.receive()).await {
@@ -539,8 +574,18 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     let now = Instant::now();
     node.battery.start(now);
     // Announce we're back soon, like after a boot.
-    node.beacons.soon(settings::get().beacon_interval_s, now);
+    node.beacons.soon(effective().map_or(0, |s| s.beacon_interval_s), now);
     Ok(())
+}
+
+/// The radio settings in force: the host's in RNode mode, otherwise the
+/// saved/shell ones. `None` = the radio must stay off.
+fn effective() -> Option<Settings> {
+    if rnode::active() {
+        rnode::radio_settings()
+    } else {
+        Some(settings::get()).filter(|s| s.is_complete())
+    }
 }
 
 /// Entry point for board crates: runs the node forever. Takes an
@@ -560,7 +605,7 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
     // The first beacon is scheduled by `session` from the current settings.
     node.battery.start(Instant::now());
     loop {
-        if !settings::get().is_complete() {
+        if effective().is_none() {
             wait_for_settings(lora, board).await;
             continue;
         }
