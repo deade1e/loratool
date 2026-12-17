@@ -1,12 +1,13 @@
 # lora-repeater
 
-A **blind LoRa repeater** for [MeshCore](https://github.com/meshcore-dev/MeshCore) and
-[RNode](https://unsigned.io/rnode/) / [Reticulum](https://reticulum.network/) traffic, written in
-Rust with [Embassy](https://embassy.dev/) and [lora-phy](https://github.com/lora-rs/lora-rs).
+A **blind LoRa repeater**, written in Rust with [Embassy](https://embassy.dev/) and
+[lora-phy](https://github.com/lora-rs/lora-rs).
 
 "Blind" means it never parses or modifies payloads. It hears a frame, checks it hasn't
 repeated it recently, waits a random moment, makes sure the channel is free, and sends the
-exact same bytes again. It doesn't care which protocol the frame belongs to.
+exact same bytes again. It works with any LoRa protocol that uses the configured radio
+settings; it has been tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
+[RNode](https://unsigned.io/rnode/) / [Reticulum](https://reticulum.network/).
 
 Built for unattended solar nodes: low-battery cutoff with automatic recovery, a hardware
 watchdog, and periodic status beacons so you can monitor a node you can't reach.
@@ -57,8 +58,10 @@ compile-time constants:
 | Preamble | 32 symbols TX, 32 RX (RNode sends 18; lower `RX_PREAMBLE_SYMBOLS` if RNode frames are missed) |
 | TX power | 22 dBm |
 
-Every node on the mesh must share frequency, bandwidth, SF, CR, sync word and IQ.
-Preamble length and TX power don't need to match.
+The defaults match the MeshCore and RNode nodes it was tested with. Change
+them to repeat any other LoRa network: every node must share frequency, bandwidth, SF, CR,
+sync word and IQ. Preamble length and TX power don't need to match. One build repeats one
+set of settings.
 
 ## Hardware
 
@@ -159,6 +162,8 @@ The layout is identified by the firmware version. Bump `version` in
 `boards/faketec-nrf52840/Cargo.toml` for every firmware you deploy.
 
 ## Testing with real nodes
+
+Example with the default settings, using MeshCore and RNode:
 
 1. Watch the log of the repeater.
 2. **MeshCore**: set a node to 869.618 MHz / 62.5 kHz / SF8 / CR5 and send an advert or a
