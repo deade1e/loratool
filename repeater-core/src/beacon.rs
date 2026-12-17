@@ -1,0 +1,194 @@
+//! Status beacon frame format.
+//!
+//! Binary, little-endian, fixed 46 bytes:
+//!
+//! | offset | size | field                                   |
+//! |--------|------|-----------------------------------------|
+//! | 0      | 3    | magic `b"LRB"` (LoRa Repeater Beacon)   |
+//! | 3      | 3    | firmware version: major, minor, patch   |
+//! | 6      | 4    | node id (board-specific unique id)      |
+//! | 10     | 4    | uptime, seconds                         |
+//! | 14     | 2    | battery mV (`0xFFFF` = unknown)         |
+//! | 16     | 4    | frames received with valid CRC          |
+//! | 20     | 4    | frames transmitted (incl. beacons)      |
+//! | 24     | 4    | dropped: duplicate                      |
+//! | 28     | 4    | dropped: CRC error                      |
+//! | 32     | 4    | dropped: header error                   |
+//! | 36     | 4    | dropped: queue full                     |
+//! | 40     | 4    | CAD found channel busy (back-offs)      |
+//! | 44     | 2    | temperature, 0.25 °C units, signed (`0x7FFF` = unknown) |
+//!
+//! There is no separate format-version byte: the layout is identified by the
+//! firmware version right after the magic. Every firmware since 0.2.0 uses
+//! this layout. **If a future firmware changes the layout, `decode` must pick
+//! the layout from the firmware version.**
+//!
+//! MeshCore / Reticulum nodes that hear a beacon treat it as an invalid packet
+//! and ignore it. Uptime changes every beacon, so two beacons never hash the same.
+
+pub const MAGIC: [u8; 3] = *b"LRB";
+pub const LEN: usize = 46;
+const TEMP_UNKNOWN: i16 = 0x7FFF;
+
+/// Counters kept by the repeater, reported in beacons.
+#[derive(Clone, Copy, Default)]
+pub struct Stats {
+    pub rx_ok: u32,
+    pub tx: u32,
+    pub dup: u32,
+    pub crc_err: u32,
+    pub header_err: u32,
+    pub queue_full: u32,
+    pub cad_busy: u32,
+}
+
+pub struct Status {
+    /// Firmware version (major, minor, patch).
+    pub firmware: [u8; 3],
+    pub node_id: u32,
+    pub uptime_s: u32,
+    pub battery_mv: Option<u16>,
+    /// Board temperature in 0.25 °C units (e.g. 128 = 32.0 °C).
+    pub temp_quarter_c: Option<i16>,
+    pub stats: Stats,
+}
+
+/// Parse "major.minor.patch" at compile time, e.g.
+/// `const V: [u8; 3] = parse_version(env!("CARGO_PKG_VERSION"));`
+/// Missing or non-numeric parts become 0; each part is truncated to a byte.
+pub const fn parse_version(s: &str) -> [u8; 3] {
+    let b = s.as_bytes();
+    let mut out = [0u8; 3];
+    let (mut part, mut i) = (0, 0);
+    while i < b.len() && part < 3 {
+        match b[i] {
+            b'.' => part += 1,
+            c @ b'0'..=b'9' => out[part] = out[part].wrapping_mul(10).wrapping_add(c - b'0'),
+            _ => break, // e.g. "-alpha" suffix
+        }
+        i += 1;
+    }
+    out
+}
+
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn put_u32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+impl Status {
+    pub fn encode(&self) -> [u8; LEN] {
+        let s = &self.stats;
+        let mut b = [0u8; LEN];
+        b[0..3].copy_from_slice(&MAGIC);
+        b[3..6].copy_from_slice(&self.firmware);
+        put_u32(&mut b, 6, self.node_id);
+        put_u32(&mut b, 10, self.uptime_s);
+        b[14..16].copy_from_slice(&self.battery_mv.unwrap_or(0xFFFF).to_le_bytes());
+        let counters = [s.rx_ok, s.tx, s.dup, s.crc_err, s.header_err, s.queue_full, s.cad_busy];
+        for (i, c) in counters.iter().enumerate() {
+            put_u32(&mut b, 16 + i * 4, *c);
+        }
+        b[44..46].copy_from_slice(&self.temp_quarter_c.unwrap_or(TEMP_UNKNOWN).to_le_bytes());
+        b
+    }
+
+    /// `None` if `buf` is not a beacon we understand.
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != LEN || buf[0..3] != MAGIC {
+            return None;
+        }
+        let mv = u16::from_le_bytes([buf[14], buf[15]]);
+        let t = i16::from_le_bytes([buf[44], buf[45]]);
+        let c = |i: usize| u32_at(buf, 16 + i * 4);
+        Some(Self {
+            firmware: [buf[3], buf[4], buf[5]],
+            node_id: u32_at(buf, 6),
+            uptime_s: u32_at(buf, 10),
+            battery_mv: (mv != 0xFFFF).then_some(mv),
+            temp_quarter_c: (t != TEMP_UNKNOWN).then_some(t),
+            stats: Stats {
+                rx_ok: c(0),
+                tx: c(1),
+                dup: c(2),
+                crc_err: c(3),
+                header_err: c(4),
+                queue_full: c(5),
+                cad_busy: c(6),
+            },
+        })
+    }
+}
+
+impl core::fmt::Display for Status {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let s = &self.stats;
+        let [a, b, c] = self.firmware;
+        write!(f, "id={:08x} fw={}.{}.{} up={}s bat=", self.node_id, a, b, c, self.uptime_s)?;
+        match self.battery_mv {
+            Some(mv) => write!(f, "{}mV", mv)?,
+            None => write!(f, "?")?,
+        }
+        match self.temp_quarter_c {
+            // Print quarter degrees as e.g. "31.25C" without floats.
+            Some(q) => {
+                let sign = if q < 0 { "-" } else { "" };
+                let a = q.unsigned_abs();
+                write!(f, " temp={}{}.{:02}C", sign, a / 4, (a % 4) * 25)?
+            }
+            None => write!(f, " temp=?")?,
+        }
+        write!(
+            f,
+            " rx={} tx={} dup={} crc={} hdr={} qfull={} cadbusy={}",
+            s.rx_ok, s.tx, s.dup, s.crc_err, s.header_err, s.queue_full, s.cad_busy
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Host-side tests: `cargo test` in repeater-core (runs on the PC, not the board).
+    extern crate std;
+    use super::*;
+    use std::format;
+
+    fn sample() -> Status {
+        Status {
+            firmware: [0, 2, 0],
+            node_id: 0x3de3_70a2,
+            uptime_s: 1862,
+            battery_mv: Some(4383),
+            temp_quarter_c: Some(-7), // -1.75 °C
+            stats: Stats { rx_ok: 3, tx: 3, dup: 1, crc_err: 0, header_err: 2, queue_full: 0, cad_busy: 1 },
+        }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let b = sample().encode();
+        assert_eq!(&b[0..6], b"LRB\x00\x02\x00");
+        let d = Status::decode(&b).unwrap();
+        let text = format!("{}", d);
+        assert_eq!(text, format!("{}", sample()));
+        assert!(text.contains("fw=0.2.0"));
+        assert!(text.contains("temp=-1.75C"));
+        assert!(text.contains("bat=4383mV"));
+    }
+
+    #[test]
+    fn rejects_other_frames() {
+        assert!(Status::decode(b"hello").is_none());
+        assert!(Status::decode(&sample().encode()[..45]).is_none());
+    }
+
+    #[test]
+    fn version_parse() {
+        assert_eq!(parse_version("0.2.0"), [0, 2, 0]);
+        assert_eq!(parse_version("1.12.3-alpha"), [1, 12, 3]);
+        assert_eq!(parse_version("3"), [3, 0, 0]);
+    }
+}

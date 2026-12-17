@@ -1,0 +1,15 @@
+[package]
+name = "repeater-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Hardware-independent blind LoRa repeater logic (no_std)"
+
+# Portable: no MCU-specific crates here. Each board crate supplies the radio
+# (any lora-phy RadioKind), an embassy-time driver, a `log` backend and a seed.
+[dependencies]
+lora-phy = { git = "https://github.com/lora-rs/lora-rs", rev = "fdc0f74" }
+embassy-time = "0.5"
+embassy-futures = "0.1"
+heapless = "0.9"
+log = "0.4"

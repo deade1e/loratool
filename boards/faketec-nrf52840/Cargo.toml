@@ -1,0 +1,37 @@
+[package]
+name = "faketec-nrf52840"
+# Reported in status beacons: bump it for every firmware you deploy.
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Blind LoRa repeater firmware for Faketec v4 (ProMicro nRF52840 + HT-RA62)"
+
+[dependencies]
+repeater-core = { path = "../../repeater-core" }
+lora-phy = { git = "https://github.com/lora-rs/lora-rs", rev = "fdc0f74" }
+
+# nRF52840 HAL + Embassy runtime pieces.
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
+embassy-time = "0.5"
+embassy-nrf = { version = "0.11", features = ["nrf52840", "time-driver-rtc1", "gpiote", "time", "unstable-pac", "nfc-pins-as-gpio"] }
+embassy-sync = "0.9"
+embassy-futures = "0.1"
+# 0.6 matches the embassy-usb-driver version embassy-nrf 0.11 implements.
+embassy-usb = "0.6"
+embedded-hal-bus = { version = "0.3", features = ["async"] }
+cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
+cortex-m-rt = "0.7.3"
+heapless = "0.9"
+static_cell = "2"
+log = "0.4"
+
+[features]
+# Radio module fitted on the Faketec. Default: HT-RA62 (has a 1.8 V TCXO).
+# Build with `--features ra01sh` for an Ai-Thinker RA-01SH (plain crystal, no TCXO).
+ra01sh = []
+
+[profile.release]
+debug = 2          # symbols only live in the ELF, not in the flashed image
+opt-level = "s"
+lto = true
+codegen-units = 1

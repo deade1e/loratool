@@ -1,0 +1,9 @@
+[build]
+# Cortex-M4F with hardware float (the nRF52840's CPU). `cargo build` always
+# cross-compiles for it; there is nothing to run on the host.
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+# --nmagic: don't page-align sections (flash is tiny).
+# -Tlink.x: cortex-m-rt linker script (vector table, sections; uses memory.x).
+rustflags = ["-C", "link-arg=--nmagic", "-C", "link-arg=-Tlink.x"]

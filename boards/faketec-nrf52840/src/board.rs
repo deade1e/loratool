@@ -1,0 +1,105 @@
+//! Faketec v4 (ProMicro nRF52840) + HT-RA62 or RA-01SH (SX1262 modules) hardware settings.
+//!
+//! Pin names are nRF52840 "Port.Pin" numbers (P1.11 = port 1, pin 11).
+//!   SCK P1.11, MISO P0.02, MOSI P1.15  -> SPI bus to the radio
+//!   NSS  P1.13 -> SPI chip select (active low)
+//!   RESET P0.09 -> radio reset (active low)
+//!   BUSY P0.29 -> radio says "I'm still processing the last command, wait"
+//!   DIO1 P0.10 -> radio interrupt line (RX done, TX done, CAD done, ...)
+//!   RXEN P0.17 -> antenna switch "receive" enable (harmless if unconnected)
+//!   P0.13      -> ProMicro external 3V3 rail switch (HIGH = on)
+//! The pins themselves are wired up in `main.rs` (Embassy hands them out as
+//! typed singletons, so they can't be plain constants).
+
+/// The HT-RA62 uses a TCXO (temperature-compensated crystal oscillator) for
+/// frequency stability; the SX1262 powers it from its DIO3 pin at 1.8 V.
+/// The RA-01SH has a plain crystal instead (build with `--features ra01sh`).
+/// Same pins on both. Wrong setting = radio never finishes RX/TX (no clock).
+pub const TCXO_1V8: bool = !cfg!(feature = "ra01sh");
+// DIO2 as RF switch: the SX1262 itself drives the antenna TX/RX switch via
+// DIO2. Enabled by default by lora-phy's `Sx1262` variant.
+
+/// Use the SX1262's internal DC-DC converter instead of its LDO: same
+/// performance, less current.
+pub const USE_DCDC: bool = true;
+/// "Boosted" receive gain: a few dB more sensitivity for ~0.7 mA more
+/// current (SX1262 datasheet: 4.6 mA vs 5.3 mA in RX with DC-DC).
+pub const RX_BOOST: bool = true;
+
+// ---- Status beacon, low-power and watchdog support ----
+
+/// Hardware watchdog timeout. Must be well above `WATCHDOG_FEED_S` (60 s).
+/// Also leaves 5 minutes to copy a UF2: a soft reset (e.g. panic reboot) does
+/// not stop a running nRF52 watchdog, and it may keep counting inside the
+/// bootloader too (not verified for these bootloader versions).
+pub const WATCHDOG_TIMEOUT_S: u32 = 300;
+
+use embassy_nrf::pac;
+use embassy_nrf::saadc::Saadc;
+use embassy_nrf::temp::Temp;
+use embassy_nrf::wdt::WatchdogHandle;
+
+/// Faketec battery divider: 2x 1 MOhm, so P0.31 sees half the battery voltage.
+/// Calibrate against a multimeter if the reading is off.
+pub const VBAT_DIVIDER: u32 = 2;
+/// ADC full scale: internal 0.6 V reference with gain 1/6 = 3.6 V over 12 bits.
+const ADC_FULL_SCALE_MV: u32 = 3600;
+const ADC_MAX: u32 = 4096;
+
+/// What `repeater-core` needs from this board besides the radio.
+pub struct Faketec {
+    pub adc: Saadc<'static, 1>,
+    /// nRF52840 on-die temperature sensor (±5 °C accuracy, 0.25 °C steps).
+    /// The chip barely self-heats, so it tracks the inside of the box.
+    pub temp: Temp<'static>,
+    /// `None` if the watchdog couldn't be started (see `main.rs`).
+    pub wdt: Option<WatchdogHandle>,
+}
+
+impl repeater_core::Board for Faketec {
+    /// This crate's `Cargo.toml` version, baked in at compile time.
+    fn firmware_version(&self) -> [u8; 3] {
+        const V: [u8; 3] = repeater_core::beacon::parse_version(env!("CARGO_PKG_VERSION"));
+        V
+    }
+
+    /// Factory-programmed 64-bit device ID (FICR), lower 32 bits.
+    fn node_id(&self) -> u32 {
+        pac::FICR.deviceid(0).read()
+    }
+
+    /// The main remaining draw once the radio sleeps is the 32 MHz crystal
+    /// (forced on at boot for USB, a few hundred uA). Stop it unless USB is
+    /// plugged in; the CPU then idles on the internal clock with only the
+    /// 32 kHz timer running, waking for the periodic battery check.
+    fn feed_watchdog(&mut self) {
+        if let Some(w) = &mut self.wdt {
+            w.pet();
+        }
+    }
+
+    async fn enter_low_power(&mut self) {
+        if !pac::POWER.usbregstatus().read().vbusdetect() {
+            pac::CLOCK.tasks_hfclkstop().write_value(1);
+        }
+    }
+
+    async fn exit_low_power(&mut self) {
+        pac::CLOCK.events_hfclkstarted().write_value(0);
+        pac::CLOCK.tasks_hfclkstart().write_value(1);
+        while pac::CLOCK.events_hfclkstarted().read() == 0 {}
+    }
+
+    async fn temperature_quarter_c(&mut self) -> Option<i16> {
+        // The sensor returns a fixed-point value; its raw bits are 0.25 °C units.
+        Some(self.temp.read().await.to_bits() as i16)
+    }
+
+    async fn battery_mv(&mut self) -> Option<u16> {
+        let mut buf = [0i16; 1];
+        self.adc.sample(&mut buf).await;
+        // Can read slightly negative near 0 V due to offset error.
+        let raw = buf[0].max(0) as u32;
+        Some((raw * ADC_FULL_SCALE_MV * VBAT_DIVIDER / ADC_MAX) as u16)
+    }
+}
