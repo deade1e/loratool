@@ -21,6 +21,7 @@
 //! set repeat on|off        retransmit received frames (default off)
 //! set duty 10              max % of each hour transmitting, off = no limit
 //! set sniff on|off         hex dump of every received frame (session only)
+//! send <text>              transmit a text message (see `text.rs`)
 //! preset                   list named presets (MeshCore, Meshtastic)
 //! preset mc-eu-uk-narrow   apply one (not saved)
 //! clear                    unset everything: radio goes silent (not saved)
@@ -49,21 +50,27 @@ pub trait Console {
     fn write(&mut self, text: &str) -> impl Future<Output = ()>;
 }
 
-/// Hardware actions the shell asks the node to carry out with its board.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Actions the shell asks the node to carry out (it owns the board and radio).
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Request {
-    /// Save `settings::get()`; the result comes back on [`SAVE_RESULT`].
+    /// Save `settings::get()`; the result comes back on [`REPLY`].
     Save,
+    /// Queue a text message; the result comes back on [`REPLY`].
+    Send(Line),
     Reboot,
     Bootloader,
 }
 
+/// A shell line (the line editor's capacity).
+pub(crate) type Line = heapless::String<96>;
+
 pub(crate) static REQUESTS: Channel<CriticalSectionRawMutex, Request, 1> = Channel::new();
-pub(crate) static SAVE_RESULT: Signal<CriticalSectionRawMutex, Result<(), ()>> = Signal::new();
+/// The node's answer to `Save` / `Send`: `Err` carries the reason.
+pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str>> = Signal::new();
 
 /// Line editor + command runner. One per console (e.g. per serial port).
 pub struct Shell {
-    line: heapless::String<96>,
+    line: Line,
 }
 
 impl Default for Shell {
@@ -133,14 +140,27 @@ async fn run<C: Console>(line: &str, p: &mut C) {
         Action::None => {}
         Action::Save => {
             let s = settings::get();
-            SAVE_RESULT.reset();
+            REPLY.reset();
             REQUESTS.send(Request::Save).await;
-            let msg = match SAVE_RESULT.wait().await {
-                Ok(()) if s.is_complete() => "saved",
-                Ok(()) => "stored settings erased: the board will boot unconfigured",
-                Err(()) => "error: saving failed",
-            };
-            write_text(p, msg).await;
+            match REPLY.wait().await {
+                Ok(()) if s.is_complete() => write_text(p, "saved").await,
+                Ok(()) => write_text(p, "stored settings erased: the board will boot unconfigured").await,
+                Err(e) => {
+                    write_text(p, "error: ").await;
+                    write_text(p, e).await;
+                }
+            }
+        }
+        Action::Send(text) => {
+            REPLY.reset();
+            REQUESTS.send(Request::Send(text)).await;
+            match REPLY.wait().await {
+                Ok(()) => write_text(p, "queued, sent after the usual back-off").await,
+                Err(e) => {
+                    write_text(p, "error: ").await;
+                    write_text(p, e).await;
+                }
+            }
         }
         Action::Reboot | Action::Bootloader => {
             let bootloader = action == Action::Bootloader;
@@ -155,11 +175,13 @@ async fn run<C: Console>(line: &str, p: &mut C) {
 }
 
 /// What has to happen after a command, besides its text reply.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Action {
     None,
     /// Save `settings::get()` (see `Board::save_settings`).
     Save,
+    /// Transmit a text message.
+    Send(Line),
     Reboot,
     /// Reboot into the bootloader.
     Bootloader,
@@ -179,6 +201,7 @@ commands:
   set repeat <on|off>      repeat received frames (off = listen/log only)
   set duty <percent|off>   max share of each hour transmitting (EU 869.4-869.65: 10)
   set sniff <on|off>       hex dump every received frame (session only, never saved)
+  send <text>              transmit a text message, shown by loratool nodes that hear it
   preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
   preset <name>            apply a preset (not saved)
   clear                    unset everything, radio silent (not saved)
@@ -269,6 +292,15 @@ fn handle(line: &str, out: &mut impl Write) -> Action {
             let _ = out.write_str("ok, all cleared, radio OFF (not saved; 'save' erases the stored settings)");
         }
         "save" => return Action::Save,
+        "send" => {
+            // Keep the text as typed, spaces included.
+            let text = line.trim_start().strip_prefix("send").unwrap_or("").trim();
+            if text.is_empty() {
+                let _ = out.write_str("usage: send <text>");
+            } else if let Ok(t) = Line::try_from(text) {
+                return Action::Send(t);
+            }
+        }
         "reboot" => return Action::Reboot,
         "dfu" | "bootloader" => return Action::Bootloader,
         _ => {
@@ -408,7 +440,7 @@ mod tests {
             // save is a request to the node (played here by `fake_node`).
             let fake_node = async {
                 assert_eq!(REQUESTS.receive().await, Request::Save);
-                SAVE_RESULT.signal(Ok(()));
+                REPLY.signal(Ok(()));
             };
             embassy_futures::join::join(sh.feed(b"save\r", &mut m), fake_node).await;
             // Only sf is set, so the settings are incomplete: save erases.

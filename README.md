@@ -208,6 +208,7 @@ saved to flash
 | `set sniff <on\|off>` | also log every received payload as a hex dump (offset, hex, ASCII). Session only: off after every boot, never saved |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
+| `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to ~90 characters from the shell); loratool nodes that hear it log `TEXT from <id>: <text>` |
 | `clear` | unset everything, radio off (`save` then erases the stored settings) |
 | `save` | store in flash (page `0xF3000`, just below the bootloader) |
 | `reboot` | restart |

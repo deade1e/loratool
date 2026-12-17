@@ -47,6 +47,7 @@ pub mod presets;
 mod repeater;
 pub mod settings;
 pub mod shell;
+pub mod text;
 
 pub use board::Board;
 pub use node::run;

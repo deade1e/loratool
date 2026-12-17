@@ -22,6 +22,7 @@ use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::settings::{self, Settings};
 use crate::shell::{self, Request};
+use crate::text;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Deque;
@@ -160,11 +161,14 @@ impl Node {
                 info!("  {}", hexdump_line(i * 16, chunk));
             }
         }
-        // Another node's status beacon: show it decoded (first copy only).
-        if !verdict.starts_with("DROP")
-            && let Some(st) = Status::decode(buf)
-        {
-            info!("BEACON heard: {}", st);
+        // Another node's status beacon or text message: show it decoded
+        // (first copy only).
+        if !verdict.starts_with("DROP") {
+            if let Some(st) = Status::decode(buf) {
+                info!("BEACON heard: {}", st);
+            } else if let Some((id, msg)) = text::decode(buf) {
+                info!("TEXT from {:08x}: {}", id, msg);
+            }
         }
     }
 
@@ -194,6 +198,24 @@ impl Node {
         let _ = self.queue.push_back(f);
         self.repeater.remember(h, now);
         info!("BEACON queued: {}", st);
+    }
+
+    /// `send` from the shell: queue a text message like a beacon (same
+    /// back-off, CAD and duty cycle), remembering its hash so an echo from a
+    /// repeater isn't forwarded back.
+    fn queue_text<B: Board>(&mut self, board: &mut B, msg: &str) -> Result<(), &'static str> {
+        if self.battery.shutdown_pending {
+            return Err("low battery: shutting down");
+        }
+        if self.queue.is_full() {
+            return Err("transmit queue full, try again");
+        }
+        let (bytes, len) = text::encode(board.node_id(), msg).ok_or("message empty or too long")?;
+        let h = hash(&bytes[..len]);
+        let _ = self.queue.push_back(Frame { len: len as u8, hash: h, data: bytes });
+        self.repeater.remember(h, Instant::now());
+        info!("TEXT queued: {}", msg);
+        Ok(())
     }
 
     /// Periodic battery check; on cutoff, count it (so the final beacon
@@ -235,10 +257,15 @@ fn hexdump_line(offset: usize, chunk: &[u8]) -> heapless::String<80> {
     line
 }
 
-/// Carry out a hardware request from the shell with the board we own.
-fn serve<B: Board>(req: Request, board: &mut B) {
+/// Carry out a request from the shell. `node` is `None` while the radio is
+/// off (unconfigured or low battery): then nothing can be transmitted.
+fn serve<B: Board>(req: Request, board: &mut B, node: Option<&mut Node>) {
     match req {
-        Request::Save => shell::SAVE_RESULT.signal(board.save_settings(&settings::get())),
+        Request::Save => shell::REPLY.signal(board.save_settings(&settings::get()).map_err(|_| "saving failed")),
+        Request::Send(t) => shell::REPLY.signal(match node {
+            Some(n) => n.queue_text(board, &t),
+            None => Err("radio is off (not configured, or low battery)"),
+        }),
         Request::Reboot => board.reboot(),
         Request::Bootloader => board.enter_bootloader(),
     }
@@ -286,6 +313,11 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // every BATT_CHECK_S) proves the main loop is alive.
         board.feed_watchdog();
 
+        // Something queued (received, beacon, `send`): start the back-off.
+        if deadline.is_none() && !node.queue.is_empty() {
+            deadline = Some(Instant::now() + node.rng.delay());
+        }
+
         // Next moment we may be allowed to transmit...
         let tx_wake = match (deadline, in_flight_until) {
             (Some(d), Some(f)) => Some(d.max(f)),
@@ -303,7 +335,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
 
         match select4(lora.wait_for_irq(), timer, settings::CHANGED.wait(), shell::REQUESTS.receive()).await {
             Either4::Third(()) => return Ok(Listen::SettingsChanged),
-            Either4::Fourth(req) => serve(req, board),
+            Either4::Fourth(req) => serve(req, board, Some(node)),
             Either4::First(r) => {
                 r?;
                 // Read which interrupt flags are set, then clear them so DIO1
@@ -479,7 +511,7 @@ async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoR
         board.feed_watchdog();
         let wait = Timer::after_secs(WATCHDOG_FEED_S);
         if let Either3::Third(req) = select3(settings::CHANGED.wait(), wait, shell::REQUESTS.receive()).await {
-            serve(req, board);
+            serve(req, board, None);
         }
     }
 }
@@ -505,7 +537,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
         // Wait in chunks so the watchdog is fed; still serve the shell.
         for _ in 0..BATT_SLEEP_CHECK_S.div_ceil(WATCHDOG_FEED_S) {
             if let Either::Second(req) = select(Timer::after_secs(WATCHDOG_FEED_S), shell::REQUESTS.receive()).await {
-                serve(req, board);
+                serve(req, board, None);
             }
             board.feed_watchdog();
         }
