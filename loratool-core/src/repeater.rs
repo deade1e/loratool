@@ -103,13 +103,15 @@ pub struct Repeater {
 }
 
 impl Repeater {
-    /// Called for every frame that passed the radio's CRC check.
+    /// Called for every frame that passed the radio's CRC check. With
+    /// `repeat` off the frame is only logged (and its hash remembered, so
+    /// echoes still show as duplicates); nothing is queued for transmission.
     ///
     /// RSSI = received signal strength (dBm, closer to 0 is stronger).
     /// SNR = signal-to-noise ratio (dB). LoRa can decode below the noise floor,
     /// so negative SNR (down to about -10 dB at SF8) is normal for weak links.
     /// The chip reports both in quarter units, hence the `/ 4.0`.
-    fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16) {
+    fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, repeat: bool) {
         self.rx_count += 1;
         let now = Instant::now();
         let h = hash(buf);
@@ -121,6 +123,9 @@ impl Repeater {
         } else if self.dedup.seen(h, now) {
             self.stats.dup += 1;
             "DROP dup"
+        } else if !repeat {
+            self.dedup.insert(h, now);
+            "heard (repeat off)"
         } else if self.queue.is_full() {
             self.stats.queue_full += 1;
             "DROP queue-full"
@@ -141,9 +146,10 @@ impl Repeater {
             verdict,
             self.queue.len()
         );
-        // Another repeater's status beacon: show it decoded. The frame itself
-        // was handled above like any other (forwarded unchanged).
-        if verdict == "QUEUED"
+        // Another node's status beacon: show it decoded (first copy only).
+        // The frame itself was handled above like any other.
+        if (verdict == "QUEUED" || !repeat)
+            && !verdict.starts_with("DROP")
             && let Some(st) = Status::decode(buf)
         {
             info!("BEACON heard: {}", st);
@@ -276,7 +282,7 @@ async fn rx_phase<RK: RadioKind, DLY: DelayNs, B: Board>(
                     Ok(Some(IrqState::Done)) => {
                         in_flight_until = None;
                         let (len, st) = lora.get_rx_result(rx_params, buf).await?;
-                        rep.on_rx(&buf[..len as usize], st.rssi.quarter_dbm(), st.snr.quarter_db());
+                        rep.on_rx(&buf[..len as usize], st.rssi.quarter_dbm(), st.snr.quarter_db(), s.repeat);
                     }
                     // Preamble or header seen: a frame is on its way.
                     Ok(Some(IrqState::PreambleReceived)) => {

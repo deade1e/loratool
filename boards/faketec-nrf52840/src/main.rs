@@ -1,9 +1,9 @@
 //! Faketec v4 (ProMicro nRF52840 + HT-RA62) board crate.
 //!
 //! Everything nRF52840-specific lives here: clocks, pins, SPI, USB logging,
-//! hardware RNG, panic handling. The repeater itself is `repeater-core`.
+//! hardware RNG, panic handling. The repeater itself is `loratool-core`.
 //! To port to another MCU (e.g. ESP32), write a new board crate that does the
-//! same setup with that chip's HAL and calls `repeater_core::run_forever`.
+//! same setup with that chip's HAL and calls `loratool_core::run_forever`.
 //!
 //! Embedded notes: hardware blocks (pins, SPI, USB, RNG) are singleton values
 //! handed out once by `embassy_nrf::init()`. Owning `p.P0_13` is what lets you
@@ -30,8 +30,8 @@ use log::{error, info};
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use repeater_core::settings;
-use repeater_core::{Repeater, run_forever};
+use loratool_core::settings;
+use loratool_core::{Repeater, run_forever};
 
 // Hook hardware interrupt vectors to the Embassy drivers that need them.
 // Each driver wakes its pending futures from its interrupt handler.
@@ -172,9 +172,9 @@ async fn main(spawner: Spawner) {
     // Give the host time to open the serial port before the banner.
     Timer::after_secs(2).await;
     info!(
-        "lora-repeater v{} ({})",
+        "loratool v{} ({})",
         env!("CARGO_PKG_VERSION"),
-        if TCXO_1V8 { "HT-RA62, TCXO" } else { "RA-01SH, XTAL" }
+        BOARD_NAME
     );
     match saved {
         Some(s) => info!("settings (from flash): {}", s),

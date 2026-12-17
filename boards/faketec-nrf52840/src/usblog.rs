@@ -2,14 +2,14 @@
 //! shell in.
 //!
 //! Logs: this module is the backend for the standard `log` crate facade, so
-//! `log::info!()` etc. work from any crate (including `repeater-core`). A call
+//! `log::info!()` etc. work from any crate (including `loratool-core`). A call
 //! never blocks: it formats into a stack buffer and pushes the bytes into a
 //! global `Pipe` (a fixed-size byte ring buffer). The USB task drains the pipe
 //! to the host. If nobody is reading, the pipe fills and new lines are
 //! dropped, so the radio loop is never slowed down by logging.
 //!
 //! Shell: typed characters are echoed and collected into a line; on Enter the
-//! line goes to `repeater_core::shell::handle`, and the board carries out what
+//! line goes to `loratool_core::shell::handle`, and the board carries out what
 //! only it can do (save to flash, reboot, enter the bootloader).
 
 use crate::board;
@@ -24,8 +24,8 @@ use embassy_sync::pipe::Pipe;
 use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
-use repeater_core::settings;
-use repeater_core::shell::{self, Action};
+use loratool_core::settings;
+use loratool_core::shell::{self, Action};
 use static_cell::StaticCell;
 
 // `CriticalSectionRawMutex` = safe to touch from any task or interrupt
@@ -122,8 +122,8 @@ type UsbDriver = Driver<'static, HardwareVbusDetect>;
 pub async fn usb_task(driver: UsbDriver, mut nvmc: Nvmc<'static>) {
     // USB device descriptor: vendor/product IDs and the strings the host shows.
     let mut config = Config::new(0x1209, 0x0001); // pid.codes test VID/PID
-    config.manufacturer = Some("lora-repeater");
-    config.product = Some("LoRa blind repeater");
+    config.manufacturer = Some("loratool");
+    config.product = Some("loratool");
     config.serial_number = Some("0001");
     config.max_power = 100;
     config.max_packet_size_0 = 64;

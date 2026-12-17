@@ -16,6 +16,13 @@
 /// The RA-01SH has a plain crystal instead (build with `--features ra01sh`).
 /// Same pins on both. Wrong setting = radio never finishes RX/TX (no clock).
 pub const TCXO_1V8: bool = !cfg!(feature = "ra01sh");
+
+/// Shown in the boot banner.
+pub const BOARD_NAME: &str = if cfg!(feature = "ra01sh") {
+    "Faketec v4, ProMicro nRF52840 + RA-01SH (crystal)"
+} else {
+    "Faketec v4, ProMicro nRF52840 + HT-RA62 (TCXO)"
+};
 // DIO2 as RF switch: the SX1262 itself drives the antenna TX/RX switch via
 // DIO2. Enabled by default by lora-phy's `Sx1262` variant.
 
@@ -46,7 +53,7 @@ pub const VBAT_DIVIDER: u32 = 2;
 const ADC_FULL_SCALE_MV: u32 = 3600;
 const ADC_MAX: u32 = 4096;
 
-/// What `repeater-core` needs from this board besides the radio.
+/// What `loratool-core` needs from this board besides the radio.
 pub struct Faketec {
     pub adc: Saadc<'static, 1>,
     /// nRF52840 on-die temperature sensor (±5 °C accuracy, 0.25 °C steps).
@@ -58,10 +65,10 @@ pub struct Faketec {
     pub reset: ResetInfo,
 }
 
-impl repeater_core::Board for Faketec {
+impl loratool_core::Board for Faketec {
     /// This crate's `Cargo.toml` version, baked in at compile time.
     fn firmware_version(&self) -> [u8; 3] {
-        const V: [u8; 3] = repeater_core::beacon::parse_version(env!("CARGO_PKG_VERSION"));
+        const V: [u8; 3] = loratool_core::beacon::parse_version(env!("CARGO_PKG_VERSION"));
         V
     }
 
@@ -112,7 +119,7 @@ impl repeater_core::Board for Faketec {
 
 // ---- Reset reason and watchdog-reset counter ----
 
-use repeater_core::beacon::{ResetInfo, ResetReason};
+use loratool_core::beacon::{ResetInfo, ResetReason};
 
 /// Kept in RAM the startup code does not clear (`.uninit` section), so it
 /// survives watchdog and software resets. Power loss scrambles RAM: the magic
@@ -176,7 +183,7 @@ pub fn reset_info_at_boot(resetreas: u32) -> ResetInfo {
 
 use embassy_nrf::nvmc::{Nvmc, PAGE_SIZE};
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
-use repeater_core::settings::Settings;
+use loratool_core::settings::Settings;
 
 /// One 4 KB flash page just below the UF2 bootloader (0xF4000), excluded
 /// from the application in `memory.x`. Flashing a UF2 only writes the pages

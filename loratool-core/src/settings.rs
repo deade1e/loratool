@@ -38,6 +38,8 @@ pub struct Settings {
     pub tx_power_dbm: i8,
     /// Seconds between status beacons; 0 = off.
     pub beacon_interval_s: u32,
+    /// Retransmit received frames (blind repeater). Off = listen and log only.
+    pub repeat: bool,
 }
 
 impl Settings {
@@ -52,6 +54,7 @@ impl Settings {
         rx_preamble: DEFAULT_RX_PREAMBLE,
         tx_power_dbm: DEFAULT_TX_POWER_DBM,
         beacon_interval_s: DEFAULT_BEACON_INTERVAL_S,
+        repeat: false,
     };
 
     /// Reject anything the radio can't do, so a typo can't leave it in an
@@ -181,10 +184,11 @@ impl Settings {
     // ---- Flash storage ----
 
     /// Stored size; a multiple of 4 so it can be written to NOR flash as is.
-    pub const STORED_LEN: usize = 28;
+    pub const STORED_LEN: usize = 32;
     const MAGIC: [u8; 3] = *b"LRS";
-    /// Bump if the stored layout changes; old data is then ignored (defaults).
-    const LAYOUT: u8 = 1;
+    /// Bump if the stored layout changes; data in another layout is ignored
+    /// and the board boots unconfigured.
+    const LAYOUT: u8 = 2;
 
     pub fn to_bytes(&self) -> [u8; Self::STORED_LEN] {
         let mut b = [0u8; Self::STORED_LEN];
@@ -199,8 +203,10 @@ impl Settings {
         b[16..18].copy_from_slice(&self.tx_preamble.to_le_bytes());
         b[18..20].copy_from_slice(&self.rx_preamble.to_le_bytes());
         b[20..24].copy_from_slice(&self.beacon_interval_s.to_le_bytes());
-        let sum = crate::repeater::hash(&b[..24]);
-        b[24..28].copy_from_slice(&sum.to_le_bytes());
+        b[24] = self.repeat as u8;
+        // b[25..28] reserved (0)
+        let sum = crate::repeater::hash(&b[..28]);
+        b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
     }
 
@@ -210,8 +216,8 @@ impl Settings {
         if b.len() < Self::STORED_LEN || b[0..3] != Self::MAGIC || b[3] != Self::LAYOUT {
             return None;
         }
-        let sum = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
-        if sum != crate::repeater::hash(&b[..24]) {
+        let sum = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
+        if sum != crate::repeater::hash(&b[..28]) {
             return None;
         }
         let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
@@ -225,6 +231,7 @@ impl Settings {
             tx_preamble: u16::from_le_bytes([b[16], b[17]]),
             rx_preamble: u16::from_le_bytes([b[18], b[19]]),
             beacon_interval_s: u32_at(20),
+            repeat: b[24] != 0,
         };
         (s.validate().is_ok() && s.is_complete()).then_some(s)
     }
@@ -257,9 +264,10 @@ impl core::fmt::Display for Settings {
             self.sync_word, self.tx_preamble, self.rx_preamble, self.tx_power_dbm
         )?;
         match self.beacon_interval_s {
-            0 => write!(f, "off"),
-            s => write!(f, "{}s", s),
+            0 => write!(f, "off")?,
+            s => write!(f, "{}s", s)?,
         }
+        write!(f, " repeat={}", if self.repeat { "on" } else { "off" })
     }
 }
 

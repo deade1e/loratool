@@ -1,8 +1,10 @@
-//! Blind LoRa repeater for MeshCore / RNode (Reticulum) traffic, hardware-independent part.
+//! loratool, hardware-independent part: a LoRa tool that listens on a
+//! channel and logs every frame, sends status beacons, and can act as a
+//! blind repeater (`set repeat on`).
 //!
-//! "Blind" = it never parses payloads: it receives a LoRa frame, checks it
-//! hasn't seen it recently, waits a random moment, checks the channel is free
-//! and retransmits the exact same bytes.
+//! "Blind" repeating = it never parses payloads: it receives a LoRa frame,
+//! checks it hasn't seen it recently, waits a random moment, checks the
+//! channel is free and retransmits the exact same bytes.
 //!
 //! This crate knows nothing about the MCU. A board crate (e.g.
 //! `boards/faketec-nrf52840`) must:

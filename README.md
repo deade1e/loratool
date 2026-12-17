@@ -1,9 +1,10 @@
-# lora-repeater
+# loratool
 
-A **blind LoRa repeater**, written in Rust with [Embassy](https://embassy.dev/) and
-[lora-phy](https://github.com/lora-rs/lora-rs).
+A **LoRa multi-tool firmware**, written in Rust with [Embassy](https://embassy.dev/) and
+[lora-phy](https://github.com/lora-rs/lora-rs). It listens on a LoRa channel and logs every
+frame, sends status beacons, and can work as a **blind repeater** (`set repeat on`).
 
-"Blind" means it never parses or modifies payloads. It hears a frame, checks it hasn't
+"Blind" means the repeater never parses or modifies payloads. It hears a frame, checks it hasn't
 repeated it recently, waits a random moment, makes sure the channel is free, and sends the
 exact same bytes again. It works with any LoRa protocol that uses the configured radio
 settings; it has been tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
@@ -46,6 +47,10 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 ## Radio settings
 
+**Repeating is a setting, off by default**: `set repeat on` (and `save`) turns a board into
+the repeater described above. With it off, the board listens, logs every frame and decodes
+beacons, but only transmits its own status beacon (if `beacon` is on).
+
 **There are no built-in network settings.** A fresh board keeps its radio off until you
 pick a network from the USB shell (`preset <name>`, or `set` freq, bw, sf and cr) and
 `save` it (see [Configuration](#configuration)). These are the settings it was tested with:
@@ -81,7 +86,7 @@ DIO1 P0.10, RXEN P0.17, DIO2 as RF switch, battery on P0.31 through a 2× 1 MΩ 
 ## Repository layout
 
 ```
-repeater-core/              portable no_std library
+loratool-core/              portable no_std library
   src/config.rs             radio + repeater settings
   src/repeater.rs           RX → back-off → CAD → TX state machine, cutoff
   src/beacon.rs             status beacon format (+ host tests)
@@ -111,7 +116,7 @@ cargo build --release --features ra01sh    # RA-01SH
 Host tests for the beacon format:
 
 ```sh
-cd repeater-core && cargo test
+cd loratool-core && cargo test
 ```
 
 ## Flashing (UF2 bootloader, no debug probe)
@@ -157,6 +162,7 @@ saved to flash
 | `set txpre <n>` / `set rxpre <n>` | preamble symbols |
 | `set power <dBm>` | -9..22 |
 | `set beacon <s>` | seconds between status beacons, `0` = off |
+| `set repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
 | `clear` | unset everything, radio off (`save` then erases the stored settings) |
@@ -167,11 +173,11 @@ saved to flash
 ## Logs
 
 ```sh
-picocom /dev/serial/by-id/usb-lora-repeater_LoRa_blind_repeater_0001-if00
+picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 ```
 
 ```
-[       2.012] lora-repeater v0.2.0 (HT-RA62, TCXO): 869618000 Hz SF8 BW62500 CR4/5 sync=0x12 ...
+[       2.012] loratool v0.2.0 (Faketec v4, ProMicro nRF52840 + HT-RA62 (TCXO))
 [      96.905] RX #1 len=12 rssi=-15 snr=12 hash=c7953709 QUEUED (q=1)
 [      97.286] TX #1 len=12 hash=c7953709 275ms (q=0)
 [    1812.749] BEACON heard: id=37882e6f fw=0.2.0 up=1862s bat=3128mV temp=24.50C rx=8 tx=7 dup=4 ...
@@ -215,9 +221,9 @@ Create `boards/<name>/` with that chip's HAL, then:
 
 1. Build a `lora_phy::LoRa` for its radio and pins.
 2. Install a `log` backend and an `embassy-time` driver.
-3. Implement `repeater_core::Board` (firmware version, node id, battery, and optionally
+3. Implement `loratool_core::Board` (firmware version, node id, battery, and optionally
    temperature, low-power hooks and watchdog).
-4. Call `repeater_core::run_forever(&mut lora, &mut Repeater::new(seed), &mut board)`.
+4. Call `loratool_core::run_forever(&mut lora, &mut Repeater::new(seed), &mut board)`.
 
 ## License
 

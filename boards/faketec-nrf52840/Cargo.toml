@@ -4,10 +4,10 @@ name = "faketec-nrf52840"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Blind LoRa repeater firmware for Faketec v4 (ProMicro nRF52840 + HT-RA62)"
+description = "loratool firmware for Faketec v4 (ProMicro nRF52840 + HT-RA62 or RA-01SH)"
 
 [dependencies]
-repeater-core = { path = "../../repeater-core" }
+loratool-core = { path = "../../loratool-core" }
 lora-phy = { git = "https://github.com/lora-rs/lora-rs", rev = "fdc0f74" }
 
 # nRF52840 HAL + Embassy runtime pieces.

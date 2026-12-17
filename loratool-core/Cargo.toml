@@ -1,9 +1,9 @@
 [package]
-name = "repeater-core"
+name = "loratool-core"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Hardware-independent blind LoRa repeater logic (no_std)"
+description = "loratool: hardware-independent LoRa tool logic (no_std): listen/log, blind repeater, status beacons"
 
 # Portable: no MCU-specific crates here. Each board crate supplies the radio
 # (any lora-phy RadioKind), an embassy-time driver, a `log` backend and a seed.

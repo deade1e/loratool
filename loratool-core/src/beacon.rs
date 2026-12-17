@@ -230,7 +230,7 @@ impl core::fmt::Display for Status {
 
 #[cfg(test)]
 mod tests {
-    // Host-side tests: `cargo test` in repeater-core (runs on the PC, not the board).
+    // Host-side tests: `cargo test` in loratool-core (runs on the PC, not the board).
     extern crate std;
     use super::*;
     use std::format;
