@@ -1,6 +1,6 @@
 //! Status beacon frame format.
 //!
-//! Binary, little-endian, fixed 57 bytes:
+//! Binary, little-endian, fixed 61 bytes:
 //!
 //! | offset | size | field                                   |
 //! |--------|------|-----------------------------------------|
@@ -21,6 +21,7 @@
 //! | 47     | 2    | watchdog resets since power-on                           |
 //! | 49     | 4    | low-battery shutdowns since boot                         |
 //! | 53     | 4    | seconds spent in low-battery shutdown since boot         |
+//! | 57     | 4    | frames not sent: duty-cycle limit reached                |
 //!
 //! There is no separate format-version byte: the layout is identified by the
 //! firmware version right after the magic. Every firmware since 0.2.0 uses
@@ -31,7 +32,7 @@
 //! and ignore it. Uptime changes every beacon, so two beacons never hash the same.
 
 pub const MAGIC: [u8; 3] = *b"LRB";
-pub const LEN: usize = 57;
+pub const LEN: usize = 61;
 const TEMP_UNKNOWN: i16 = 0x7FFF;
 
 /// Counters kept by the repeater, reported in beacons.
@@ -48,6 +49,8 @@ pub struct Stats {
     pub lowbatt_shutdowns: u32,
     /// Total seconds spent shut down by the cutoff (counted on resume).
     pub lowbatt_s: u32,
+    /// Frames dropped because sending them would exceed the duty cycle.
+    pub duty_drops: u32,
 }
 
 /// Why the board last (re)booted, as reported by the board crate.
@@ -156,6 +159,7 @@ impl Status {
         b[47..49].copy_from_slice(&self.reset.watchdog_resets.to_le_bytes());
         put_u32(&mut b, 49, s.lowbatt_shutdowns);
         put_u32(&mut b, 53, s.lowbatt_s);
+        put_u32(&mut b, 57, s.duty_drops);
         b
     }
 
@@ -187,6 +191,7 @@ impl Status {
                 cad_busy: c(6),
                 lowbatt_shutdowns: u32_at(buf, 49),
                 lowbatt_s: u32_at(buf, 53),
+                duty_drops: u32_at(buf, 57),
             },
         })
     }
@@ -212,7 +217,7 @@ impl core::fmt::Display for Status {
         }
         write!(
             f,
-            " rx={} tx={} dup={} crc={} hdr={} qfull={} cadbusy={} reset={} wdt={} lowbatt={}x/{}s",
+            " rx={} tx={} dup={} crc={} hdr={} qfull={} cadbusy={} duty={} reset={} wdt={} lowbatt={}x/{}s",
             s.rx_ok,
             s.tx,
             s.dup,
@@ -220,6 +225,7 @@ impl core::fmt::Display for Status {
             s.header_err,
             s.queue_full,
             s.cad_busy,
+            s.duty_drops,
             self.reset.reason.name(),
             self.reset.watchdog_resets,
             s.lowbatt_shutdowns,
@@ -288,6 +294,7 @@ mod tests {
                 cad_busy: 1,
                 lowbatt_shutdowns: 1,
                 lowbatt_s: 3600,
+                duty_drops: 4,
             },
         }
     }
@@ -302,7 +309,7 @@ mod tests {
         assert!(text.contains("fw=0.2.0"));
         assert!(text.contains("temp=-1.75C"));
         assert!(text.contains("bat=4383mV"));
-        assert!(text.contains("reset=watchdog wdt=2 lowbatt=1x/3600s"));
+        assert!(text.contains("duty=4 reset=watchdog wdt=2 lowbatt=1x/3600s"));
     }
 
     #[test]

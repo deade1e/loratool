@@ -41,6 +41,7 @@ mod battery;
 pub mod beacon;
 mod board;
 pub mod config;
+mod dutycycle;
 mod node;
 pub mod presets;
 mod repeater;

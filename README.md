@@ -39,8 +39,9 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 | | |
 |---|---|
-| **Status beacon** | Every 30 min (and 60 s after boot) a 57-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Any node running this firmware logs beacons it hears, decoded. |
+| **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Any node running this firmware logs beacons it hears, decoded. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
+| **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
 | **USB logging** | Every RX/TX/drop with length, RSSI, SNR and hash, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All repeater logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
@@ -166,6 +167,7 @@ saved to flash
 | `set power <dBm>` | -9..22 |
 | `set beacon <s>` | seconds between status beacons, `0` = off |
 | `set repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
+| `set duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `set sniff <on\|off>` | also log every received payload as a hex dump (offset, hex, ASCII). Session only: off after every boot, never saved |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
@@ -189,7 +191,7 @@ picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 
 ## Status beacon format
 
-57 bytes, little-endian:
+61 bytes, little-endian:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -204,6 +206,7 @@ picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 | 47 | 2 | watchdog resets since power-on |
 | 49 | 4 | low-battery shutdowns since boot |
 | 53 | 4 | seconds spent in low-battery shutdown since boot |
+| 57 | 4 | frames not sent because of the duty-cycle limit |
 
 The layout is identified by the firmware version. Bump `version` in
 `boards/faketec-nrf52840/Cargo.toml` for every firmware you deploy.

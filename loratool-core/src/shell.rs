@@ -19,6 +19,7 @@
 //! set power 22             dBm, -9..22
 //! set beacon 1800          seconds between beacons, 0 = off
 //! set repeat on|off        retransmit received frames (default off)
+//! set duty 10              max % of each hour transmitting, off = no limit
 //! set sniff on|off         hex dump of every received frame (session only)
 //! preset                   list named presets (MeshCore, Meshtastic)
 //! preset mc-eu-uk-narrow   apply one (not saved)
@@ -176,6 +177,7 @@ commands:
   set power <dBm>          -9..22
   set beacon <s>           seconds between beacons, 0 = off
   set repeat <on|off>      repeat received frames (off = listen/log only)
+  set duty <percent|off>   max share of each hour transmitting (EU 869.4-869.65: 10)
   set sniff <on|off>       hex dump every received frame (session only, never saved)
   preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
   preset <name>            apply a preset (not saved)
@@ -312,6 +314,15 @@ fn apply_set(key: &str, val: &str) -> Result<Settings, &'static str> {
         "beacon" => s.beacon_interval_s = val.parse().map_err(|_| "bad interval")?,
         "repeat" | "repeater" => s.repeat = parse_on_off(val)?,
         "sniff" | "sniffer" => s.sniff = parse_on_off(val)?,
+        "duty" | "dutycycle" => {
+            s.duty_percent = match val.trim_end_matches('%') {
+                "off" | "0" => 0,
+                v => match v.parse::<u8>() {
+                    Ok(p @ 1..=100) => p,
+                    _ => return Err("duty must be 1..100 percent, or off"),
+                },
+            }
+        }
         _ => return Err("unknown key, see 'help'"),
     }
     settings::set(s)?;

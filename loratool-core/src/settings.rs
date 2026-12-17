@@ -40,6 +40,8 @@ pub struct Settings {
     pub beacon_interval_s: u32,
     /// Retransmit received frames (blind repeater). Off = listen and log only.
     pub repeat: bool,
+    /// Max percent of each hour spent transmitting (1..=100); 0 = no limit.
+    pub duty_percent: u8,
     /// Log the payload of every received frame as a hex dump. Session-only:
     /// never stored, so every boot starts with it off (the dump only goes to
     /// the USB log, useful only while someone is watching).
@@ -59,6 +61,7 @@ impl Settings {
         tx_power_dbm: DEFAULT_TX_POWER_DBM,
         beacon_interval_s: DEFAULT_BEACON_INTERVAL_S,
         repeat: false,
+        duty_percent: DEFAULT_DUTY_PERCENT,
         sniff: false,
     };
 
@@ -83,6 +86,9 @@ impl Settings {
         }
         if !(-9..=22).contains(&self.tx_power_dbm) {
             return Err("power must be -9..22 dBm");
+        }
+        if self.duty_percent > 100 {
+            return Err("duty must be 1..100 percent, or off");
         }
         if self.beacon_interval_s != 0 && self.beacon_interval_s < 60 {
             return Err("beacon interval must be 0 (off) or >= 60 s");
@@ -193,7 +199,7 @@ impl Settings {
     const MAGIC: [u8; 3] = *b"LRS";
     /// Bump if the stored layout changes; data in another layout is ignored
     /// and the board boots unconfigured.
-    const LAYOUT: u8 = 3;
+    const LAYOUT: u8 = 4;
 
     pub fn to_bytes(&self) -> [u8; Self::STORED_LEN] {
         let mut b = [0u8; Self::STORED_LEN];
@@ -209,7 +215,8 @@ impl Settings {
         b[18..20].copy_from_slice(&self.rx_preamble.to_le_bytes());
         b[20..24].copy_from_slice(&self.beacon_interval_s.to_le_bytes());
         b[24] = self.repeat as u8;
-        // b[25..28] reserved (0); `sniff` is deliberately not stored.
+        b[25] = self.duty_percent;
+        // b[26..28] reserved (0); `sniff` is deliberately not stored.
         let sum = crate::hash(&b[..28]);
         b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
@@ -237,6 +244,7 @@ impl Settings {
             rx_preamble: u16::from_le_bytes([b[18], b[19]]),
             beacon_interval_s: u32_at(20),
             repeat: b[24] != 0,
+            duty_percent: b[25],
             sniff: false,
         };
         (s.validate().is_ok() && s.is_complete()).then_some(s)
@@ -274,7 +282,12 @@ impl core::fmt::Display for Settings {
             s => write!(f, "{}s", s)?,
         }
         let onoff = |b: bool| if b { "on" } else { "off" };
-        write!(f, " repeat={} sniff={}", onoff(self.repeat), onoff(self.sniff))
+        write!(f, " repeat={} duty=", onoff(self.repeat))?;
+        match self.duty_percent {
+            0 => write!(f, "off")?,
+            p => write!(f, "{}%", p)?,
+        }
+        write!(f, " sniff={}", onoff(self.sniff))
     }
 }
 
@@ -336,7 +349,7 @@ mod tests {
 
     #[test]
     fn storage_roundtrip_and_rejects() {
-        let s = Settings { sf: 11, bandwidth_hz: 250_000, tx_power_dbm: -3, sniff: true, ..EU_NARROW };
+        let s = Settings { sf: 11, bandwidth_hz: 250_000, tx_power_dbm: -3, duty_percent: 1, sniff: true, ..EU_NARROW };
         let b = s.to_bytes();
         // Everything round-trips except `sniff`, which is session-only.
         assert_eq!(Settings::from_bytes(&b), Some(Settings { sniff: false, ..s }));

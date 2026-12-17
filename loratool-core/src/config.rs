@@ -92,6 +92,10 @@ pub const BEACON_FIRST_S: u64 = 60;
 /// ~0.5 s of airtime at the default radio settings. Runtime-changeable.
 pub const DEFAULT_BEACON_INTERVAL_S: u32 = 1800;
 
+/// Maximum share of each hour spent transmitting, in percent (0 = no
+/// limit). 10% is the EU limit for 869.4–869.65 MHz; check your band.
+pub const DEFAULT_DUTY_PERCENT: u8 = 10;
+
 // ---- Low-battery cutoff ----
 //
 // Li-ion cells are damaged by deep discharge and the board has no protection

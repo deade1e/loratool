@@ -6,6 +6,7 @@
 //! - `repeat on`: forward frames ([`crate::repeater`])
 //! - `beacon <s>`: send our own status beacon ([`crate::beacon`])
 //! - low-battery cutoff ([`crate::battery`])
+//! - duty-cycle limit on everything we transmit ([`crate::dutycycle`])
 //! - hardware requests from the shell: save settings, reboot, bootloader
 //!
 //! Radio cycle: listen -> (random back-off) -> CAD -> transmit -> listen ...
@@ -16,6 +17,7 @@ use crate::battery::{self, Battery};
 use crate::beacon::{self, Stats, Status};
 use crate::board::Board;
 use crate::config::*;
+use crate::dutycycle::DutyCycle;
 use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::settings::{self, Settings};
@@ -70,6 +72,7 @@ struct Node {
     repeater: Repeater,
     beacons: beacon::Schedule,
     battery: Battery,
+    duty: DutyCycle,
 }
 
 /// Why the listen phase ended.
@@ -99,10 +102,12 @@ impl Node {
                 cad_busy: 0,
                 lowbatt_shutdowns: 0,
                 lowbatt_s: 0,
+                duty_drops: 0,
             },
             repeater: Repeater::new(),
             beacons: beacon::Schedule::new(),
             battery: Battery::new(),
+            duty: DutyCycle::new(),
         }
     }
 
@@ -417,6 +422,24 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
 
         if let Some(f) = node.queue.pop_front() {
             let data = &f.data[..f.len as usize];
+            // Duty cycle: drop the frame if sending it would exceed the
+            // hourly airtime budget (computed airtime, not measured).
+            let airtime_ms = s.airtime_us(f.len as u32, s.tx_preamble).div_ceil(1000);
+            let now = Instant::now();
+            if !node.duty.allows(now, airtime_ms, s.duty_percent) {
+                node.stats.duty_drops += 1;
+                warn!(
+                    "DROP duty-cycle: len={} hash={:08x} needs {}ms, used {}ms of {}ms this hour (q={})",
+                    f.len,
+                    f.hash,
+                    airtime_ms,
+                    node.duty.used_ms(now),
+                    DutyCycle::budget_ms(s.duty_percent),
+                    node.queue.len()
+                );
+                continue;
+            }
+            node.duty.record(now, airtime_ms);
             let t0 = Instant::now();
             // Load payload into the chip's buffer, set power, then transmit
             // and wait for the "TX done" interrupt. The bytes are unchanged.
@@ -426,12 +449,14 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             node.tx_count += 1;
             node.stats.tx += 1;
             info!(
-                "TX #{} len={} hash={:08x} {}ms (q={})",
+                "TX #{} len={} hash={:08x} {}ms (q={}) airtime this hour {}.{}s",
                 node.tx_count,
                 f.len,
                 f.hash,
                 t0.elapsed().as_millis(),
-                node.queue.len()
+                node.queue.len(),
+                node.duty.used_ms(Instant::now()) / 1000,
+                node.duty.used_ms(Instant::now()) % 1000 / 100
             );
         }
     }
