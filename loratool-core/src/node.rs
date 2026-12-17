@@ -2,6 +2,7 @@
 //! features on top of them.
 //!
 //! - always: listen and log every frame, decode status beacons heard
+//! - `sniff on`: also hex dump every received payload
 //! - `repeat on`: forward frames ([`crate::repeater`])
 //! - `beacon <s>`: send our own status beacon ([`crate::beacon`])
 //! - low-battery cutoff ([`crate::battery`])
@@ -112,7 +113,8 @@ impl Node {
     /// SNR = signal-to-noise ratio (dB). LoRa can decode below the noise floor,
     /// so negative SNR (down to about -10 dB at SF8) is normal for weak links.
     /// The chip reports both in quarter units, hence the `/ 4.0`.
-    fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, repeat: bool) {
+    fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, s: &Settings) {
+        let repeat = s.repeat;
         self.rx_count += 1;
         self.stats.rx_ok += 1;
         let now = Instant::now();
@@ -148,6 +150,11 @@ impl Node {
             verdict,
             self.queue.len()
         );
+        if s.sniff {
+            for (i, chunk) in buf.chunks(16).enumerate() {
+                info!("  {}", hexdump_line(i * 16, chunk));
+            }
+        }
         // Another node's status beacon: show it decoded (first copy only).
         if !verdict.starts_with("DROP")
             && let Some(st) = Status::decode(buf)
@@ -193,6 +200,34 @@ impl Node {
             self.queue_beacon(board).await;
         }
     }
+}
+
+/// One line of a `hexdump -C`-style dump: offset, up to 16 bytes in hex,
+/// then the printable ASCII characters (others shown as '.').
+/// e.g. `0010  4c 52 42 00 02 00 a2 70  e3 3d 3e 00 00 00 a8 10  |LRB....p.=>.....|`
+fn hexdump_line(offset: usize, chunk: &[u8]) -> heapless::String<80> {
+    use core::fmt::Write;
+    let mut line = heapless::String::new();
+    let _ = write!(line, "{:04x} ", offset);
+    for i in 0..16 {
+        if i == 8 {
+            let _ = line.push(' ');
+        }
+        match chunk.get(i) {
+            Some(b) => {
+                let _ = write!(line, " {:02x}", b);
+            }
+            None => {
+                let _ = line.push_str("   ");
+            }
+        }
+    }
+    let _ = line.push_str("  |");
+    for &b in chunk {
+        let _ = line.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
+    }
+    let _ = line.push('|');
+    line
 }
 
 /// Carry out a hardware request from the shell with the board we own.
@@ -275,7 +310,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                     Ok(Some(IrqState::Done)) => {
                         in_flight_until = None;
                         let (len, st) = lora.get_rx_result(rx_params, buf).await?;
-                        node.on_rx(&buf[..len as usize], st.rssi.quarter_dbm(), st.snr.quarter_db(), s.repeat);
+                        node.on_rx(&buf[..len as usize], st.rssi.quarter_dbm(), st.snr.quarter_db(), s);
                     }
                     // Preamble or header seen: a frame is on its way.
                     Ok(Some(IrqState::PreambleReceived)) => {
@@ -494,5 +529,18 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
                 warn!("re-init failed: {:?}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hexdump_line;
+
+    #[test]
+    fn hexdump_format() {
+        let full = hexdump_line(0x10, b"LRB\x00\x02\x00\xa2\x70\xe3\x3d\x3e\x00\x00\x00\xa8\x10");
+        assert_eq!(full.as_str(), "0010  4c 52 42 00 02 00 a2 70  e3 3d 3e 00 00 00 a8 10  |LRB....p.=>.....|");
+        let short = hexdump_line(0x20, b"hi");
+        assert_eq!(short.as_str(), "0020  68 69                                             |hi|");
     }
 }

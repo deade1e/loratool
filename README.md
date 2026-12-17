@@ -166,6 +166,7 @@ saved to flash
 | `set power <dBm>` | -9..22 |
 | `set beacon <s>` | seconds between status beacons, `0` = off |
 | `set repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
+| `set sniff <on\|off>` | also log every received payload as a hex dump (offset, hex, ASCII). Session only: off after every boot, never saved |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
 | `clear` | unset everything, radio off (`save` then erases the stored settings) |

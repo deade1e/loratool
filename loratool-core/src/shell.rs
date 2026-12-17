@@ -19,6 +19,7 @@
 //! set power 22             dBm, -9..22
 //! set beacon 1800          seconds between beacons, 0 = off
 //! set repeat on|off        retransmit received frames (default off)
+//! set sniff on|off         hex dump of every received frame (session only)
 //! preset                   list named presets (MeshCore, Meshtastic)
 //! preset mc-eu-uk-narrow   apply one (not saved)
 //! clear                    unset everything: radio goes silent (not saved)
@@ -175,6 +176,7 @@ commands:
   set power <dBm>          -9..22
   set beacon <s>           seconds between beacons, 0 = off
   set repeat <on|off>      repeat received frames (off = listen/log only)
+  set sniff <on|off>       hex dump every received frame (session only, never saved)
   preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
   preset <name>            apply a preset (not saved)
   clear                    unset everything, radio silent (not saved)
@@ -308,13 +310,8 @@ fn apply_set(key: &str, val: &str) -> Result<Settings, &'static str> {
         "rxpre" => s.rx_preamble = val.parse().map_err(|_| "bad preamble")?,
         "power" => s.tx_power_dbm = val.parse().map_err(|_| "bad power")?,
         "beacon" => s.beacon_interval_s = val.parse().map_err(|_| "bad interval")?,
-        "repeat" | "repeater" => {
-            s.repeat = match val {
-                "on" | "1" | "true" | "yes" => true,
-                "off" | "0" | "false" | "no" => false,
-                _ => return Err("use on or off"),
-            }
-        }
+        "repeat" | "repeater" => s.repeat = parse_on_off(val)?,
+        "sniff" | "sniffer" => s.sniff = parse_on_off(val)?,
         _ => return Err("unknown key, see 'help'"),
     }
     settings::set(s)?;
@@ -349,6 +346,14 @@ fn parse_bw_hz(s: &str) -> Option<u32> {
     let v = parse_micro(s)?; // value * 1e6
     let hz = if v >= 1_000 * 1_000_000 { v / 1_000_000 } else { v / 1_000 };
     BANDWIDTHS_HZ.iter().copied().find(|&b| (hz as i64 - b as i64).unsigned_abs() * 100 <= b as u64)
+}
+
+fn parse_on_off(s: &str) -> Result<bool, &'static str> {
+    match s {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        _ => Err("use on or off"),
+    }
 }
 
 fn parse_u8(s: &str) -> Option<u8> {

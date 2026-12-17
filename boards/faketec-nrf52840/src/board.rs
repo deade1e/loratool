@@ -225,13 +225,14 @@ pub fn save_settings(nvmc: &mut Nvmc<'static>, s: &Settings) -> Result<(), ()> {
         }
         return if load_settings(nvmc).is_none() { Ok(()) } else { Err(()) };
     }
-    if stored.as_ref() == Some(s) {
+    // Compare what would be stored (session-only fields like `sniff` aren't).
+    if stored.map(|x| x.to_bytes()) == Some(s.to_bytes()) {
         return Ok(());
     }
     nvmc.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE as u32).map_err(|_| ())?;
     nvmc.write(SETTINGS_ADDR, &s.to_bytes()).map_err(|_| ())?;
     // Read back to be sure.
-    if load_settings(nvmc).as_ref() == Some(s) { Ok(()) } else { Err(()) }
+    if load_settings(nvmc).map(|x| x.to_bytes()) == Some(s.to_bytes()) { Ok(()) } else { Err(()) }
 }
 
 // ---- Reboots ----
