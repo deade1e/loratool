@@ -2,7 +2,7 @@
 name = "repeater-core"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "Hardware-independent blind LoRa repeater logic (no_std)"
 
 # Portable: no MCU-specific crates here. Each board crate supplies the radio

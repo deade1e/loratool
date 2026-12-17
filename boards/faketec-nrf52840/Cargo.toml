@@ -3,7 +3,7 @@ name = "faketec-nrf52840"
 # Reported in status beacons: bump it for every firmware you deploy.
 version = "0.2.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "Blind LoRa repeater firmware for Faketec v4 (ProMicro nRF52840 + HT-RA62)"
 
 [dependencies]

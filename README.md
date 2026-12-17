@@ -1,0 +1,183 @@
+# lora-repeater
+
+A **blind LoRa repeater** for [MeshCore](https://github.com/meshcore-dev/MeshCore) and
+[RNode](https://unsigned.io/rnode/) / [Reticulum](https://reticulum.network/) traffic, written in
+Rust with [Embassy](https://embassy.dev/) and [lora-phy](https://github.com/lora-rs/lora-rs).
+
+"Blind" means it never parses or modifies payloads. It hears a frame, checks it hasn't
+repeated it recently, waits a random moment, makes sure the channel is free, and sends the
+exact same bytes again. It doesn't care which protocol the frame belongs to.
+
+Built for unattended solar nodes: low-battery cutoff with automatic recovery, a hardware
+watchdog, and periodic status beacons so you can monitor a node you can't reach.
+
+## How it works
+
+```
+        ┌─────────────── continuous RX ───────────────┐
+frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
+        └──────────────────────┬──────────────────────┘
+                               │ random back-off (20–300 ms), still receiving
+                               ▼
+                        CAD: channel busy? ── yes ─► back off again
+                               │ no
+                               ▼
+                  transmit frame unchanged ─► back to RX
+```
+
+- Frames with CRC or header errors are dropped.
+- The last 64 frame hashes (FNV-1a over the whole payload) are remembered for 60 s, so a
+  frame echoed back by another repeater is not sent twice.
+- Anything received during the back-off is queued too, so back-to-back frames (e.g. RNode
+  splitting a large packet in two) are forwarded in order.
+- If the radio reports a preamble, the repeater waits for the frame to finish before
+  transmitting over it.
+
+## Features
+
+| | |
+|---|---|
+| **Status beacon** | Every 30 min (and 60 s after boot) a 46-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature and counters. Any node running this firmware logs beacons it hears, decoded. |
+| **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
+| **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
+| **USB logging** | Every RX/TX/drop with length, RSSI, SNR and hash, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
+| **Portable core** | All repeater logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
+
+## Radio settings
+
+Defaults in [`repeater-core/src/config.rs`](repeater-core/src/config.rs), all of them
+compile-time constants:
+
+| Setting | Value |
+|---|---|
+| Frequency | 869.618 MHz |
+| Bandwidth / SF / CR | 62.5 kHz / SF8 / 4/5 |
+| Sync word | `0x12` (`0x1424` on SX126x) |
+| Header / CRC / IQ | explicit / on / normal |
+| Preamble | 32 symbols TX, 32 RX (RNode sends 18; lower `RX_PREAMBLE_SYMBOLS` if RNode frames are missed) |
+| TX power | 22 dBm |
+
+Every node on the mesh must share frequency, bandwidth, SF, CR, sync word and IQ.
+Preamble length and TX power don't need to match.
+
+## Hardware
+
+Currently supported: **[Faketec v4](https://github.com/gargomoma/fakeTec_pcb)**, a ProMicro /
+nice!nano-clone nRF52840 with one of two SX1262 modules:
+
+| Module | Clock | Build |
+|---|---|---|
+| Heltec HT-RA62 | 1.8 V TCXO | default |
+| Ai-Thinker RA-01SH | crystal | `--features ra01sh` |
+
+Pins (same for both): SCK P1.11, MISO P0.02, MOSI P1.15, NSS P1.13, RESET P0.09, BUSY P0.29,
+DIO1 P0.10, RXEN P0.17, DIO2 as RF switch, battery on P0.31 through a 2× 1 MΩ divider.
+
+> ⚠️ **Attach the antenna before powering the board.** It transmits within a minute of boot
+> (first beacon), and transmitting without an antenna can damage the radio.
+
+## Repository layout
+
+```
+repeater-core/              portable no_std library
+  src/config.rs             radio + repeater settings
+  src/repeater.rs           RX → back-off → CAD → TX state machine, cutoff
+  src/beacon.rs             status beacon format (+ host tests)
+  src/lib.rs                `Board` trait a board crate implements
+boards/faketec-nrf52840/    firmware for the Faketec
+  src/main.rs               clocks, pins, SPI, watchdog, startup
+  src/board.rs              module options, battery ADC, temperature, low power
+  src/usblog.rs             `log` backend over USB CDC-ACM
+  memory.x                  flash layout for the UF2 bootloader (app at 0x26000)
+  tools/uf2conv.py          Microsoft's UF2 converter
+```
+
+## Building
+
+Needs a stable Rust toolchain with the `thumbv7em-none-eabihf` target (`rust-toolchain.toml`
+pulls it in automatically). On NixOS, `nix-shell` at the repo root provides `rustup`,
+`probe-rs` and Python.
+
+```sh
+cd boards/faketec-nrf52840
+cargo build --release                      # HT-RA62
+cargo build --release --features ra01sh    # RA-01SH
+```
+
+Host tests for the beacon format:
+
+```sh
+cd repeater-core && cargo test
+```
+
+## Flashing (UF2 bootloader, no debug probe)
+
+The boards ship with the Adafruit nRF52 UF2 bootloader and SoftDevice S140 6.1.1, so the
+application starts at `0x26000` (`memory.x`). Check `SoftDevice:` in `INFO_UF2.TXT`; a
+different version means a different start address.
+
+1. Convert the build to UF2 (family `0xADA52840`):
+   ```sh
+   llvm-objcopy -O binary target/thumbv7em-none-eabihf/release/faketec-nrf52840 target/repeater.bin
+   python3 tools/uf2conv.py -c -b 0x26000 -f 0xADA52840 -o target/repeater.uf2 target/repeater.bin
+   ```
+2. **Double-tap** RST to GND. A `NICENANO` drive appears.
+3. Copy `target/repeater.uf2` to the drive. The board reboots into the new firmware.
+
+This only writes the application area: the bootloader and SoftDevice are untouched.
+The watchdog may keep running in the bootloader, so copy the file within 5 minutes of the
+double-tap.
+
+## Logs
+
+```sh
+picocom /dev/serial/by-id/usb-lora-repeater_LoRa_blind_repeater_0001-if00
+```
+
+```
+[       2.012] lora-repeater v0.2.0 (HT-RA62, TCXO): 869618000 Hz SF8 BW62500 CR4/5 sync=0x12 ...
+[      96.905] RX #1 len=12 rssi=-15 snr=12 hash=c7953709 QUEUED (q=1)
+[      97.286] TX #1 len=12 hash=c7953709 275ms (q=0)
+[    1812.749] BEACON heard: id=37882e6f fw=0.2.0 up=1862s bat=3128mV temp=24.50C rx=8 tx=7 dup=4 ...
+```
+
+## Status beacon format
+
+46 bytes, little-endian:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 3 | magic `LRB` |
+| 3 | 3 | firmware version (major, minor, patch) |
+| 6 | 4 | node id (nRF FICR device id) |
+| 10 | 4 | uptime, s |
+| 14 | 2 | battery mV (`0xFFFF` = unknown) |
+| 16 | 4×7 | rx ok, tx, dropped dup, CRC error, header error, queue full, CAD busy |
+| 44 | 2 | temperature, 0.25 °C units (`0x7FFF` = unknown) |
+
+The layout is identified by the firmware version. Bump `version` in
+`boards/faketec-nrf52840/Cargo.toml` for every firmware you deploy.
+
+## Testing with real nodes
+
+1. Watch the log of the repeater.
+2. **MeshCore**: set a node to 869.618 MHz / 62.5 kHz / SF8 / CR5 and send an advert or a
+   channel message. Expect `RX … QUEUED` followed by `TX …`.
+3. **RNode**: same parameters in the Reticulum interface config; send a large LXMF message.
+   Expect two `QUEUED` frames and two `TX` lines, in order.
+4. Frames echoed back by other repeaters show up as `DROP dup`.
+
+## Porting to another board
+
+Create `boards/<name>/` with that chip's HAL, then:
+
+1. Build a `lora_phy::LoRa` for its radio and pins.
+2. Install a `log` backend and an `embassy-time` driver.
+3. Implement `repeater_core::Board` (firmware version, node id, battery, and optionally
+   temperature, low-power hooks and watchdog).
+4. Call `repeater_core::run_forever(&mut lora, &mut Repeater::new(seed), &mut board)`.
+
+## License
+
+[MIT](LICENSE). `tools/uf2conv.py` and `uf2families.json` are from
+[microsoft/uf2](https://github.com/microsoft/uf2) (MIT).
