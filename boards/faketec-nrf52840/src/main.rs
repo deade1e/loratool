@@ -94,10 +94,11 @@ async fn main(spawner: Spawner) {
         Err(_) => None,
     };
 
-    // Why did we (re)boot? Bits: 0 reset pin, 1 watchdog, 2 soft reset,
-    // 3 CPU lockup, 16 wake from System OFF. Write back to clear.
+    // Why did we (re)boot? The register accumulates bits until cleared, so
+    // clear it (write back) after reading. Also bumps the watchdog counter.
     let reset_reason = pac::POWER.resetreas().read();
     pac::POWER.resetreas().write_value(reset_reason);
+    let reset = reset_info_at_boot(reset_reason.0);
 
     // USB serial for logs. VBUS detection = notice the cable being plugged.
     usblog::init();
@@ -106,9 +107,10 @@ async fn main(spawner: Spawner) {
     spawner.spawn(heartbeat().unwrap());
     info!("boot: usb up");
     info!(
-        "boot: reset reason 0x{:08x}{}, watchdog {}",
+        "boot: reset reason {:?} (0x{:08x}), watchdog resets {}, watchdog {}",
+        reset.reason,
         reset_reason.0,
-        if reset_reason.0 & 0b10 != 0 { " (WATCHDOG)" } else { "" },
+        reset.watchdog_resets,
         if wdt_handle.is_some() { "on" } else { "NOT started" }
     );
 
@@ -128,7 +130,7 @@ async fn main(spawner: Spawner) {
     let adc = saadc::Saadc::new(p.SAADC, Irqs, adc_cfg, [ch]);
     adc.calibrate().await;
     let temp = temp::Temp::new(p.TEMP, Irqs);
-    let mut board = Faketec { adc, temp, wdt: wdt_handle };
+    let mut board = Faketec { adc, temp, wdt: wdt_handle, reset };
 
     // ProMicro: P0.13 switches the external 3V3 rail. Turn it on and give the
     // radio a moment to power up. Kept in a variable so the pin isn't released.

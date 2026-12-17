@@ -38,7 +38,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 | | |
 |---|---|
-| **Status beacon** | Every 30 min (and 60 s after boot) a 46-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature and counters. Any node running this firmware logs beacons it hears, decoded. |
+| **Status beacon** | Every 30 min (and 60 s after boot) a 57-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Any node running this firmware logs beacons it hears, decoded. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
 | **USB logging** | Every RX/TX/drop with length, RSSI, SNR and hash, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
@@ -146,7 +146,7 @@ picocom /dev/serial/by-id/usb-lora-repeater_LoRa_blind_repeater_0001-if00
 
 ## Status beacon format
 
-46 bytes, little-endian:
+57 bytes, little-endian:
 
 | Offset | Size | Field |
 |---|---|---|
@@ -157,6 +157,10 @@ picocom /dev/serial/by-id/usb-lora-repeater_LoRa_blind_repeater_0001-if00
 | 14 | 2 | battery mV (`0xFFFF` = unknown) |
 | 16 | 4×7 | rx ok, tx, dropped dup, CRC error, header error, queue full, CAD busy |
 | 44 | 2 | temperature, 0.25 °C units (`0x7FFF` = unknown) |
+| 46 | 1 | last reboot cause: 0 unknown, 1 power-on, 2 pin, 3 watchdog, 4 software, 5 lockup |
+| 47 | 2 | watchdog resets since power-on |
+| 49 | 4 | low-battery shutdowns since boot |
+| 53 | 4 | seconds spent in low-battery shutdown since boot |
 
 The layout is identified by the firmware version. Bump `version` in
 `boards/faketec-nrf52840/Cargo.toml` for every firmware you deploy.

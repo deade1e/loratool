@@ -52,6 +52,12 @@ pub trait Board {
     /// board crate, so bumping its `Cargo.toml` version is all it takes.
     fn firmware_version(&self) -> [u8; 3];
 
+    /// Cause of the last reboot and the watchdog-reset count since power-on,
+    /// for status beacons. Default: unknown / 0.
+    fn reset_info(&self) -> beacon::ResetInfo {
+        beacon::ResetInfo { reason: beacon::ResetReason::Unknown, watchdog_resets: 0 }
+    }
+
     /// Board / chip temperature in 0.25 °C units, for status beacons.
     /// Default: unknown.
     fn temperature_quarter_c(&mut self) -> impl core::future::Future<Output = Option<i16>> {

@@ -1,6 +1,6 @@
 //! Status beacon frame format.
 //!
-//! Binary, little-endian, fixed 46 bytes:
+//! Binary, little-endian, fixed 57 bytes:
 //!
 //! | offset | size | field                                   |
 //! |--------|------|-----------------------------------------|
@@ -17,6 +17,10 @@
 //! | 36     | 4    | dropped: queue full                     |
 //! | 40     | 4    | CAD found channel busy (back-offs)      |
 //! | 44     | 2    | temperature, 0.25 °C units, signed (`0x7FFF` = unknown) |
+//! | 46     | 1    | cause of the last reboot ([`ResetReason`])               |
+//! | 47     | 2    | watchdog resets since power-on                           |
+//! | 49     | 4    | low-battery shutdowns since boot                         |
+//! | 53     | 4    | seconds spent in low-battery shutdown since boot         |
 //!
 //! There is no separate format-version byte: the layout is identified by the
 //! firmware version right after the magic. Every firmware since 0.2.0 uses
@@ -27,7 +31,7 @@
 //! and ignore it. Uptime changes every beacon, so two beacons never hash the same.
 
 pub const MAGIC: [u8; 3] = *b"LRB";
-pub const LEN: usize = 46;
+pub const LEN: usize = 57;
 const TEMP_UNKNOWN: i16 = 0x7FFF;
 
 /// Counters kept by the repeater, reported in beacons.
@@ -40,6 +44,60 @@ pub struct Stats {
     pub header_err: u32,
     pub queue_full: u32,
     pub cad_busy: u32,
+    /// Times the low-battery cutoff shut the repeater down.
+    pub lowbatt_shutdowns: u32,
+    /// Total seconds spent shut down by the cutoff (counted on resume).
+    pub lowbatt_s: u32,
+}
+
+/// Why the board last (re)booted, as reported by the board crate.
+/// Portable codes; each board maps its MCU's reset register onto them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ResetReason {
+    Unknown = 0,
+    /// Power applied (or brown-out).
+    PowerOn = 1,
+    /// Reset pin (e.g. double-tap to the bootloader and back).
+    Pin = 2,
+    /// Hardware watchdog: the main loop hung.
+    Watchdog = 3,
+    /// Software-requested reset (panic handler, radio init failure, ...).
+    Software = 4,
+    /// CPU lockup (hard fault while handling a fault).
+    Lockup = 5,
+}
+
+impl ResetReason {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PowerOn,
+            2 => Self::Pin,
+            3 => Self::Watchdog,
+            4 => Self::Software,
+            5 => Self::Lockup,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::PowerOn => "power-on",
+            Self::Pin => "pin",
+            Self::Watchdog => "watchdog",
+            Self::Software => "software",
+            Self::Lockup => "lockup",
+        }
+    }
+}
+
+/// Reset information the board supplies (see `Board::reset_info`).
+#[derive(Clone, Copy)]
+pub struct ResetInfo {
+    pub reason: ResetReason,
+    /// Watchdog resets since the last power-on.
+    pub watchdog_resets: u16,
 }
 
 pub struct Status {
@@ -50,6 +108,7 @@ pub struct Status {
     pub battery_mv: Option<u16>,
     /// Board temperature in 0.25 °C units (e.g. 128 = 32.0 °C).
     pub temp_quarter_c: Option<i16>,
+    pub reset: ResetInfo,
     pub stats: Stats,
 }
 
@@ -93,6 +152,10 @@ impl Status {
             put_u32(&mut b, 16 + i * 4, *c);
         }
         b[44..46].copy_from_slice(&self.temp_quarter_c.unwrap_or(TEMP_UNKNOWN).to_le_bytes());
+        b[46] = self.reset.reason as u8;
+        b[47..49].copy_from_slice(&self.reset.watchdog_resets.to_le_bytes());
+        put_u32(&mut b, 49, s.lowbatt_shutdowns);
+        put_u32(&mut b, 53, s.lowbatt_s);
         b
     }
 
@@ -110,6 +173,10 @@ impl Status {
             uptime_s: u32_at(buf, 10),
             battery_mv: (mv != 0xFFFF).then_some(mv),
             temp_quarter_c: (t != TEMP_UNKNOWN).then_some(t),
+            reset: ResetInfo {
+                reason: ResetReason::from_u8(buf[46]),
+                watchdog_resets: u16::from_le_bytes([buf[47], buf[48]]),
+            },
             stats: Stats {
                 rx_ok: c(0),
                 tx: c(1),
@@ -118,6 +185,8 @@ impl Status {
                 header_err: c(4),
                 queue_full: c(5),
                 cad_busy: c(6),
+                lowbatt_shutdowns: u32_at(buf, 49),
+                lowbatt_s: u32_at(buf, 53),
             },
         })
     }
@@ -143,8 +212,18 @@ impl core::fmt::Display for Status {
         }
         write!(
             f,
-            " rx={} tx={} dup={} crc={} hdr={} qfull={} cadbusy={}",
-            s.rx_ok, s.tx, s.dup, s.crc_err, s.header_err, s.queue_full, s.cad_busy
+            " rx={} tx={} dup={} crc={} hdr={} qfull={} cadbusy={} reset={} wdt={} lowbatt={}x/{}s",
+            s.rx_ok,
+            s.tx,
+            s.dup,
+            s.crc_err,
+            s.header_err,
+            s.queue_full,
+            s.cad_busy,
+            self.reset.reason.name(),
+            self.reset.watchdog_resets,
+            s.lowbatt_shutdowns,
+            s.lowbatt_s
         )
     }
 }
@@ -163,7 +242,18 @@ mod tests {
             uptime_s: 1862,
             battery_mv: Some(4383),
             temp_quarter_c: Some(-7), // -1.75 °C
-            stats: Stats { rx_ok: 3, tx: 3, dup: 1, crc_err: 0, header_err: 2, queue_full: 0, cad_busy: 1 },
+            reset: ResetInfo { reason: ResetReason::Watchdog, watchdog_resets: 2 },
+            stats: Stats {
+                rx_ok: 3,
+                tx: 3,
+                dup: 1,
+                crc_err: 0,
+                header_err: 2,
+                queue_full: 0,
+                cad_busy: 1,
+                lowbatt_shutdowns: 1,
+                lowbatt_s: 3600,
+            },
         }
     }
 
@@ -177,12 +267,13 @@ mod tests {
         assert!(text.contains("fw=0.2.0"));
         assert!(text.contains("temp=-1.75C"));
         assert!(text.contains("bat=4383mV"));
+        assert!(text.contains("reset=watchdog wdt=2 lowbatt=1x/3600s"));
     }
 
     #[test]
     fn rejects_other_frames() {
         assert!(Status::decode(b"hello").is_none());
-        assert!(Status::decode(&sample().encode()[..45]).is_none());
+        assert!(Status::decode(&sample().encode()[..LEN - 1]).is_none());
     }
 
     #[test]

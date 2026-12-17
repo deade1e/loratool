@@ -167,6 +167,8 @@ impl Repeater {
         if self.low_batt_readings >= BATT_CUTOFF_READINGS && !self.shutdown_pending {
             warn!("battery cutoff: sending final beacon, then sleeping");
             self.shutdown_pending = true;
+            // Counted now so the final beacon already reports it.
+            self.stats.lowbatt_shutdowns += 1;
             self.queue_beacon(board).await;
         }
     }
@@ -182,6 +184,7 @@ impl Repeater {
             uptime_s: now.as_secs() as u32,
             battery_mv: board.battery_mv().await,
             temp_quarter_c: board.temperature_quarter_c().await,
+            reset: board.reset_info(),
             firmware: board.firmware_version(),
             stats: self.stats,
         };
@@ -402,6 +405,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     );
     // Cold sleep: lowest radio current (well under 1 uA); needs a full
     // re-init afterwards, which `lora.init()` below does.
+    let slept_since = Instant::now();
     lora.sleep(false).await?;
     board.enter_low_power().await;
     loop {
@@ -422,6 +426,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
         }
     }
     board.exit_low_power().await;
+    rep.stats.lowbatt_s = rep.stats.lowbatt_s.saturating_add(slept_since.elapsed().as_secs() as u32);
     lora.init().await?;
     let now = Instant::now();
     rep.shutdown_pending = false;
@@ -444,7 +449,17 @@ impl Repeater {
             rng: Prng(seed | 1), // xorshift must never be seeded with 0
             rx_count: 0,
             tx_count: 0,
-            stats: Stats { rx_ok: 0, tx: 0, dup: 0, crc_err: 0, header_err: 0, queue_full: 0, cad_busy: 0 },
+            stats: Stats {
+                rx_ok: 0,
+                tx: 0,
+                dup: 0,
+                crc_err: 0,
+                header_err: 0,
+                queue_full: 0,
+                cad_busy: 0,
+                lowbatt_shutdowns: 0,
+                lowbatt_s: 0,
+            },
             next_beacon: None,
             next_batt_check: None,
             low_batt_readings: 0,

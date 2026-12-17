@@ -54,6 +54,8 @@ pub struct Faketec {
     pub temp: Temp<'static>,
     /// `None` if the watchdog couldn't be started (see `main.rs`).
     pub wdt: Option<WatchdogHandle>,
+    /// From `reset_info_at_boot`.
+    pub reset: ResetInfo,
 }
 
 impl repeater_core::Board for Faketec {
@@ -61,6 +63,10 @@ impl repeater_core::Board for Faketec {
     fn firmware_version(&self) -> [u8; 3] {
         const V: [u8; 3] = repeater_core::beacon::parse_version(env!("CARGO_PKG_VERSION"));
         V
+    }
+
+    fn reset_info(&self) -> ResetInfo {
+        self.reset
     }
 
     /// Factory-programmed 64-bit device ID (FICR), lower 32 bits.
@@ -101,5 +107,67 @@ impl repeater_core::Board for Faketec {
         // Can read slightly negative near 0 V due to offset error.
         let raw = buf[0].max(0) as u32;
         Some((raw * ADC_FULL_SCALE_MV * VBAT_DIVIDER / ADC_MAX) as u16)
+    }
+}
+
+// ---- Reset reason and watchdog-reset counter ----
+
+use repeater_core::beacon::{ResetInfo, ResetReason};
+
+/// Kept in RAM the startup code does not clear (`.uninit` section), so it
+/// survives watchdog and software resets. Power loss scrambles RAM: the magic
+/// and check fields detect that, and the count restarts from 0. Something
+/// else (e.g. the bootloader) could also overwrite it; same outcome.
+#[repr(C)]
+struct Persist {
+    magic: u32,
+    watchdog_resets: u32,
+    check: u32,
+}
+
+const PERSIST_MAGIC: u32 = 0x4C52_4250; // "LRBP"
+
+impl Persist {
+    fn checksum(&self) -> u32 {
+        self.magic ^ self.watchdog_resets ^ 0xA5A5_A5A5
+    }
+}
+
+#[unsafe(link_section = ".uninit.persist")]
+static mut PERSIST: core::mem::MaybeUninit<Persist> = core::mem::MaybeUninit::uninit();
+
+/// Decode the nRF52840 RESETREAS register value (read once at boot) and
+/// update the persistent watchdog counter. Call once, before any task runs.
+pub fn reset_info_at_boot(resetreas: u32) -> ResetInfo {
+    // Bits: 0 reset pin, 1 watchdog, 2 soft reset, 3 CPU lockup.
+    // No bit set = power-on or brown-out.
+    let reason = if resetreas & 0b0010 != 0 {
+        ResetReason::Watchdog
+    } else if resetreas & 0b1000 != 0 {
+        ResetReason::Lockup
+    } else if resetreas & 0b0100 != 0 {
+        ResetReason::Software
+    } else if resetreas & 0b0001 != 0 {
+        ResetReason::Pin
+    } else if resetreas == 0 {
+        ResetReason::PowerOn
+    } else {
+        ResetReason::Unknown
+    };
+
+    // SAFETY: called once at boot from `main` before anything else touches
+    // PERSIST; raw-pointer volatile access, no references to the static mut.
+    unsafe {
+        let p = &raw mut PERSIST as *mut Persist;
+        let mut v = core::ptr::read_volatile(p);
+        if reason == ResetReason::PowerOn || v.magic != PERSIST_MAGIC || v.check != v.checksum() {
+            v = Persist { magic: PERSIST_MAGIC, watchdog_resets: 0, check: 0 };
+        }
+        if reason == ResetReason::Watchdog {
+            v.watchdog_resets = v.watchdog_resets.saturating_add(1);
+        }
+        v.check = v.checksum();
+        core::ptr::write_volatile(p, Persist { ..v });
+        ResetInfo { reason, watchdog_resets: v.watchdog_resets.min(u16::MAX as u32) as u16 }
     }
 }
