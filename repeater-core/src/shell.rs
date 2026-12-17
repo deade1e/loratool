@@ -15,13 +15,16 @@
 //! set beacon 1800          seconds between beacons, 0 = off
 //! preset                   list named presets (MeshCore, Meshtastic)
 //! preset mc-eu-uk-narrow   apply one (not saved)
-//! defaults                 back to built-in defaults (not saved)
-//! save                     store current settings in flash
+//! clear                    unset everything: radio goes silent (not saved)
+//! save                     store current settings in flash (erases the
+//!                          stored ones if the settings are incomplete)
 //! reboot                   restart
 //! dfu                      restart into the UF2 bootloader (for flashing)
 //! ```
 //!
-//! `set` and `defaults` apply immediately; they survive a reboot only after `save`.
+//! A fresh board has no network settings and its radio stays silent until
+//! freq, bw, sf and cr are all set (one `preset` does it in one go).
+//! Changes apply immediately; they survive a reboot only after `save`.
 
 use crate::presets;
 use crate::settings::{self, BANDWIDTHS_HZ, Settings};
@@ -31,7 +34,8 @@ use core::fmt::Write;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     None,
-    /// Write `settings::get()` to flash.
+    /// Write `settings::get()` to flash, or erase the stored settings if
+    /// they're incomplete.
     Save,
     Reboot,
     /// Reboot into the bootloader.
@@ -51,11 +55,12 @@ commands:
   set beacon <s>           seconds between beacons, 0 = off
   preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
   preset <name>            apply a preset (not saved)
-  defaults                 built-in defaults (not saved)
+  clear                    unset everything, radio silent (not saved)
   save                     store settings in flash
   reboot
   dfu                      reboot into the UF2 bootloader
-'set' applies immediately; use 'save' to keep it after a reboot.";
+The radio runs once freq, bw, sf and cr are set (a preset sets them all).
+Changes apply immediately; use 'save' to keep them after a reboot.";
 
 /// Run one command line, writing the reply (possibly several lines, without
 /// a trailing newline) into `out`.
@@ -69,7 +74,11 @@ pub fn handle(line: &str, out: &mut impl Write) -> Action {
             let _ = out.write_str(HELP);
         }
         "show" => {
-            let _ = write!(out, "{}", settings::get());
+            let s = settings::get();
+            let _ = write!(out, "{}", s);
+            if !s.is_complete() {
+                let _ = write!(out, "\nradio OFF, missing: {} (try 'preset')", s.missing());
+            }
         }
         "set" => {
             let (Some(key), Some(val), None) = (words.next(), words.next(), words.next()) else {
@@ -77,9 +86,7 @@ pub fn handle(line: &str, out: &mut impl Write) -> Action {
                 return Action::None;
             };
             match apply_set(key, val) {
-                Ok(s) => {
-                    let _ = write!(out, "ok (applied, not saved): {}", s);
-                }
+                Ok(s) => report_applied(out, &s),
                 Err(e) => {
                     let _ = write!(out, "error: {}", e);
                 }
@@ -118,7 +125,8 @@ pub fn handle(line: &str, out: &mut impl Write) -> Action {
                     };
                     match settings::set(s) {
                         Ok(()) => {
-                            let _ = write!(out, "ok, {} (applied, not saved): {}", p.label, s);
+                            let _ = write!(out, "{}: ", p.label);
+                            report_applied(out, &s);
                         }
                         Err(e) => {
                             let _ = write!(out, "error: {}", e);
@@ -130,9 +138,9 @@ pub fn handle(line: &str, out: &mut impl Write) -> Action {
                 }
             },
         },
-        "defaults" => {
-            let _ = settings::set(Settings::DEFAULT);
-            let _ = write!(out, "ok (applied, not saved): {}", Settings::DEFAULT);
+        "clear" => {
+            let _ = settings::set(Settings::UNCONFIGURED);
+            let _ = out.write_str("ok, all cleared, radio OFF (not saved; 'save' erases the stored settings)");
         }
         "save" => return Action::Save,
         "reboot" => return Action::Reboot,
@@ -142,6 +150,14 @@ pub fn handle(line: &str, out: &mut impl Write) -> Action {
         }
     }
     Action::None
+}
+
+fn report_applied(out: &mut impl Write, s: &Settings) {
+    if s.is_complete() {
+        let _ = write!(out, "ok (applied, not saved): {}", s);
+    } else {
+        let _ = write!(out, "ok, radio stays OFF until set: {}", s.missing());
+    }
 }
 
 /// Bandwidth in kHz without floats: 62500 -> "62.5", 125000 -> "125".

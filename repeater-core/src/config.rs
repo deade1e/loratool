@@ -1,8 +1,9 @@
 //! Radio and repeater settings shared by every board.
 //! Board-specific settings (pins, TCXO, ...) live in each board crate.
 //!
-//! The `DEFAULT_*` radio values can be changed at runtime from the USB shell
-//! and saved in flash (see `settings.rs`); everything else is compile-time.
+//! Radio settings are chosen at runtime from the USB shell and saved in flash
+//! (see `settings.rs`); the `DEFAULT_*` values here only fill in parameters
+//! that don't identify a network. Everything else is compile-time.
 //!
 //! LoRa crash course for this file:
 //! - LoRa encodes data as "chirps": tones that sweep across the channel bandwidth.
@@ -12,29 +13,30 @@
 //!   differs, the radio sees nothing at all (not even garbage).
 //! - Preamble length and TX power do NOT need to match between nodes.
 
-// ---- Radio defaults (runtime-changeable, see settings.rs) ----
-
-/// Centre frequency. 869.4–869.65 MHz is the EU "g3" sub-band (higher power
-/// allowed, 10% duty cycle limit).
-pub const DEFAULT_FREQUENCY_HZ: u32 = 869_618_000;
-
-/// Channel width. Narrower = more sensitive (longer range) but slower.
-pub const DEFAULT_BANDWIDTH_HZ: u32 = 62_500;
-
-/// Spreading factor (7..12): each symbol carries SF bits and lasts 2^SF / BW
-/// seconds. SF8 @ 62.5 kHz = 256 / 62500 = 4.096 ms per symbol. Each +1 SF
-/// roughly doubles airtime and adds ~2.5 dB of link budget.
-pub const DEFAULT_SF: u8 = 8;
-
-/// Forward error correction: 4/5 means every 4 data bits are sent as 5.
-/// The receiver doesn't need it configured in explicit-header mode (the header
-/// carries it), but our TX uses it.
-/// Stored as the denominator: 5 = 4/5 ... 8 = 4/8.
-pub const DEFAULT_CR: u8 = 5;
+// ---- Radio ----
+//
+// There are deliberately no defaults for frequency, bandwidth, spreading
+// factor or coding rate: they depend on which network the node joins, so a
+// fresh board stays silent until they're chosen from the shell
+// (`preset <name>` or `set ...`, then `save`; see settings.rs).
+//
+// What they mean:
+// - Frequency: centre of the channel. 869.4–869.65 MHz is the EU "g3"
+//   sub-band (higher power allowed, 10% duty cycle limit).
+// - Bandwidth: channel width. Narrower = more sensitive (longer range) but slower.
+// - Spreading factor (7..12): each symbol carries SF bits and lasts 2^SF / BW
+//   seconds (SF8 @ 62.5 kHz = 4.096 ms). Each +1 SF roughly doubles airtime
+//   and adds ~2.5 dB of link budget.
+// - Coding rate: forward error correction, 4/5 means every 4 data bits are
+//   sent as 5. Receivers read it from each frame's header, so it only
+//   affects what we transmit.
+//
+// The values below are defaults for parameters that don't identify a network.
 
 /// Sync word: a network "ID" byte the radio matches in hardware after the
 /// preamble; frames with a different one are ignored. Not security, just
-/// separation (0x34 = public LoRaWAN, 0x12 = "private", used by MeshCore/RNode).
+/// separation (0x34 = public LoRaWAN, 0x12 = "private", the LoRa default used
+/// by MeshCore/RNode, 0x2B = Meshtastic).
 /// Older chips (SX127x) used one byte; the SX126x uses 2 bytes and lora-phy
 /// converts 0x12 -> 0x1424 for us.
 pub const DEFAULT_SYNC_WORD: u8 = 0x12;
@@ -53,14 +55,14 @@ pub const IQ_INVERTED: bool = false;
 /// detect the signal and lock timing. Longer preamble = easier to catch, but
 /// more airtime. Sender and receiver lengths don't have to match exactly: a
 /// receiver just needs to see enough of it.
-pub const DEFAULT_TX_PREAMBLE: u16 = 32;
+/// 16 is what MeshCore and Meshtastic use.
+pub const DEFAULT_TX_PREAMBLE: u16 = 16;
 /// What the SX1262 expects to see when receiving.
-/// RNode sends 18-symbol preambles at these settings; drop to 18 if RNode
-/// frames are missed.
-pub const DEFAULT_RX_PREAMBLE: u16 = 32;
+pub const DEFAULT_RX_PREAMBLE: u16 = 16;
 
 /// SX126x output power in dBm (-9..=22 on SX1262). HT-RA62 max is 22 (~160 mW).
-/// Modules with an external PA (e.g. E22-900M30S) need a lower value here.
+/// Modules with an external PA (e.g. E22-900M30S) need a lower value, and
+/// some regions allow less: check yours and `set power` accordingly.
 /// Never transmit without an antenna: the reflected power can kill the PA.
 pub const DEFAULT_TX_POWER_DBM: i8 = 22;
 

@@ -191,11 +191,19 @@ pub fn load_settings(nvmc: &mut Nvmc<'static>) -> Option<Settings> {
     Settings::from_bytes(&b)
 }
 
-/// Erase the page and write the settings. Skipped if they're already stored,
-/// to spare the flash (rated ~10,000 erase cycles). The CPU stalls ~85 ms
-/// during the erase, which USB and the radio tolerate.
+/// Erase the page and write the settings; incomplete settings (e.g. after
+/// `clear`) just erase it, so the board boots unconfigured. Skipped if
+/// nothing would change, to spare the flash (rated ~10,000 erase cycles).
+/// The CPU stalls ~85 ms during the erase, which USB and the radio tolerate.
 pub fn save_settings(nvmc: &mut Nvmc<'static>, s: &Settings) -> Result<(), ()> {
-    if load_settings(nvmc).as_ref() == Some(s) {
+    let stored = load_settings(nvmc);
+    if !s.is_complete() {
+        if stored.is_some() {
+            nvmc.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE as u32).map_err(|_| ())?;
+        }
+        return if load_settings(nvmc).is_none() { Ok(()) } else { Err(()) };
+    }
+    if stored.as_ref() == Some(s) {
         return Ok(());
     }
     nvmc.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE as u32).map_err(|_| ())?;

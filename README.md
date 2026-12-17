@@ -46,8 +46,9 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 ## Radio settings
 
-Defaults in [`repeater-core/src/config.rs`](repeater-core/src/config.rs). They can be
-changed at runtime from the USB shell and saved in flash (see [Configuration](#configuration)):
+**There are no built-in network settings.** A fresh board keeps its radio off until you
+pick a network from the USB shell (`preset <name>`, or `set` freq, bw, sf and cr) and
+`save` it (see [Configuration](#configuration)). These are the settings it was tested with:
 
 | Setting | Value |
 |---|---|
@@ -55,12 +56,10 @@ changed at runtime from the USB shell and saved in flash (see [Configuration](#c
 | Bandwidth / SF / CR | 62.5 kHz / SF8 / 4/5 |
 | Sync word | `0x12` (`0x1424` on SX126x) |
 | Header / CRC / IQ | explicit / on / normal |
-| Preamble | 32 symbols TX, 32 RX (RNode sends 18; lower `RX_PREAMBLE_SYMBOLS` if RNode frames are missed) |
-| TX power | 22 dBm |
+| Preamble | 32 symbols TX, 32 RX (default 16; RNode sends 18) |
+| TX power | 22 dBm (default) |
 
-The defaults match the MeshCore and RNode nodes it was tested with. Change
-them to repeat any other LoRa network: every node must share frequency, bandwidth, SF, CR,
-sync word and IQ. Preamble length and TX power don't need to match. One build repeats one
+Every node on a network must share frequency, bandwidth, SF, CR, sync word and IQ. Preamble length and TX power don't need to match. One build repeats one
 set of settings.
 
 ## Hardware
@@ -134,9 +133,10 @@ The watchdog may keep running in the bootloader, so copy the file within 5 minut
 
 ## Configuration
 
-Open the USB serial port and type `help`. Changes apply immediately (the radio is
-re-configured without a reboot) and are kept across reboots and firmware updates once
-you `save` them.
+Open the USB serial port and type `help`. On a fresh board the radio stays off until
+frequency, bandwidth, SF and coding rate are all set; a `preset` sets them in one go.
+Changes apply immediately (the radio is re-configured without a reboot) and are kept
+across reboots and firmware updates once you `save` them.
 
 ```
 > show
@@ -159,7 +159,7 @@ saved to flash
 | `set beacon <s>` | seconds between status beacons, `0` = off |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
-| `defaults` | built-in defaults (not saved) |
+| `clear` | unset everything, radio off (`save` then erases the stored settings) |
 | `save` | store in flash (page `0xF3000`, just below the bootloader) |
 | `reboot` | restart |
 | `dfu` | restart into the UF2 bootloader, no double-tap needed |

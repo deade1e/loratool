@@ -4,7 +4,7 @@ use crate::Board;
 use crate::beacon::{self, Stats, Status};
 use crate::config::*;
 use crate::settings::{self, Settings};
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Deque;
 use log::{info, warn};
@@ -344,6 +344,7 @@ async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(
 ) -> Result<(), RadioError> {
     // Snapshot of the settings for this run; a change ends the run.
     let s = settings::get();
+    info!("radio ON: {}", s);
     lora.set_lora_sync_word(s.sync_word_sx126x()).await?;
     // "Modulation params" = how bits become chirps (SF, BW, CR, frequency).
     // "Packet params" = frame layout (preamble, header mode, CRC, IQ).
@@ -368,8 +369,7 @@ async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(
         }
 
         if rx_phase(lora, rep, board, &s, &mdl, &rx_params, &mut buf).await? {
-            info!("settings changed: {}", settings::get());
-            return Ok(());
+            return Ok(()); // `run_forever` re-runs with the new settings
         }
         if rep.queue.is_empty() {
             continue; // returned only to power down (see top of loop)
@@ -405,6 +405,27 @@ async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(
                 t0.elapsed().as_millis(),
                 rep.queue.len()
             );
+        }
+    }
+}
+
+/// No network chosen yet (fresh board, or `clear`): keep the radio in
+/// standby, so it neither listens nor transmits, until the shell completes
+/// the settings. Reminds on the log every `WATCHDOG_FEED_S`.
+async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B) {
+    let _ = lora.enter_standby().await;
+    loop {
+        let s = settings::get();
+        if s.is_complete() {
+            return;
+        }
+        warn!(
+            "radio OFF, not configured (missing: {}). Pick a network: 'preset' to list, 'preset <name>' or 'set ...', then 'save'",
+            s.missing()
+        );
+        board.feed_watchdog();
+        if let Either::First(()) = select(settings::CHANGED.wait(), Timer::after_secs(WATCHDOG_FEED_S)).await {
+            // Re-checked at the top of the loop.
         }
     }
 }
@@ -512,6 +533,10 @@ pub async fn run_forever<RK: RadioKind, DLY: DelayNs, B: Board>(
     // The first beacon is scheduled by `run` from the current settings.
     rep.next_batt_check = Some(Instant::now() + Duration::from_secs(BATT_CHECK_S));
     loop {
+        if !settings::get().is_complete() {
+            wait_for_settings(lora, board).await;
+            continue;
+        }
         if let Err(e) = run(lora, rep, board).await {
             warn!("radio error: {:?}, re-init", e);
             Timer::after_millis(500).await;

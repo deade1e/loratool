@@ -1,6 +1,10 @@
 //! Runtime radio settings: changed from the USB shell, saved in flash by the
 //! board, applied by the repeater without a reboot.
 //!
+//! A fresh board has no network settings: frequency, bandwidth, SF and coding
+//! rate start "unset" (0) and the radio stays silent until all four are
+//! chosen ([`Settings::is_complete`]). They can be set one at a time.
+//!
 //! One global copy lives here. The shell calls [`set`]; the repeater loop
 //! notices through [`CHANGED`], stops listening, and re-configures the radio
 //! with [`get`]. Saving to flash is the board's job ([`Settings::to_bytes`] /
@@ -18,12 +22,13 @@ pub const BANDWIDTHS_HZ: [u32; 10] = [7_810, 10_420, 15_630, 20_830, 31_250, 41_
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
+    /// 0 = unset.
     pub frequency_hz: u32,
-    /// One of [`BANDWIDTHS_HZ`].
+    /// One of [`BANDWIDTHS_HZ`]; 0 = unset.
     pub bandwidth_hz: u32,
-    /// Spreading factor, 7..=12.
+    /// Spreading factor, 7..=12; 0 = unset.
     pub sf: u8,
-    /// Coding rate denominator, 5..=8 (4/5 .. 4/8).
+    /// Coding rate denominator, 5..=8 (4/5 .. 4/8); 0 = unset.
     pub cr: u8,
     /// Legacy one-byte sync word (0x12 private, 0x34 LoRaWAN public, ...).
     pub sync_word: u8,
@@ -36,11 +41,12 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub const DEFAULT: Self = Self {
-        frequency_hz: DEFAULT_FREQUENCY_HZ,
-        bandwidth_hz: DEFAULT_BANDWIDTH_HZ,
-        sf: DEFAULT_SF,
-        cr: DEFAULT_CR,
+    /// A fresh board: no network chosen, only neutral defaults.
+    pub const UNCONFIGURED: Self = Self {
+        frequency_hz: 0,
+        bandwidth_hz: 0,
+        sf: 0,
+        cr: 0,
         sync_word: DEFAULT_SYNC_WORD,
         tx_preamble: DEFAULT_TX_PREAMBLE,
         rx_preamble: DEFAULT_RX_PREAMBLE,
@@ -49,18 +55,19 @@ impl Settings {
     };
 
     /// Reject anything the radio can't do, so a typo can't leave it in an
-    /// endless error / re-init loop.
+    /// endless error / re-init loop. Unset (0) network fields are allowed
+    /// here; see [`Settings::is_complete`].
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !(150_000_000..=960_000_000).contains(&self.frequency_hz) {
+        if self.frequency_hz != 0 && !(150_000_000..=960_000_000).contains(&self.frequency_hz) {
             return Err("freq must be 150..960 MHz (SX1262 range)");
         }
-        if !BANDWIDTHS_HZ.contains(&self.bandwidth_hz) {
+        if self.bandwidth_hz != 0 && !BANDWIDTHS_HZ.contains(&self.bandwidth_hz) {
             return Err("bw must be one of 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 kHz");
         }
-        if !(7..=12).contains(&self.sf) {
+        if self.sf != 0 && !(7..=12).contains(&self.sf) {
             return Err("sf must be 7..12");
         }
-        if !(5..=8).contains(&self.cr) {
+        if self.cr != 0 && !(5..=8).contains(&self.cr) {
             return Err("cr must be 5..8 (4/5..4/8)");
         }
         if !(6..=1000).contains(&self.tx_preamble) || !(6..=1000).contains(&self.rx_preamble) {
@@ -75,7 +82,31 @@ impl Settings {
         Ok(())
     }
 
-    // ---- lora-phy types ----
+    /// All network parameters chosen: the radio may run.
+    pub fn is_complete(&self) -> bool {
+        self.frequency_hz != 0 && self.bandwidth_hz != 0 && self.sf != 0 && self.cr != 0
+    }
+
+    /// Names of the network parameters still unset, e.g. "freq bw".
+    pub fn missing(&self) -> heapless::String<16> {
+        let mut m = heapless::String::new();
+        for (unset, name) in [
+            (self.frequency_hz == 0, "freq "),
+            (self.bandwidth_hz == 0, "bw "),
+            (self.sf == 0, "sf "),
+            (self.cr == 0, "cr "),
+        ] {
+            if unset {
+                let _ = m.push_str(name);
+            }
+        }
+        if m.ends_with(' ') {
+            m.pop();
+        }
+        m
+    }
+
+    // ---- lora-phy types (only meaningful when complete) ----
 
     pub fn bandwidth(&self) -> Bandwidth {
         match self.bandwidth_hz {
@@ -173,7 +204,8 @@ impl Settings {
         b
     }
 
-    /// `None` for erased flash, garbage, another layout, or invalid values.
+    /// `None` for erased flash, garbage, another layout, invalid values or
+    /// incomplete settings (only complete settings are ever saved).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() < Self::STORED_LEN || b[0..3] != Self::MAGIC || b[3] != Self::LAYOUT {
             return None;
@@ -194,26 +226,35 @@ impl Settings {
             rx_preamble: u16::from_le_bytes([b[18], b[19]]),
             beacon_interval_s: u32_at(20),
         };
-        s.validate().ok().map(|_| s)
+        (s.validate().is_ok() && s.is_complete()).then_some(s)
     }
 }
 
 impl core::fmt::Display for Settings {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        let f_khz = self.frequency_hz / 1000;
+        if self.frequency_hz == 0 {
+            write!(f, "freq=unset")?;
+        } else {
+            let f_khz = self.frequency_hz / 1000;
+            write!(f, "freq={}.{:03} MHz", f_khz / 1000, f_khz % 1000)?;
+        }
+        if self.bandwidth_hz == 0 {
+            write!(f, " bw=unset")?;
+        } else {
+            write!(f, " bw={}.{:02} kHz", self.bandwidth_hz / 1000, (self.bandwidth_hz % 1000) / 10)?;
+        }
+        match self.sf {
+            0 => write!(f, " sf=unset")?,
+            sf => write!(f, " sf={}", sf)?,
+        }
+        match self.cr {
+            0 => write!(f, " cr=unset")?,
+            cr => write!(f, " cr=4/{}", cr)?,
+        }
         write!(
             f,
-            "freq={}.{:03} MHz bw={}.{:02} kHz sf={} cr=4/{} sync=0x{:02x} txpre={} rxpre={} power={} dBm beacon=",
-            f_khz / 1000,
-            f_khz % 1000,
-            self.bandwidth_hz / 1000,
-            (self.bandwidth_hz % 1000) / 10,
-            self.sf,
-            self.cr,
-            self.sync_word,
-            self.tx_preamble,
-            self.rx_preamble,
-            self.tx_power_dbm
+            " sync=0x{:02x} txpre={} rxpre={} power={} dBm beacon=",
+            self.sync_word, self.tx_preamble, self.rx_preamble, self.tx_power_dbm
         )?;
         match self.beacon_interval_s {
             0 => write!(f, "off"),
@@ -222,7 +263,7 @@ impl core::fmt::Display for Settings {
     }
 }
 
-static CURRENT: Mutex<CriticalSectionRawMutex, Cell<Settings>> = Mutex::new(Cell::new(Settings::DEFAULT));
+static CURRENT: Mutex<CriticalSectionRawMutex, Cell<Settings>> = Mutex::new(Cell::new(Settings::UNCONFIGURED));
 
 /// Signalled by [`set`]; the repeater loop waits on it to re-configure the radio.
 pub static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -252,9 +293,25 @@ pub fn set(s: Settings) -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
+    /// The settings the boards were tested with.
+    const EU_NARROW: Settings =
+        Settings { frequency_hz: 869_618_000, bandwidth_hz: 62_500, sf: 8, cr: 5, ..Settings::UNCONFIGURED };
+
+    #[test]
+    fn unconfigured_and_partial() {
+        let s = Settings::UNCONFIGURED;
+        assert_eq!(s.validate(), Ok(()));
+        assert!(!s.is_complete());
+        assert_eq!(s.missing().as_str(), "freq bw sf cr");
+        let p = Settings { sf: 8, cr: 5, ..s };
+        assert_eq!(p.missing().as_str(), "freq bw");
+        assert!(EU_NARROW.is_complete());
+        assert_eq!(EU_NARROW.missing().as_str(), "");
+    }
+
     #[test]
     fn sync_word_conversion() {
-        let mut s = Settings::DEFAULT;
+        let mut s = Settings::UNCONFIGURED;
         assert_eq!(s.sync_word_sx126x(), 0x1424);
         s.sync_word = 0x34;
         assert_eq!(s.sync_word_sx126x(), 0x3444);
@@ -264,9 +321,11 @@ mod tests {
 
     #[test]
     fn storage_roundtrip_and_rejects() {
-        let s = Settings { sf: 11, bandwidth_hz: 250_000, tx_power_dbm: -3, ..Settings::DEFAULT };
+        let s = Settings { sf: 11, bandwidth_hz: 250_000, tx_power_dbm: -3, ..EU_NARROW };
         let b = s.to_bytes();
         assert_eq!(Settings::from_bytes(&b), Some(s));
+        // Incomplete settings are never loaded.
+        assert_eq!(Settings::from_bytes(&Settings::UNCONFIGURED.to_bytes()), None);
         assert_eq!(Settings::from_bytes(&[0xFF; 28]), None); // erased flash
         let mut bad = b;
         bad[5] ^= 1;
@@ -277,7 +336,7 @@ mod tests {
     fn airtime_matches_observed() {
         // Measured on the HT-RA62: 12-byte frame 275 ms, 57-byte beacon 501 ms
         // (both include ~10 ms of SPI/ramp overhead).
-        let s = Settings::DEFAULT;
+        let s = EU_NARROW;
         assert_eq!(s.airtime_us(12, 32) / 1000, 263);
         assert_eq!(s.airtime_us(57, 32) / 1000, 488);
     }

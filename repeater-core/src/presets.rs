@@ -104,7 +104,7 @@ mod tests {
                 sync_word: p.sync_word,
                 tx_preamble: p.preamble,
                 rx_preamble: p.preamble,
-                ..Settings::DEFAULT
+                ..Settings::UNCONFIGURED
             };
             assert_eq!(s.validate(), Ok(()), "{}", p.name);
             assert!(PRESETS[i + 1..].iter().all(|q| q.name != p.name), "duplicate {}", p.name);

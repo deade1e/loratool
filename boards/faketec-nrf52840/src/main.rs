@@ -176,11 +176,10 @@ async fn main(spawner: Spawner) {
         env!("CARGO_PKG_VERSION"),
         if TCXO_1V8 { "HT-RA62, TCXO" } else { "RA-01SH, XTAL" }
     );
-    info!(
-        "settings ({}): {}",
-        if saved.is_some() { "from flash" } else { "defaults" },
-        settings::get()
-    );
+    match saved {
+        Some(s) => info!("settings (from flash): {}", s),
+        None => info!("settings: none saved, radio stays OFF until configured"),
+    }
     info!("type 'help' + Enter for commands");
 
     // Reset the chip, start the TCXO, calibrate, set the sync word.
@@ -193,7 +192,7 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    info!("boot: radio init ok, entering RX");
+    info!("boot: radio init ok");
     let mut rep = Repeater::new(u32::from_le_bytes(seed));
     run_forever(&mut lora, &mut rep, &mut board).await
 }

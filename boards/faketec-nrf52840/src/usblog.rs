@@ -97,7 +97,8 @@ async fn run_command(line: &str, nvmc: &mut Nvmc<'static>) {
         Action::Save => {
             let s = settings::get();
             match board::save_settings(nvmc, &s) {
-                Ok(()) => shell_write("saved to flash").await,
+                Ok(()) if s.is_complete() => shell_write("saved to flash").await,
+                Ok(()) => shell_write("stored settings erased: the board will boot unconfigured").await,
                 Err(()) => shell_write("error: flash write failed").await,
             }
         }
