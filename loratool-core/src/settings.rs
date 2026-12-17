@@ -205,7 +205,7 @@ impl Settings {
         b[20..24].copy_from_slice(&self.beacon_interval_s.to_le_bytes());
         b[24] = self.repeat as u8;
         // b[25..28] reserved (0)
-        let sum = crate::repeater::hash(&b[..28]);
+        let sum = crate::hash(&b[..28]);
         b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
     }
@@ -217,7 +217,7 @@ impl Settings {
             return None;
         }
         let sum = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
-        if sum != crate::repeater::hash(&b[..28]) {
+        if sum != crate::hash(&b[..28]) {
             return None;
         }
         let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);

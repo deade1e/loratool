@@ -87,12 +87,15 @@ DIO1 P0.10, RXEN P0.17, DIO2 as RF switch, battery on P0.31 through a 2× 1 MΩ 
 
 ```
 loratool-core/              portable no_std library
-  src/config.rs             radio + repeater settings
-  src/repeater.rs           RX → back-off → CAD → TX state machine, cutoff
-  src/beacon.rs             status beacon format (+ host tests)
+  src/node.rs               main loop: owns radio + board, listen → back-off → CAD → TX
+  src/repeater.rs           blind repeater: dedup, forward or not
+  src/beacon.rs             status beacon format and schedule
+  src/battery.rs            low-battery cutoff decisions
+  src/board.rs              `Board` trait a board crate implements
+  src/shell.rs              command shell: line editing, commands, `Console` trait
   src/settings.rs           runtime radio settings, flash format
-  src/shell.rs              command parser (transport-independent)
-  src/lib.rs                `Board` trait a board crate implements
+  src/presets.rs            MeshCore / Meshtastic presets
+  src/config.rs             compile-time constants
 boards/faketec-nrf52840/    firmware for the Faketec
   src/main.rs               clocks, pins, SPI, watchdog, startup
   src/board.rs              module options, battery ADC, temperature, low power
@@ -221,9 +224,11 @@ Create `boards/<name>/` with that chip's HAL, then:
 
 1. Build a `lora_phy::LoRa` for its radio and pins.
 2. Install a `log` backend and an `embassy-time` driver.
-3. Implement `loratool_core::Board` (firmware version, node id, battery, and optionally
-   temperature, low-power hooks and watchdog).
-4. Call `loratool_core::run_forever(&mut lora, &mut Repeater::new(seed), &mut board)`.
+3. Implement `loratool_core::Board`: node id, firmware version, battery, save settings,
+   reboot, bootloader, and optionally temperature, reset info, watchdog and low power.
+4. For the console (USB serial, UART...): feed received bytes to
+   `loratool_core::shell::Shell::feed` and implement `shell::Console` (one `write` method).
+5. Load saved settings (`settings::init`) and call `loratool_core::run(&mut lora, &mut board, seed)`.
 
 ## License
 

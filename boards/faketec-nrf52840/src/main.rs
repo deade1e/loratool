@@ -3,7 +3,7 @@
 //! Everything nRF52840-specific lives here: clocks, pins, SPI, USB logging,
 //! hardware RNG, panic handling. The repeater itself is `loratool-core`.
 //! To port to another MCU (e.g. ESP32), write a new board crate that does the
-//! same setup with that chip's HAL and calls `loratool_core::run_forever`.
+//! same setup with that chip's HAL and calls `loratool_core::run`.
 //!
 //! Embedded notes: hardware blocks (pins, SPI, USB, RNG) are singleton values
 //! handed out once by `embassy_nrf::init()`. Owning `p.P0_13` is what lets you
@@ -31,7 +31,6 @@ use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use loratool_core::settings;
-use loratool_core::{Repeater, run_forever};
 
 // Hook hardware interrupt vectors to the Embassy drivers that need them.
 // Each driver wakes its pending futures from its interrupt handler.
@@ -110,7 +109,7 @@ async fn main(spawner: Spawner) {
     // USB serial for logs. VBUS detection = notice the cable being plugged.
     usblog::init();
     let driver = Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
-    spawner.spawn(usblog::usb_task(driver, nvmc).unwrap());
+    spawner.spawn(usblog::usb_task(driver).unwrap());
     spawner.spawn(heartbeat().unwrap());
     info!("boot: usb up");
     info!(
@@ -137,7 +136,7 @@ async fn main(spawner: Spawner) {
     let adc = saadc::Saadc::new(p.SAADC, Irqs, adc_cfg, [ch]);
     adc.calibrate().await;
     let temp = temp::Temp::new(p.TEMP, Irqs);
-    let mut board = Faketec { adc, temp, wdt: wdt_handle, reset: reset_info };
+    let mut board = Faketec { adc, temp, wdt: wdt_handle, reset: reset_info, nvmc };
 
     // ProMicro: P0.13 switches the external 3V3 rail. Turn it on and give the
     // radio a moment to power up. Kept in a variable so the pin isn't released.
@@ -193,6 +192,6 @@ async fn main(spawner: Spawner) {
     };
 
     info!("boot: radio init ok");
-    let mut rep = Repeater::new(u32::from_le_bytes(seed));
-    run_forever(&mut lora, &mut rep, &mut board).await
+    // From here on the node owns the radio and the board.
+    loratool_core::run(&mut lora, &mut board, u32::from_le_bytes(seed)).await
 }

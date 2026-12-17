@@ -1,8 +1,11 @@
-//! Text command shell, transport-independent. The board feeds it the raw
-//! bytes it receives (USB serial, UART, ...) through [`Shell::feed`]; the
-//! shell does the line editing (echo, backspace, Ctrl-C), runs commands, and
-//! calls back into the board through [`Platform`] for output and for what
-//! only the board can do (write flash, reboot, enter the bootloader).
+//! Text command shell, transport-independent. The board's console code (USB
+//! serial, UART, ...) feeds it the raw bytes it receives through
+//! [`Shell::feed`] and implements [`Console`] for the output. The shell does
+//! the line editing (echo, backspace, Ctrl-C) and runs commands.
+//!
+//! Commands that need the hardware (save to flash, reboot, bootloader) are
+//! sent as [`Request`]s to the node, which owns the board; settings changes
+//! go through `settings::set`, which the node also watches.
 //!
 //! ```text
 //! help                     this list
@@ -33,24 +36,28 @@ use crate::presets;
 use crate::settings::{self, BANDWIDTHS_HZ, Settings};
 use core::fmt::Write;
 use core::future::Future;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 
-/// What the shell needs from the board. Implemented once per board crate.
-pub trait Platform {
+/// Where the shell's output goes: the transport only (USB serial, UART...).
+pub trait Console {
     /// Send text to the user. Line endings are already `\r\n`. May wait
     /// for room in the output buffer.
     fn write(&mut self, text: &str) -> impl Future<Output = ()>;
-
-    /// Store complete settings in non-volatile memory, or erase the stored
-    /// settings when `s` is incomplete (the board then boots unconfigured).
-    fn save_settings(&mut self, s: &Settings) -> Result<(), ()>;
-
-    /// Restart the board.
-    fn reboot(&mut self) -> !;
-
-    /// Restart into the board's firmware-update bootloader. Boards without
-    /// one can just reboot.
-    fn enter_bootloader(&mut self) -> !;
 }
+
+/// Hardware actions the shell asks the node to carry out with its board.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Request {
+    /// Save `settings::get()`; the result comes back on [`SAVE_RESULT`].
+    Save,
+    Reboot,
+    Bootloader,
+}
+
+pub(crate) static REQUESTS: Channel<CriticalSectionRawMutex, Request, 1> = Channel::new();
+pub(crate) static SAVE_RESULT: Signal<CriticalSectionRawMutex, Result<(), ()>> = Signal::new();
 
 /// Line editor + command runner. One per console (e.g. per serial port).
 pub struct Shell {
@@ -70,7 +77,7 @@ impl Shell {
 
     /// Process received bytes: echo printable characters, handle backspace
     /// and Ctrl-C/Ctrl-U, and run the line on Enter.
-    pub async fn feed<P: Platform>(&mut self, bytes: &[u8], p: &mut P) {
+    pub async fn feed<C: Console>(&mut self, bytes: &[u8], p: &mut C) {
         for &c in bytes {
             match c {
                 b'\r' | b'\n' => {
@@ -105,7 +112,7 @@ impl Shell {
 }
 
 /// Write `text`, turning `\n` into the `\r\n` terminals expect.
-async fn write_text<P: Platform>(p: &mut P, text: &str) {
+async fn write_text<C: Console>(p: &mut C, text: &str) {
     for (i, part) in text.split('\n').enumerate() {
         if i > 0 {
             p.write("\r\n").await;
@@ -114,8 +121,8 @@ async fn write_text<P: Platform>(p: &mut P, text: &str) {
     }
 }
 
-/// Run one command line and carry out its action through the platform.
-async fn run<P: Platform>(line: &str, p: &mut P) {
+/// Run one command line; hardware actions are handed to the node.
+async fn run<C: Console>(line: &str, p: &mut C) {
     // Big enough for the `preset` list (~45 lines).
     let mut out: heapless::String<4096> = heapless::String::new();
     let action = handle(line, &mut out);
@@ -124,7 +131,9 @@ async fn run<P: Platform>(line: &str, p: &mut P) {
         Action::None => {}
         Action::Save => {
             let s = settings::get();
-            let msg = match p.save_settings(&s) {
+            SAVE_RESULT.reset();
+            REQUESTS.send(Request::Save).await;
+            let msg = match SAVE_RESULT.wait().await {
                 Ok(()) if s.is_complete() => "saved",
                 Ok(()) => "stored settings erased: the board will boot unconfigured",
                 Err(()) => "error: saving failed",
@@ -136,11 +145,8 @@ async fn run<P: Platform>(line: &str, p: &mut P) {
             write_text(p, if bootloader { "rebooting into the bootloader" } else { "rebooting" }).await;
             // Let the reply reach the host before the connection drops.
             embassy_time::Timer::after_millis(200).await;
-            if bootloader {
-                p.enter_bootloader()
-            } else {
-                p.reboot()
-            }
+            REQUESTS.send(if bootloader { Request::Bootloader } else { Request::Reboot }).await;
+            return;
         }
     }
     write_text(p, "\n> ").await;
@@ -150,7 +156,7 @@ async fn run<P: Platform>(line: &str, p: &mut P) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
     None,
-    /// Save `settings::get()` (see [`Platform::save_settings`]).
+    /// Save `settings::get()` (see `Board::save_settings`).
     Save,
     Reboot,
     /// Reboot into the bootloader.
@@ -358,31 +364,20 @@ mod tests {
     extern crate std;
     use std::string::String;
 
-    /// Records what the shell writes; no flash, no reboots.
+    /// Records what the shell writes.
     struct Mock {
         out: String,
-        saved: Option<Settings>,
     }
 
-    impl Platform for Mock {
+    impl Console for Mock {
         async fn write(&mut self, text: &str) {
             self.out.push_str(text);
-        }
-        fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
-            self.saved = Some(*s);
-            Ok(())
-        }
-        fn reboot(&mut self) -> ! {
-            panic!("reboot")
-        }
-        fn enter_bootloader(&mut self) -> ! {
-            panic!("bootloader")
         }
     }
 
     #[test]
     fn line_editing_and_commands() {
-        let mut m = Mock { out: String::new(), saved: None };
+        let mut m = Mock { out: String::new() };
         let mut sh = Shell::new();
         embassy_futures::block_on(async {
             // Typo corrected with backspace, then Enter.
@@ -394,9 +389,14 @@ mod tests {
             sh.feed(b"set sf 1\x03", &mut m).await;
             assert!(m.out.ends_with("^C\r\n> "), "{}", m.out);
             assert_eq!(settings::get().sf, 9);
-            // save goes through the platform.
-            sh.feed(b"save\r", &mut m).await;
-            assert_eq!(m.saved.map(|s| s.sf), Some(9));
+            // save is a request to the node (played here by `fake_node`).
+            let fake_node = async {
+                assert_eq!(REQUESTS.receive().await, Request::Save);
+                SAVE_RESULT.signal(Ok(()));
+            };
+            embassy_futures::join::join(sh.feed(b"save\r", &mut m), fake_node).await;
+            // Only sf is set, so the settings are incomplete: save erases.
+            assert!(m.out.contains("stored settings erased"), "{}", m.out);
             // Replies use \r\n line endings only.
             m.out.clear();
             sh.feed(b"help\r", &mut m).await;

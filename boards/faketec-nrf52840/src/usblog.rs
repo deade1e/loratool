@@ -9,13 +9,12 @@
 //! dropped, so the radio loop is never slowed down by logging.
 //!
 //! Shell: received bytes are passed to `loratool_core::shell::Shell`, which
-//! does the line editing and runs commands; this module implements its
-//! `Platform` trait (output, flash, reboot, bootloader).
+//! does the line editing and runs commands; this module only provides its
+//! output (`shell::Console`).
 
-use crate::board;
 use core::fmt::Write as _;
 use embassy_futures::join::join3;
-use embassy_nrf::nvmc::Nvmc;
+use embassy_futures::select::{Either, select};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -23,7 +22,6 @@ use embassy_sync::pipe::Pipe;
 use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
-use loratool_core::settings::Settings;
 use loratool_core::shell::{self, Shell};
 use static_cell::StaticCell;
 
@@ -70,36 +68,22 @@ pub fn init() {
     }
 }
 
-/// Connects the core shell to this board: output goes to the USB serial
-/// port, everything else is in `board.rs`.
-struct UsbShellPlatform {
-    nvmc: Nvmc<'static>,
-}
+/// Shell output goes to the USB serial port. Hardware actions (save,
+/// reboot, bootloader) are done by the node through `Board` (board.rs).
+struct UsbConsole;
 
-impl shell::Platform for UsbShellPlatform {
+impl shell::Console for UsbConsole {
     /// Waits for room in the pipe: the user is at the terminal, so it's
     /// being read (unlike logs, which are dropped when the pipe is full).
     async fn write(&mut self, text: &str) {
         LOG_PIPE.write_all(text.as_bytes()).await;
-    }
-
-    fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
-        board::save_settings(&mut self.nvmc, s)
-    }
-
-    fn reboot(&mut self) -> ! {
-        board::reboot()
-    }
-
-    fn enter_bootloader(&mut self) -> ! {
-        board::enter_bootloader()
     }
 }
 
 type UsbDriver = Driver<'static, HardwareVbusDetect>;
 
 #[embassy_executor::task]
-pub async fn usb_task(driver: UsbDriver, nvmc: Nvmc<'static>) {
+pub async fn usb_task(driver: UsbDriver) {
     // USB device descriptor: vendor/product IDs and the strings the host shows.
     let mut config = Config::new(0x1209, 0x0001); // pid.codes test VID/PID
     config.manufacturer = Some("loratool");
@@ -142,14 +126,22 @@ pub async fn usb_task(driver: UsbDriver, nvmc: Nvmc<'static>) {
             // Linux tty starts in "echo" mode until the program switches it to
             // raw, and anything we sent meanwhile would be echoed back to us as
             // if typed, garbling the first command.
+            // Same again every time the port is closed and re-opened (DTR
+            // drops while closed), so output pauses until the next program is
+            // ready; meanwhile logs queue up in the pipe (and drop when full).
             while !ctrl.dtr() {
                 ctrl.control_changed().await;
             }
             Timer::after_millis(300).await;
             loop {
-                let n = LOG_PIPE.read(&mut buf).await;
-                if tx.write_packet(&buf[..n]).await.is_err() {
-                    break;
+                match select(LOG_PIPE.read(&mut buf), ctrl.control_changed()).await {
+                    Either::First(n) => {
+                        if tx.write_packet(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Either::Second(()) if !ctrl.dtr() => break, // port closed
+                    Either::Second(()) => {}
                 }
             }
         }
@@ -159,11 +151,11 @@ pub async fn usb_task(driver: UsbDriver, nvmc: Nvmc<'static>) {
     let in_fut = async {
         let mut pkt = [0u8; 64];
         let mut sh = Shell::new();
-        let mut platform = UsbShellPlatform { nvmc };
+        let mut console = UsbConsole;
         loop {
             rx.wait_connection().await;
             while let Ok(n) = rx.read_packet(&mut pkt).await {
-                sh.feed(&pkt[..n], &mut platform).await;
+                sh.feed(&pkt[..n], &mut console).await;
             }
         }
     };

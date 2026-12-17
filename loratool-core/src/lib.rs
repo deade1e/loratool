@@ -12,8 +12,15 @@
 //! - provide an `embassy-time` time driver (comes with the HAL's embassy feature),
 //! - install a `log` backend (USB serial, UART, RTT...),
 //! - pass a random seed (hardware RNG),
-//! - implement [`Board`] (node id, battery reading, low-power hooks, watchdog),
-//! then call [`run_forever`].
+//! - implement [`Board`] (node id, battery, watchdog, low power, flash,
+//!   reboots),
+//! - feed its console's received bytes to [`shell::Shell`] and implement
+//!   [`shell::Console`] for the output,
+//!
+//! then call [`run`], which owns the radio and the board from then on.
+//!
+//! Layout: `node` is the main loop; `repeater`, `beacon` and `battery` are
+//! the features it runs; `shell` and `settings` are the user interface.
 //!
 //! Embedded Rust primer for readers coming from std Rust:
 //! - `no_std`: no OS, no heap, no threads. Everything is statically sized
@@ -30,62 +37,26 @@
 // any microcontroller target.
 #![no_std]
 
+mod battery;
 pub mod beacon;
+mod board;
 pub mod config;
+mod node;
 pub mod presets;
 mod repeater;
 pub mod settings;
 pub mod shell;
 
-pub use repeater::{Repeater, run_forever};
+pub use board::Board;
+pub use node::run;
 
-/// What the repeater needs from the hardware besides the radio.
-/// Implemented once per board crate.
-pub trait Board {
-    /// Stable unique id of this node, shown in its status beacons
-    /// (e.g. a chip serial number).
-    fn node_id(&self) -> u32;
-
-    /// Battery voltage in millivolts, or `None` if the board can't measure it.
-    /// Written as `-> impl Future` rather than `async fn` because public
-    /// traits with `async fn` trigger a lint (callers can't add `Send` bounds).
-    /// Return `None` and the low-battery cutoff never triggers.
-    fn battery_mv(&mut self) -> impl core::future::Future<Output = Option<u16>>;
-
-    /// Firmware version reported in status beacons (major, minor, patch).
-    /// Typically `beacon::parse_version(env!("CARGO_PKG_VERSION"))` of the
-    /// board crate, so bumping its `Cargo.toml` version is all it takes.
-    fn firmware_version(&self) -> [u8; 3];
-
-    /// Cause of the last reboot and the watchdog-reset count since power-on,
-    /// for status beacons. Default: unknown / 0.
-    fn reset_info(&self) -> beacon::ResetInfo {
-        beacon::ResetInfo { reason: beacon::ResetReason::Unknown, watchdog_resets: 0 }
+/// FNV-1a 32-bit hash. Used to recognise frames already seen and as the
+/// settings checksum; not security-relevant, so a tiny fast hash is enough.
+pub(crate) fn hash(data: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in data {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
     }
-
-    /// Board / chip temperature in 0.25 °C units, for status beacons.
-    /// Default: unknown.
-    fn temperature_quarter_c(&mut self) -> impl core::future::Future<Output = Option<i16>> {
-        async { None }
-    }
-
-    /// Called after the radio has been put to sleep by the low-battery
-    /// cutoff: switch off whatever the board can while still keeping a timer
-    /// running (the repeater wakes periodically to re-check the battery).
-    /// Default: nothing.
-    fn enter_low_power(&mut self) -> impl core::future::Future<Output = ()> {
-        async {}
-    }
-
-    /// Reset the hardware watchdog. The repeater calls this from its main
-    /// loop only (never from a background task), so if the loop hangs, e.g.
-    /// waiting forever on a radio that stopped responding, the watchdog
-    /// reboots the board. Called at least every `WATCHDOG_FEED_S`.
-    /// Default: nothing (no watchdog).
-    fn feed_watchdog(&mut self) {}
-
-    /// Undo [`Board::enter_low_power`] before the radio is re-initialised.
-    fn exit_low_power(&mut self) -> impl core::future::Future<Output = ()> {
-        async {}
-    }
+    h
 }

@@ -1,0 +1,68 @@
+//! Low-battery cutoff decisions: when to measure, when to shut down, when
+//! the battery counts as recovered. The node carries out the shutdown (radio
+//! asleep, board in low power) since it owns the radio and the board.
+
+use crate::board::Board;
+use crate::config::*;
+use embassy_time::{Duration, Instant};
+use log::warn;
+
+pub(crate) struct Battery {
+    next_check: Option<Instant>,
+    /// Consecutive readings below the cutoff.
+    low_readings: u8,
+    /// Cutoff decided: the node stops accepting frames, sends what's queued
+    /// (including a final beacon), then powers down.
+    pub(crate) shutdown_pending: bool,
+}
+
+impl Battery {
+    pub(crate) const fn new() -> Self {
+        Self { next_check: None, low_readings: 0, shutdown_pending: false }
+    }
+
+    /// (Re)start periodic checks, e.g. at boot or after resuming.
+    pub(crate) fn start(&mut self, now: Instant) {
+        self.next_check = Some(now + Duration::from_secs(BATT_CHECK_S));
+        self.low_readings = 0;
+        self.shutdown_pending = false;
+    }
+
+    pub(crate) fn next_check(&self) -> Option<Instant> {
+        self.next_check
+    }
+
+    /// Periodic measurement. Returns `true` when the cutoff has just been
+    /// armed (after `BATT_CUTOFF_READINGS` low readings in a row).
+    pub(crate) async fn check<B: Board>(&mut self, board: &mut B) -> bool {
+        self.next_check = Some(Instant::now() + Duration::from_secs(BATT_CHECK_S));
+        let Some(mv) = plausible_mv(board.battery_mv().await) else {
+            self.low_readings = 0;
+            return false;
+        };
+        if mv < BATT_CUTOFF_MV {
+            self.low_readings = self.low_readings.saturating_add(1);
+            warn!("battery low: {} mV ({}/{})", mv, self.low_readings, BATT_CUTOFF_READINGS);
+        } else {
+            self.low_readings = 0;
+        }
+        if self.low_readings >= BATT_CUTOFF_READINGS && !self.shutdown_pending {
+            self.shutdown_pending = true;
+            return true;
+        }
+        false
+    }
+}
+
+/// Battery reading usable for the cutoff decision, or `None` if unknown or
+/// implausibly low (see `BATT_MIN_PLAUSIBLE_MV`).
+pub(crate) fn plausible_mv(mv: Option<u16>) -> Option<u16> {
+    mv.filter(|&v| v >= BATT_MIN_PLAUSIBLE_MV)
+}
+
+/// While shut down: has the battery recovered? An implausible reading also
+/// counts as "resume": better to run than to stay asleep forever on a broken
+/// measurement.
+pub(crate) fn recovered(mv: Option<u16>) -> bool {
+    plausible_mv(mv).is_none_or(|v| v >= BATT_RESUME_MV)
+}

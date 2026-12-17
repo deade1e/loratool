@@ -53,7 +53,8 @@ pub const VBAT_DIVIDER: u32 = 2;
 const ADC_FULL_SCALE_MV: u32 = 3600;
 const ADC_MAX: u32 = 4096;
 
-/// What `loratool-core` needs from this board besides the radio.
+/// What `loratool-core` needs from this board besides the radio. The node
+/// owns it and is the only one calling it.
 pub struct Faketec {
     pub adc: Saadc<'static, 1>,
     /// nRF52840 on-die temperature sensor (±5 °C accuracy, 0.25 °C steps).
@@ -63,6 +64,8 @@ pub struct Faketec {
     pub wdt: Option<WatchdogHandle>,
     /// From `reset_info_at_boot`.
     pub reset: ResetInfo,
+    /// Flash controller, for the saved settings.
+    pub nvmc: Nvmc<'static>,
 }
 
 impl loratool_core::Board for Faketec {
@@ -74,6 +77,18 @@ impl loratool_core::Board for Faketec {
 
     fn reset_info(&self) -> ResetInfo {
         self.reset
+    }
+
+    fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
+        save_settings(&mut self.nvmc, s)
+    }
+
+    fn reboot(&mut self) -> ! {
+        reboot()
+    }
+
+    fn enter_bootloader(&mut self) -> ! {
+        enter_bootloader()
     }
 
     /// Factory-programmed 64-bit device ID (FICR), lower 32 bits.

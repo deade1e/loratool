@@ -228,6 +228,41 @@ impl core::fmt::Display for Status {
     }
 }
 
+/// When the node's own beacon is due. Interval 0 = beacons off.
+pub(crate) struct Schedule {
+    next: Option<embassy_time::Instant>,
+}
+
+impl Schedule {
+    pub(crate) const fn new() -> Self {
+        Self { next: None }
+    }
+
+    pub(crate) fn next(&self) -> Option<embassy_time::Instant> {
+        self.next
+    }
+
+    /// Settings (re)applied: switch beacons off, or schedule the first one
+    /// soon if they were off.
+    pub(crate) fn apply(&mut self, interval_s: u32, now: embassy_time::Instant) {
+        match (interval_s, self.next) {
+            (0, _) => self.next = None,
+            (_, None) => self.soon(interval_s, now),
+            _ => {}
+        }
+    }
+
+    /// Next one `BEACON_FIRST_S` from now (after boot or resuming).
+    pub(crate) fn soon(&mut self, interval_s: u32, now: embassy_time::Instant) {
+        self.next = (interval_s != 0).then(|| now + embassy_time::Duration::from_secs(crate::config::BEACON_FIRST_S));
+    }
+
+    /// One was just sent (or skipped): schedule the following one.
+    pub(crate) fn sent(&mut self, interval_s: u32, now: embassy_time::Instant) {
+        self.next = (interval_s != 0).then(|| now + embassy_time::Duration::from_secs(interval_s as u64));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Host-side tests: `cargo test` in loratool-core (runs on the PC, not the board).
