@@ -42,6 +42,8 @@ pub struct Settings {
     pub repeat: bool,
     /// Max percent of each hour spent transmitting (1..=100); 0 = no limit.
     pub duty_percent: u8,
+    /// `preset` also sets `duty_percent` to the preset band's limit.
+    pub preset_duty: bool,
     /// Log the payload of every received frame as a hex dump. Session-only:
     /// never stored, so every boot starts with it off (the dump only goes to
     /// the USB log, useful only while someone is watching).
@@ -62,6 +64,7 @@ impl Settings {
         beacon_interval_s: DEFAULT_BEACON_INTERVAL_S,
         repeat: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
+        preset_duty: true,
         sniff: false,
     };
 
@@ -216,7 +219,9 @@ impl Settings {
         b[20..24].copy_from_slice(&self.beacon_interval_s.to_le_bytes());
         b[24] = self.repeat as u8;
         b[25] = self.duty_percent;
-        // b[26..28] reserved (0); `sniff` is deliberately not stored.
+        // Stored inverted so 0 (the old reserved value) means "on", the default.
+        b[26] = !self.preset_duty as u8;
+        // b[27] reserved (0); `sniff` is deliberately not stored.
         let sum = crate::hash(&b[..28]);
         b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
@@ -245,6 +250,7 @@ impl Settings {
             beacon_interval_s: u32_at(20),
             repeat: b[24] != 0,
             duty_percent: b[25],
+            preset_duty: b[26] == 0,
             sniff: false,
         };
         (s.validate().is_ok() && s.is_complete()).then_some(s)
@@ -287,7 +293,7 @@ impl core::fmt::Display for Settings {
             0 => write!(f, "off")?,
             p => write!(f, "{}%", p)?,
         }
-        write!(f, " sniff={}", onoff(self.sniff))
+        write!(f, " presetduty={} sniff={}", onoff(self.preset_duty), onoff(self.sniff))
     }
 }
 
@@ -349,7 +355,15 @@ mod tests {
 
     #[test]
     fn storage_roundtrip_and_rejects() {
-        let s = Settings { sf: 11, bandwidth_hz: 250_000, tx_power_dbm: -3, duty_percent: 1, sniff: true, ..EU_NARROW };
+        let s = Settings {
+            sf: 11,
+            bandwidth_hz: 250_000,
+            tx_power_dbm: -3,
+            duty_percent: 1,
+            preset_duty: false,
+            sniff: true,
+            ..EU_NARROW
+        };
         let b = s.to_bytes();
         // Everything round-trips except `sniff`, which is session-only.
         assert_eq!(Settings::from_bytes(&b), Some(Settings { sniff: false, ..s }));

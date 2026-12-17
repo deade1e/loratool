@@ -21,6 +21,7 @@
 //! set repeat on|off        retransmit received frames (default off)
 //! set duty 10              max % of each hour transmitting, off = no limit
 //! set sniff on|off         hex dump of every received frame (session only)
+//! set presetduty on|off    `preset` also sets the band's duty limit (default on)
 //! send <text>              transmit a text message (see `text.rs`)
 //! preset                   list named presets (MeshCore, Meshtastic)
 //! preset mc-eu-uk-narrow   apply one (not saved)
@@ -200,6 +201,7 @@ commands:
   set beacon <s>           seconds between beacons, 0 = off
   set repeat <on|off>      repeat received frames (off = listen/log only)
   set duty <percent|off>   max share of each hour transmitting (EU 869.4-869.65: 10)
+  set presetduty <on|off>  'preset' also sets the band's duty limit (default on)
   set sniff <on|off>       hex dump every received frame (session only, never saved)
   send <text>              transmit a text message, shown by loratool nodes that hear it
   preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
@@ -245,9 +247,9 @@ fn handle(line: &str, out: &mut impl Write) -> Action {
             None | Some("list") => {
                 for p in presets::PRESETS {
                     let khz = p.frequency_hz / 1000;
-                    let _ = writeln!(
+                    let _ = write!(
                         out,
-                        "  {:<28} {}.{:03} MHz bw={} sf={} cr=4/{} sync=0x{:02x}  {}",
+                        "  {:<28} {}.{:03} MHz bw={} sf={} cr=4/{} sync=0x{:02x} duty=",
                         p.name,
                         khz / 1000,
                         khz % 1000,
@@ -255,13 +257,23 @@ fn handle(line: &str, out: &mut impl Write) -> Action {
                         p.sf,
                         p.cr,
                         p.sync_word,
-                        p.label
                     );
+                    let _ = match p.duty_percent {
+                        Some(0) => write!(out, "off"),
+                        Some(d) => write!(out, "{}%", d),
+                        None => write!(out, "?"),
+                    };
+                    let _ = writeln!(out, "  {}", p.label);
                 }
                 let _ = out.write_str("apply with: preset <name>");
             }
             Some(name) => match presets::find(name) {
                 Some(p) => {
+                    let cur = settings::get();
+                    let duty = match (cur.preset_duty, p.duty_percent) {
+                        (true, Some(d)) => d,
+                        _ => cur.duty_percent,
+                    };
                     let s = Settings {
                         frequency_hz: p.frequency_hz,
                         bandwidth_hz: p.bandwidth_hz,
@@ -270,7 +282,8 @@ fn handle(line: &str, out: &mut impl Write) -> Action {
                         sync_word: p.sync_word,
                         tx_preamble: p.preamble,
                         rx_preamble: p.preamble,
-                        ..settings::get()
+                        duty_percent: duty,
+                        ..cur
                     };
                     match settings::set(s) {
                         Ok(()) => {
@@ -346,6 +359,7 @@ fn apply_set(key: &str, val: &str) -> Result<Settings, &'static str> {
         "beacon" => s.beacon_interval_s = val.parse().map_err(|_| "bad interval")?,
         "repeat" | "repeater" => s.repeat = parse_on_off(val)?,
         "sniff" | "sniffer" => s.sniff = parse_on_off(val)?,
+        "presetduty" => s.preset_duty = parse_on_off(val)?,
         "duty" | "dutycycle" => {
             s.duty_percent = match val.trim_end_matches('%') {
                 "off" | "0" => 0,
@@ -449,6 +463,18 @@ mod tests {
             m.out.clear();
             sh.feed(b"help\r", &mut m).await;
             assert!(!m.out.replace("\r\n", "").contains('\n'));
+            // Presets set the band's duty limit, unless presetduty is off.
+            sh.feed(b"preset mt-longfast-us\r", &mut m).await;
+            assert_eq!(settings::get().duty_percent, 0);
+            sh.feed(b"preset mc-eu-uk-narrow\r", &mut m).await;
+            assert_eq!(settings::get().duty_percent, 10);
+            sh.feed(b"set presetduty off\r", &mut m).await;
+            sh.feed(b"preset mt-longfast-us\r", &mut m).await;
+            assert_eq!(settings::get().duty_percent, 10);
+            // Unknown duty (None) leaves it unchanged too.
+            sh.feed(b"set presetduty on\r", &mut m).await;
+            sh.feed(b"preset mc-vietnam-narrow\r", &mut m).await;
+            assert_eq!(settings::get().duty_percent, 10);
         });
     }
 

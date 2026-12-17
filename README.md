@@ -205,6 +205,7 @@ saved to flash
 | `set beacon <s>` | seconds between status beacons, `0` = off |
 | `set repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
 | `set duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
+| `set presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `set sniff <on\|off>` | also log every received payload as a hex dump (offset, hex, ASCII). Session only: off after every boot, never saved |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
