@@ -28,6 +28,12 @@ pub trait Board {
         beacon::ResetInfo { reason: beacon::ResetReason::Unknown, watchdog_resets: 0 }
     }
 
+    /// Is the board powered over USB (so its charger can charge the
+    /// battery)? `None` if the board can't tell. Default: can't tell.
+    fn usb_powered(&self) -> Option<bool> {
+        None
+    }
+
     /// Board / chip temperature in 0.25 °C units, for status beacons.
     /// Default: unknown.
     fn temperature_quarter_c(&mut self) -> impl Future<Output = Option<i16>> {

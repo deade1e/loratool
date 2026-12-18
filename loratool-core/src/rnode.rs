@@ -16,6 +16,7 @@
 
 use crate::settings::{self, Settings};
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::pipe::Pipe;
@@ -42,8 +43,14 @@ const CMD_ST_ALOCK: u8 = 0x0B;
 const CMD_LT_ALOCK: u8 = 0x0C;
 const CMD_PROMISC: u8 = 0x0E;
 const CMD_READY: u8 = 0x0F;
+const CMD_STAT_RX: u8 = 0x21;
+const CMD_STAT_TX: u8 = 0x22;
 const CMD_STAT_RSSI: u8 = 0x23;
 const CMD_STAT_SNR: u8 = 0x24;
+const CMD_STAT_CHTM: u8 = 0x25;
+const CMD_STAT_PHYPRM: u8 = 0x26;
+const CMD_STAT_BAT: u8 = 0x27;
+const CMD_STAT_TEMP: u8 = 0x29;
 const CMD_PLATFORM: u8 = 0x48;
 const CMD_MCU: u8 = 0x49;
 const CMD_FW_VERSION: u8 = 0x50;
@@ -130,10 +137,12 @@ pub fn host_disconnected() {
 
 fn enter() {
     let base = settings::get();
-    STATE.lock(|s| {
+    // Returns whether we just entered (the closure's `return` only leaves
+    // the closure: without this flag every FEND restarted the radio).
+    let entered = STATE.lock(|s| {
         let mut s = s.borrow_mut();
         if s.active {
-            return;
+            return false;
         }
         s.active = true;
         s.radio_on = false;
@@ -142,8 +151,11 @@ fn enter() {
         s.st_alock = 0;
         s.lt_alock = 0;
         s.promisc = false;
+        true
     });
-    settings::CHANGED.signal(());
+    if entered {
+        settings::CHANGED.signal(());
+    }
 }
 
 fn leave() {
@@ -434,6 +446,8 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
             });
             send(CMD_PROMISC, &[on as u8]).await
         }
+        CMD_STAT_RX => send(CMD_STAT_RX, &RX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
+        CMD_STAT_TX => send(CMD_STAT_TX, &TX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
         CMD_READY => send(CMD_READY, &[0x01]).await,
         CMD_LEAVE => leave(),
         CMD_RESET if arg == Some(RESET_BYTE) => return HostAction::Reboot,
@@ -515,6 +529,101 @@ impl Reassembler {
     }
 }
 
+// ---- Statistics (sent unasked, like RNode_Firmware) ----
+
+/// Packets received / transmitted in RNode mode (`CMD_STAT_RX` / `_TX`).
+static RX_PACKETS: AtomicU32 = AtomicU32::new(0);
+static TX_PACKETS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn count_rx() {
+    RX_PACKETS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn count_tx() {
+    TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Radio timing, sent when the radio (re)starts with new settings
+/// (RNode: `kiss_indicate_phy_stats`, `updateBitrate`). The CSMA slot and
+/// DIFS are RNode's formulas, for display only: our channel access is
+/// random back-off + CAD.
+pub(crate) fn send_phy_stats(s: &Settings) {
+    try_send(CMD_STAT_PHYPRM, &phy_stats(s));
+}
+
+/// `CMD_STAT_PHYPRM` payload: symbol time (µs), symbol rate (baud),
+/// preamble (symbols, ms), CSMA slot (ms), DIFS (ms), each u16 BE.
+fn phy_stats(s: &Settings) -> [u8; 12] {
+    let sym_ms = (1u32 << s.sf) as f32 / s.bandwidth_hz as f32 * 1000.0;
+    let bitrate = s.sf as f32 * ((4.0 / s.cr as f32) / ((1u32 << s.sf) as f32 / (s.bandwidth_hz as f32 / 1000.0))) * 1000.0;
+    let lst = (sym_ms * 1000.0).min(u16::MAX as f32) as u16;
+    let lsr = (s.bandwidth_hz >> s.sf).min(u16::MAX as u32) as u16;
+    let prs = s.tx_preamble;
+    let prt = libm_ceil(prs as f32 * sym_ms).min(u16::MAX as f32) as u16;
+    let slot_min = if bitrate > 30_000.0 { 24 - 18 } else { 24 };
+    let mut cst = ((sym_ms * 12.0) as u16).min(100);
+    if cst < 24 {
+        cst = slot_min;
+    }
+    let dft = 2 * cst;
+    let mut p = [0u8; 12];
+    for (i, v) in [lst, lsr, prs, prt, cst, dft].iter().enumerate() {
+        p[2 * i..2 * i + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    p
+}
+
+/// Channel statistics, sent every second while the radio is on.
+pub(crate) struct ChannelStats {
+    /// Our transmit airtime, short (~15 s) and long (1 h), percent * 100.
+    pub(crate) airtime_short: u16,
+    pub(crate) airtime_long: u16,
+    /// Channel load (received + transmitted airtime), percent * 100.
+    pub(crate) load_short: u16,
+    pub(crate) load_long: u16,
+    /// Current RSSI and noise floor, dBm.
+    pub(crate) rssi: i16,
+    pub(crate) noise_floor: i16,
+    /// RSSI of detected interference, if any.
+    pub(crate) interference: Option<i16>,
+}
+
+pub(crate) fn send_channel_stats(c: &ChannelStats) {
+    let dbm = |v: i16| (v + RSSI_OFFSET).clamp(0, 255) as u8;
+    let mut p = [0u8; 11];
+    for (i, v) in [c.airtime_short, c.airtime_long, c.load_short, c.load_long].iter().enumerate() {
+        p[2 * i..2 * i + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    p[8] = dbm(c.rssi);
+    p[9] = dbm(c.noise_floor);
+    p[10] = c.interference.map_or(0xFF, dbm);
+    try_send(CMD_STAT_CHTM, &p);
+}
+
+/// Battery: charge state and percent, linear between 3.15 V and 4.2 V.
+/// Nothing is sent without a reading. (Reticulum hides the battery when
+/// the state is "unknown".)
+pub(crate) fn send_battery(mv: Option<u16>, usb: Option<bool>) {
+    use crate::battery::{ChargeState, charge_state};
+    if let Some(mv) = mv {
+        let pct = (mv.clamp(3150, 4200) - 3150) as u32 * 100 / (4200 - 3150);
+        let state = match charge_state(mv, usb) {
+            ChargeState::Unknown => 0x00,
+            ChargeState::Discharging => 0x01,
+            ChargeState::Charging => 0x02,
+            ChargeState::Charged => 0x03,
+        };
+        try_send(CMD_STAT_BAT, &[state, pct as u8]);
+    }
+}
+
+/// Temperature in °C, sent as `°C + 120` (Reticulum's decoding).
+pub(crate) fn send_temperature(quarter_c: Option<i16>) {
+    if let Some(q) = quarter_c {
+        try_send(CMD_STAT_TEMP, &[(q / 4 + 120).clamp(0, 255) as u8]);
+    }
+}
+
 /// Deliver a received packet to the host: RSSI, SNR, then the data.
 pub(crate) fn deliver(packet: &[u8], rssi_q: i16, snr_q: i16) {
     let rssi = ((rssi_q >> 2) + RSSI_OFFSET).clamp(0, 255) as u8;
@@ -536,6 +645,16 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn phy_stats_like_rnode() {
+        // SF8 / 62.5 kHz / CR 4/5, preamble 18: symbol 4.096 ms, 244 baud,
+        // preamble 74 ms, CSMA slot 49 ms, DIFS 98 ms.
+        let s = Settings { sf: 8, bandwidth_hz: 62_500, cr: 5, tx_preamble: 18, ..Settings::UNCONFIGURED };
+        let p = phy_stats(&s);
+        let v: heapless::Vec<u16, 6> = p.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        assert_eq!(v.as_slice(), &[4096, 244, 18, 74, 49, 98]);
     }
 
     #[test]

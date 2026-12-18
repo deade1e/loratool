@@ -106,6 +106,11 @@ impl loratool_core::Board for Faketec {
         }
     }
 
+    /// VBUS (5 V from the USB connector) present, per the nRF52's own detector.
+    fn usb_powered(&self) -> Option<bool> {
+        Some(pac::POWER.usbregstatus().read().vbusdetect())
+    }
+
     async fn enter_low_power(&mut self) {
         if !pac::POWER.usbregstatus().read().vbusdetect() {
             pac::CLOCK.tasks_hfclkstop().write_value(1);

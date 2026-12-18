@@ -37,6 +37,9 @@ use lora_phy::{DelayNs, LoRa, RxMode};
 
 /// While an RNode airtime lock holds the queue, re-check this often.
 const AIRTIME_RECHECK_MS: u64 = 500;
+/// RNode mode: RSSI this far above the noise floor counts as interference
+/// (RNode_Firmware `CSMA_INFR_THRESHOLD_DB`).
+const INTERFERENCE_DB: i16 = 11;
 
 /// One frame waiting to be transmitted. LoRa payloads are at most 255
 /// bytes, so a fixed array avoids any allocation.
@@ -82,6 +85,14 @@ struct Node {
     duty: DutyCycle,
     /// RNode airtime locks (frames wait while locked).
     airtime: Airtime,
+    /// Received airtime, for the RNode channel-load statistics.
+    rx_air: Airtime,
+    /// RNode statistics: next report (None outside RNode mode), reports
+    /// sent, last RSSI sample and the noise floor estimate (dBm).
+    next_stats: Option<Instant>,
+    stats_sent: u32,
+    rssi: i16,
+    noise_floor: Option<i16>,
     /// RNode mode: halves of split packets.
     rnode_rx: Reassembler,
 }
@@ -119,6 +130,11 @@ impl Node {
             battery: Battery::new(),
             duty: DutyCycle::new(),
             airtime: Airtime::new(),
+            rx_air: Airtime::new(),
+            next_stats: None,
+            stats_sent: 0,
+            rssi: 0,
+            noise_floor: None,
             rnode_rx: Reassembler::new(),
         }
     }
@@ -132,7 +148,10 @@ impl Node {
     /// The chip reports both in quarter units, hence the `/ 4.0`.
     fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, s: &Settings) {
         self.stats.rx_ok += 1;
+        let air_ms = s.airtime_us(buf.len() as u32, s.rx_preamble).div_ceil(1000);
+        self.rx_air.record(Instant::now(), air_ms);
         if rnode::active() {
+            rnode::count_rx();
             // Modem mode: whole packets to the host, nothing else.
             // Promiscuous: every frame as received.
             if rnode::promiscuous() {
@@ -353,7 +372,10 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
             (None, f) => f,
         };
         // ...or the next beacon or battery check, whichever comes first.
-        let wake = [tx_wake, node.beacons.next(), node.battery.next_check()].into_iter().flatten().min();
+        let wake = [tx_wake, node.beacons.next(), node.battery.next_check(), node.next_stats]
+            .into_iter()
+            .flatten()
+            .min();
         let timer = async {
             match wake {
                 Some(t) => Timer::at(t).await,
@@ -404,6 +426,9 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                 }
             }
             Either4::Second(()) => {
+                if node.next_stats.is_some_and(|t| Instant::now() >= t) {
+                    send_rnode_stats(lora, node, board, in_flight_until.is_some()).await?;
+                }
                 // Beacon / battery check due (the radio keeps receiving meanwhile).
                 if node.beacons.next().is_some_and(|b| Instant::now() >= b) {
                     node.queue_beacon(board).await;
@@ -458,6 +483,13 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
     let mut tx_params = lora.create_tx_packet_params(s.tx_preamble, IMPLICIT_HEADER, CRC_ON, IQ_INVERTED, &mdl)?;
     let mut buf = [0u8; 255];
     node.beacons.apply(s.beacon_interval_s, Instant::now());
+    // RNode mode: report the radio timing now, channel statistics every second.
+    node.next_stats = rnode::active().then(Instant::now);
+    node.noise_floor = None;
+    node.rssi = -128;
+    if rnode::active() {
+        rnode::send_phy_stats(&s);
+    }
 
     loop {
         // Low-battery cutoff armed and the final beacon (and anything else
@@ -514,6 +546,9 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             board.feed_watchdog();
             node.tx_count += 1;
             node.stats.tx += 1;
+            if rnode::active() {
+                rnode::count_tx();
+            }
             info!(
                 "TX #{} len={} hash={:08x} {}ms (q={}) airtime this hour {}.{}s",
                 node.tx_count,
@@ -526,6 +561,52 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             );
         }
     }
+}
+
+/// RNode mode, every second: channel statistics (airtime, channel load,
+/// RSSI, noise floor); every 5 s also battery and temperature, like
+/// RNode_Firmware. RNode samples the channel every few ms; here one RSSI
+/// sample per second feeds the noise floor, and the channel load is the
+/// airtime of decoded frames (ours and received ones).
+async fn send_rnode_stats<RK: RadioKind, DLY: DelayNs, B: Board>(
+    lora: &mut LoRa<RK, DLY>,
+    node: &mut Node,
+    board: &mut B,
+    receiving: bool,
+) -> Result<(), RadioError> {
+    let now = Instant::now();
+    node.next_stats = Some(now + Duration::from_secs(1));
+    node.stats_sent = node.stats_sent.wrapping_add(1);
+    // While a frame is arriving the RSSI is that frame, not the channel.
+    let rssi = if receiving { None } else { Some(lora.get_rssi().await?) };
+    // -128 dBm (the register's floor) = no valid reading yet, e.g. right
+    // after the radio started.
+    if let Some(rssi) = rssi.filter(|&r| r > -128) {
+        node.rssi = rssi;
+        // Noise floor: slow average of the quiet samples.
+        node.noise_floor = match node.noise_floor {
+            None => Some(rssi),
+            Some(nf) if rssi < nf + INTERFERENCE_DB => Some((nf * 7 + rssi) / 8),
+            keep => keep,
+        };
+    }
+    let nf = node.noise_floor.unwrap_or(node.rssi);
+    let pct = |v: u64| v.min(10_000) as u16;
+    let (ats, atl) = (node.airtime.short_term(now), node.airtime.long_term(now));
+    rnode::send_channel_stats(&rnode::ChannelStats {
+        airtime_short: pct(ats),
+        airtime_long: pct(atl),
+        load_short: pct(ats + node.rx_air.short_term(now)),
+        load_long: pct(atl + node.rx_air.long_term(now)),
+        rssi: node.rssi,
+        noise_floor: nf,
+        interference: (node.rssi >= nf + INTERFERENCE_DB).then_some(node.rssi),
+    });
+    if node.stats_sent % 5 == 0 {
+        rnode::send_battery(battery::plausible_mv(board.battery_mv().await), board.usb_powered());
+        rnode::send_temperature(board.temperature_quarter_c().await);
+    }
+    Ok(())
 }
 
 /// No network chosen yet (fresh board, or `clear`): keep the radio in

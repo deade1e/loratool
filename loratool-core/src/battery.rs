@@ -66,3 +66,41 @@ pub(crate) fn plausible_mv(mv: Option<u16>) -> Option<u16> {
 pub(crate) fn recovered(mv: Option<u16>) -> bool {
     plausible_mv(mv).is_none_or(|v| v >= BATT_RESUME_MV)
 }
+
+/// Battery charge state, as far as we can infer it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ChargeState {
+    Unknown,
+    Discharging,
+    Charging,
+    Charged,
+}
+
+/// At or above this with USB power, the battery counts as full.
+const CHARGED_MV: u16 = 4150;
+
+/// Inferred from USB power and voltage: no USB = discharging; USB and
+/// below `CHARGED_MV` = charging; USB and above = charged. Only a guess
+/// (USB power doesn't prove the charger is actually charging), but the
+/// boards have no charger status line.
+pub(crate) fn charge_state(mv: u16, usb: Option<bool>) -> ChargeState {
+    match usb {
+        None => ChargeState::Unknown,
+        Some(false) => ChargeState::Discharging,
+        Some(true) if mv >= CHARGED_MV => ChargeState::Charged,
+        Some(true) => ChargeState::Charging,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charge_state_from_usb_and_voltage() {
+        assert_eq!(charge_state(3900, None), ChargeState::Unknown);
+        assert_eq!(charge_state(3900, Some(false)), ChargeState::Discharging);
+        assert_eq!(charge_state(3900, Some(true)), ChargeState::Charging);
+        assert_eq!(charge_state(4150, Some(true)), ChargeState::Charged);
+    }
+}

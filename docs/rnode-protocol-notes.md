@@ -35,6 +35,17 @@ Reticulum then sends freq, bw, txpower, sf, cr, st/lt alock (if configured), rad
 waits ~0.25 s, and requires echoed bw, txpower, sf and state to match exactly
 (freq within 100 Hz). Mismatch -> interface aborts.
 
+## Statistics (device -> host, unasked)
+STAT_RX 0x21 / STAT_TX 0x22: u32 BE packet counters, on request.
+STAT_CHTM 0x25 every ~1 s: airtime short/long, channel load short/long (u16 BE, %*100),
+RSSI, noise floor, interference (u8, dBm+157; 0xFF = none).
+STAT_PHYPRM 0x26 on config change: symbol time us, symbol rate, preamble symbols,
+preamble ms, CSMA slot ms, DIFS ms (u16 BE each).
+STAT_BAT 0x27 every 5 s: state (0 unknown, 1 discharging, 2 charging, 3 charged), percent.
+STAT_TEMP 0x29 every 5 s: deg C + 120.
+loratool: RSSI sampled once per second (RNode: every 3 ms); channel load = airtime of
+decoded frames (RNode: signal-detect samples); battery state always 0.
+
 ## Received packet -> host
 In this order: `C0 23 <rssi+157 as u8, escaped> C0`, `C0 24 <snr raw i8 quarter dB, escaped> C0`,
 then `C0 00 <payload escaped> C0`.
