@@ -771,6 +771,8 @@ fn effective() -> Option<Settings> {
 /// applied without a reboot.
 pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, seed: u32) -> ! {
     let mut node = Node::new(seed);
+    // rnodeconf shows the node id as the device serial number.
+    rnode::set_serial(board.node_id());
     // The first beacon is scheduled by `session` from the current settings.
     node.battery.start(Instant::now());
     loop {

@@ -250,7 +250,9 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   work without configuring anything (like RNode's TNC mode). Radio commands from the host
   apply only after RNode's DETECT (Reticulum sends it first); without it, those command
   bytes are plain KISS parameters (TXDELAY, SLOTTIME...) and are ignored. A host's
-  `CONF_SAVE` saves its radio settings as the board's. Implicit-header mode (`CMD_IMPLICIT`, fixed frame length) is supported. Not supported: Bluetooth, display, `rnodeconf` provisioning and firmware updates.
+  `CONF_SAVE` saves its radio settings as the board's. Implicit-header mode (`CMD_IMPLICIT`, fixed frame length) is supported. `rnodeconf -i` / `-c` show the device (as an unsigned homebrew RNode, serial = node id, with
+  the saved radio settings as its TNC config) and `rnodeconf -T` saves radio settings; `-N`
+  does nothing. Not supported: Bluetooth, display, `rnodeconf` signing and firmware updates.
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
   3/3 replies over LoRa.
 

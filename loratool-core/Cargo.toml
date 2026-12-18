@@ -14,6 +14,8 @@ embassy-futures = "0.1"
 embassy-sync = "0.9"
 heapless = "0.9"
 log = "0.4"
+# MD5 for the RNode device-info checksum rnodeconf checks (rom.rs).
+md-5 = { version = "0.10", default-features = false }
 
 # Host (`cargo test`) implementations of what a board normally provides:
 # a critical section and a time driver. Not used in firmware builds.

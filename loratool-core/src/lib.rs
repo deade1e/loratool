@@ -48,6 +48,7 @@ mod node;
 pub mod presets;
 mod repeater;
 pub mod rnode;
+mod rom;
 pub mod settings;
 pub mod shell;
 pub mod text;

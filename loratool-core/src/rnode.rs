@@ -14,6 +14,7 @@
 //! frames from the host go on air. Packets up to 508 bytes are split over two
 //! LoRa frames exactly like a real RNode, so both interoperate.
 
+use crate::rom::{ROM_LEN, Rom, TncConfig};
 use crate::settings::{self, Settings};
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -53,10 +54,13 @@ const CMD_STAT_PHYPRM: u8 = 0x26;
 const CMD_STAT_BAT: u8 = 0x27;
 const CMD_STAT_CSMA: u8 = 0x28;
 const CMD_STAT_TEMP: u8 = 0x29;
+const CMD_BOARD: u8 = 0x47;
 const CMD_PLATFORM: u8 = 0x48;
 const CMD_MCU: u8 = 0x49;
 const CMD_FW_VERSION: u8 = 0x50;
+const CMD_ROM_READ: u8 = 0x51;
 const CMD_CONF_SAVE: u8 = 0x53;
+const CMD_CONF_DELETE: u8 = 0x54;
 const CMD_RESET: u8 = 0x55;
 const CMD_ERROR: u8 = 0x90;
 
@@ -494,6 +498,18 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
         CMD_STAT_RX => send(CMD_STAT_RX, &RX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
         CMD_STAT_TX => send(CMD_STAT_TX, &TX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
         CMD_READY => send(CMD_READY, &[0x01]).await,
+        // Homebrew board (rnodeconf `BOARD_HMBRW`).
+        CMD_BOARD => send(CMD_BOARD, &[0x32]).await,
+        // Device info + TNC config for rnodeconf, built from the node id and
+        // the saved settings (see rom.rs).
+        CMD_ROM_READ => {
+            let rom = Rom { serial: SERIAL.load(Ordering::Relaxed), tnc: TncConfig::try_from(&settings::get()).ok() };
+            let image: [u8; ROM_LEN] = (&rom).into();
+            send(CMD_ROM_READ, &image).await
+        }
+        // `rnodeconf -N`: nothing to do, KISS mode always starts with the
+        // saved settings (an RNode host overrides them after DETECT).
+        CMD_CONF_DELETE => {}
         // The current radio settings become the shell's saved ones, used
         // whenever KISS mode starts (only with the radio on, like RNode).
         CMD_CONF_SAVE => {
@@ -596,6 +612,13 @@ impl Reassembler {
 /// Packets received / transmitted in RNode mode (`CMD_STAT_RX` / `_TX`).
 static RX_PACKETS: AtomicU32 = AtomicU32::new(0);
 static TX_PACKETS: AtomicU32 = AtomicU32::new(0);
+
+/// Serial number reported to rnodeconf (the node id).
+static SERIAL: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_serial(id: u32) {
+    SERIAL.store(id, Ordering::Relaxed);
+}
 
 pub(crate) fn count_rx() {
     RX_PACKETS.fetch_add(1, Ordering::Relaxed);
