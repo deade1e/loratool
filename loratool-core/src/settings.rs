@@ -44,6 +44,9 @@ pub struct Settings {
     pub duty_percent: u8,
     /// `preset` also sets `duty_percent` to the preset band's limit.
     pub preset_duty: bool,
+    /// Channel access: false = random back-off + CAD (low power), true =
+    /// RNode-style CSMA (samples the channel every few ms, see `csma`).
+    pub csma: bool,
 }
 
 impl Settings {
@@ -61,6 +64,7 @@ impl Settings {
         repeat: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
         preset_duty: true,
+        csma: false,
     };
 
     /// Reject anything the radio can't do, so a typo can't leave it in an
@@ -216,7 +220,7 @@ impl Settings {
         b[25] = self.duty_percent;
         // Stored inverted so 0 (the old reserved value) means "on", the default.
         b[26] = !self.preset_duty as u8;
-        // b[27] reserved (0)
+        b[27] = self.csma as u8;
         let sum = crate::hash(&b[..28]);
         b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
@@ -246,6 +250,7 @@ impl Settings {
             repeat: b[24] != 0,
             duty_percent: b[25],
             preset_duty: b[26] == 0,
+            csma: b[27] != 0,
         };
         (s.validate().is_ok() && s.is_complete()).then_some(s)
     }
@@ -287,7 +292,8 @@ impl core::fmt::Display for Settings {
             0 => write!(f, "off")?,
             p => write!(f, "{}%", p)?,
         }
-        write!(f, " presetduty={}", onoff(self.preset_duty))
+        write!(f, " presetduty={}", onoff(self.preset_duty))?;
+        write!(f, " access={}", if self.csma { "csma" } else { "cad" })
     }
 }
 

@@ -50,6 +50,7 @@ const CMD_STAT_SNR: u8 = 0x24;
 const CMD_STAT_CHTM: u8 = 0x25;
 const CMD_STAT_PHYPRM: u8 = 0x26;
 const CMD_STAT_BAT: u8 = 0x27;
+const CMD_STAT_CSMA: u8 = 0x28;
 const CMD_STAT_TEMP: u8 = 0x29;
 const CMD_PLATFORM: u8 = 0x48;
 const CMD_MCU: u8 = 0x49;
@@ -146,8 +147,8 @@ fn enter() {
         }
         s.active = true;
         s.radio_on = false;
-        // Host decides the network; keep only the duty limit as a default.
-        s.settings = Settings { duty_percent: base.duty_percent, ..Settings::UNCONFIGURED };
+        // Host decides the network; keep the duty limit and channel access.
+        s.settings = Settings { duty_percent: base.duty_percent, csma: base.csma, ..Settings::UNCONFIGURED };
         s.st_alock = 0;
         s.lt_alock = 0;
         s.promisc = false;
@@ -544,9 +545,8 @@ pub(crate) fn count_tx() {
 }
 
 /// Radio timing, sent when the radio (re)starts with new settings
-/// (RNode: `kiss_indicate_phy_stats`, `updateBitrate`). The CSMA slot and
-/// DIFS are RNode's formulas, for display only: our channel access is
-/// random back-off + CAD.
+/// (RNode: `kiss_indicate_phy_stats`, `updateBitrate`). CSMA slot and DIFS
+/// are those of `set access csma` (also reported with CAD access).
 pub(crate) fn send_phy_stats(s: &Settings) {
     try_send(CMD_STAT_PHYPRM, &phy_stats(s));
 }
@@ -555,22 +555,24 @@ pub(crate) fn send_phy_stats(s: &Settings) {
 /// preamble (symbols, ms), CSMA slot (ms), DIFS (ms), each u16 BE.
 fn phy_stats(s: &Settings) -> [u8; 12] {
     let sym_ms = (1u32 << s.sf) as f32 / s.bandwidth_hz as f32 * 1000.0;
-    let bitrate = s.sf as f32 * ((4.0 / s.cr as f32) / ((1u32 << s.sf) as f32 / (s.bandwidth_hz as f32 / 1000.0))) * 1000.0;
     let lst = (sym_ms * 1000.0).min(u16::MAX as f32) as u16;
     let lsr = (s.bandwidth_hz >> s.sf).min(u16::MAX as u32) as u16;
     let prs = s.tx_preamble;
     let prt = libm_ceil(prs as f32 * sym_ms).min(u16::MAX as f32) as u16;
-    let slot_min = if bitrate > 30_000.0 { 24 - 18 } else { 24 };
-    let mut cst = ((sym_ms * 12.0) as u16).min(100);
-    if cst < 24 {
-        cst = slot_min;
-    }
-    let dft = 2 * cst;
+    let t = crate::csma::timing(s);
+    let (cst, dft) = (t.slot_ms, t.difs_ms);
     let mut p = [0u8; 12];
     for (i, v) in [lst, lsr, prs, prt, cst, dft].iter().enumerate() {
         p[2 * i..2 * i + 2].copy_from_slice(&v.to_be_bytes());
     }
     p
+}
+
+/// CSMA contention window: band and its first/last slot (sent when the
+/// band changes, in CSMA mode).
+pub(crate) fn send_csma_stats(band: u8) {
+    let (lo, hi) = crate::csma::window(band);
+    try_send(CMD_STAT_CSMA, &[band, lo, hi]);
 }
 
 /// Channel statistics, sent every second while the radio is on.

@@ -21,6 +21,7 @@
 //! set repeat on|off        retransmit received frames (default off)
 //! set duty 10              max % of each hour transmitting, off = no limit
 //! set presetduty on|off    `preset` also sets the band's duty limit (default on)
+//! set access cad|csma      channel access: back-off + CAD (default) or RNode CSMA
 //! send <text>              transmit a text message (see `text.rs`)
 //! preset                   list named presets (MeshCore, Meshtastic)
 //! preset mc-eu-uk-narrow   apply one (not saved)
@@ -216,6 +217,8 @@ commands:
   set repeat <on|off>      repeat received frames (off = listen/log only)
   set duty <percent|off>   max share of each hour transmitting (EU 869.4-869.65: 10)
   set presetduty <on|off>  'preset' also sets the band's duty limit (default on)
+  set access <cad|csma>    channel access: back-off+CAD (default, low power)
+                           or RNode-style CSMA (samples every 10 ms)
   send <text>              transmit a text message, shown by loratool nodes that hear it
   preset                   list presets (MeshCore mc-*, Meshtastic mt-*)
   preset <name>            apply a preset (not saved)
@@ -372,6 +375,13 @@ fn apply_set(key: &str, val: &str) -> Result<Settings, &'static str> {
         "beacon" => s.beacon_interval_s = val.parse().map_err(|_| "bad interval")?,
         "repeat" | "repeater" => s.repeat = parse_on_off(val)?,
         "presetduty" => s.preset_duty = parse_on_off(val)?,
+        "access" => {
+            s.csma = match val {
+                "cad" => false,
+                "csma" => true,
+                _ => return Err("access must be cad or csma"),
+            }
+        }
         "duty" | "dutycycle" => {
             s.duty_percent = match val.trim_end_matches('%') {
                 "off" | "0" => 0,

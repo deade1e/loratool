@@ -42,6 +42,7 @@ RSSI, noise floor, interference (u8, dBm+157; 0xFF = none).
 STAT_PHYPRM 0x26 on config change: symbol time us, symbol rate, preamble symbols,
 preamble ms, CSMA slot ms, DIFS ms (u16 BE each).
 STAT_BAT 0x27 every 5 s: state (0 unknown, 1 discharging, 2 charging, 3 charged), percent.
+STAT_CSMA 0x28 when the contention band changes: band, first slot, last slot.
 STAT_TEMP 0x29 every 5 s: deg C + 120.
 loratool: RSSI sampled once per second (RNode: every 3 ms); channel load = airtime of
 decoded frames (RNode: signal-detect samples); battery state always 0.

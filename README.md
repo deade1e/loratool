@@ -42,6 +42,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Receivers log it as a `FRAME` line; decoding it is the client's job. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
+| **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`set access csma`). |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
 | **USB logging** | Every RX/TX/drop with length, RSSI, SNR and hash, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All repeater logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
@@ -206,6 +207,7 @@ saved to flash
 | `set repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
 | `set duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `set presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
+| `set access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
 | `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to ~90 characters from the shell); receivers log it as a `FRAME` line, a client shows the text |
@@ -242,6 +244,8 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   Promiscuous mode (`CMD_PROMISC`) passes raw LoRa frames both ways, like an RNode.
   Statistics like an RNode: airtime, channel load, RSSI, noise floor (every second),
   radio timing, battery and temperature, packet counters.
+  With `set access csma` (set before entering RNode mode) the board also transmits like an
+  RNode and reports its contention window (`CMD_STAT_CSMA`).
 - Reported as firmware 1.86 on nRF52 / ESP32. Not supported: Bluetooth, display, `rnodeconf` provisioning and firmware updates.
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
   3/3 replies over LoRa.
