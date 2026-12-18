@@ -66,11 +66,6 @@ impl loratool_core::Board for Heltec {
         u32::from_be_bytes([b[2], b[3], b[4], b[5]])
     }
 
-    fn firmware_version(&self) -> [u8; 3] {
-        const V: [u8; 3] = loratool_core::beacon::parse_version(env!("CARGO_PKG_VERSION"));
-        V
-    }
-
     fn reset_info(&self) -> ResetInfo {
         self.reset
     }

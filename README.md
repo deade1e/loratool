@@ -299,8 +299,8 @@ Meshtastic, the `LRB` beacon, `LRT` text) is left to a client on the PC:
 | 53 | 4 | seconds spent in low-battery shutdown since boot |
 | 57 | 4 | frames not sent because of the duty-cycle limit |
 
-The layout is identified by the firmware version. Bump `version` in
-`boards/faketec-nrf52840/Cargo.toml` for every firmware you deploy.
+The layout is identified by the firmware version: loratool's, from `version` in
+`loratool-core/Cargo.toml` (the same on every board). Bump it for every firmware you deploy.
 
 ## Testing with real nodes
 

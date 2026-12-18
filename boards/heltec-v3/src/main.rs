@@ -112,7 +112,7 @@ async fn main(spawner: Spawner) {
     let mut board = Heltec { adc, batt, adc_ctrl, adc_ctrl_on, temp, rtc, flash, reset: reset_info };
 
     info!("boot: reset reason {:?}, watchdog resets {}", reset_info.reason, reset_info.watchdog_resets);
-    info!("loratool v{} ({})", env!("CARGO_PKG_VERSION"), BOARD_NAME);
+    info!("loratool v{} ({})", loratool_core::VERSION, BOARD_NAME);
     match saved {
         Some(s) => info!("settings (from flash): {}", s),
         None => info!("settings: none saved, radio stays OFF until configured"),

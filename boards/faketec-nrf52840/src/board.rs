@@ -69,12 +69,6 @@ pub struct Faketec {
 }
 
 impl loratool_core::Board for Faketec {
-    /// This crate's `Cargo.toml` version, baked in at compile time.
-    fn firmware_version(&self) -> [u8; 3] {
-        const V: [u8; 3] = loratool_core::beacon::parse_version(env!("CARGO_PKG_VERSION"));
-        V
-    }
-
     fn reset_info(&self) -> ResetInfo {
         self.reset
     }

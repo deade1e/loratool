@@ -115,6 +115,9 @@ pub struct Status {
     pub stats: Stats,
 }
 
+/// [`crate::VERSION`] as sent in beacons (major, minor, patch).
+pub const FIRMWARE: [u8; 3] = parse_version(crate::VERSION);
+
 /// Parse "major.minor.patch" at compile time, e.g.
 /// `const V: [u8; 3] = parse_version(env!("CARGO_PKG_VERSION"));`
 /// Missing or non-numeric parts become 0; each part is truncated to a byte.

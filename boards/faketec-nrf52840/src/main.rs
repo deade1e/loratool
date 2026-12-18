@@ -174,7 +174,7 @@ async fn main(spawner: Spawner) {
     Timer::after_secs(2).await;
     info!(
         "loratool v{} ({})",
-        env!("CARGO_PKG_VERSION"),
+        loratool_core::VERSION,
         BOARD_NAME
     );
     match saved {

@@ -11,11 +11,6 @@ pub trait Board {
     /// (e.g. a chip serial number).
     fn node_id(&self) -> u32;
 
-    /// Firmware version reported in status beacons (major, minor, patch).
-    /// Typically `beacon::parse_version(env!("CARGO_PKG_VERSION"))` of the
-    /// board crate, so bumping its `Cargo.toml` version is all it takes.
-    fn firmware_version(&self) -> [u8; 3];
-
     /// Battery voltage in millivolts, or `None` if the board can't measure it
     /// (then the low-battery cutoff never triggers).
     /// Written as `-> impl Future` rather than `async fn` because public

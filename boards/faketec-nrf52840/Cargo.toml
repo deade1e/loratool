@@ -1,6 +1,6 @@
 [package]
 name = "faketec-nrf52840"
-# Reported in status beacons: bump it for every firmware you deploy.
+# Board crate only; the firmware version is loratool-core's (`loratool_core::VERSION`).
 version = "0.3.0"
 edition = "2024"
 license = "MIT"

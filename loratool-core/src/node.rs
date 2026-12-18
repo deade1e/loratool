@@ -208,7 +208,7 @@ impl Node {
             battery_mv: board.battery_mv().await,
             temp_quarter_c: board.temperature_quarter_c().await,
             reset: board.reset_info(),
-            firmware: board.firmware_version(),
+            firmware: beacon::FIRMWARE,
             stats: self.stats,
         };
         if self.queue.is_full() {
