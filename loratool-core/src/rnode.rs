@@ -540,6 +540,13 @@ pub(crate) fn queue_full() {
     try_send(CMD_ERROR, &[ERROR_QUEUE_FULL]);
 }
 
+/// Flow control: tell the host we can take the next packet. Sent after
+/// each frame goes out (or is dropped). Hosts using flow control (e.g.
+/// Columba over USB) send one packet and wait for this; others ignore it.
+pub(crate) fn tx_ready() {
+    try_send(CMD_READY, &[0x01]);
+}
+
 // ---- Over the air ----
 
 /// Split a host packet into one or two LoRa frames, each starting with the

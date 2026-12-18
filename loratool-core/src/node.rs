@@ -558,6 +558,9 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             let now = Instant::now();
             if !node.duty.allows(now, airtime_ms, s.duty_percent) {
                 node.stats.duty_drops += 1;
+                if rnode::active() {
+                    rnode::tx_ready();
+                }
                 warn!(
                     "DROP duty-cycle: len={} hash={:08x} needs {}ms, used {}ms of {}ms this hour (q={})",
                     f.len,
@@ -581,6 +584,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             node.stats.tx += 1;
             if rnode::active() {
                 rnode::count_tx();
+                rnode::tx_ready();
             }
             info!(
                 "TX #{} len={} hash={:08x} {}ms (q={}) airtime this hour {}.{}s",
