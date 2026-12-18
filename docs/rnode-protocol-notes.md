@@ -20,6 +20,7 @@ payload bytes escaped (FEND -> FESC TFEND, FESC -> FESC TFESC).
 | DETECT | 0x08 | 0x73 | 0x46 |
 | LEAVE | 0x0A | 0xFF | none |
 | ST_ALOCK / LT_ALOCK | 0x0B / 0x0C | u16 BE, percent*100 (0 = off) | echo u16 BE |
+| PROMISC | 0x0E | 0x01 on / 0x00 off | echo u8; on = frames to/from air raw (no header, no split, max 255) |
 | READY | 0x0F | query | 0x01 if queue not full |
 | FW_VERSION | 0x50 | 0x00 | 2 bytes maj, min — Reticulum needs >= 1.52 (official fw: 1.86) |
 | PLATFORM | 0x48 | 0x00 | 0x70 nRF52 / 0x80 ESP32 |

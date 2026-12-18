@@ -239,6 +239,7 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   real RNode, so loratool boards and RNodes interoperate. The duty-cycle limit still
   applies. The host's `airtime_limit_short` / `airtime_limit_long` work like on an RNode
   (~15 s and 1 h windows): frames wait, not dropped, while over the limit.
+  Promiscuous mode (`CMD_PROMISC`) passes raw LoRa frames both ways, like an RNode.
 - Reported as firmware 1.86 on nRF52 / ESP32. Not supported: Bluetooth, display,
   statistics commands, `rnodeconf` provisioning and firmware updates.
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),

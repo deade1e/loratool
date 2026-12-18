@@ -40,6 +40,7 @@ const CMD_DETECT: u8 = 0x08;
 const CMD_LEAVE: u8 = 0x0A;
 const CMD_ST_ALOCK: u8 = 0x0B;
 const CMD_LT_ALOCK: u8 = 0x0C;
+const CMD_PROMISC: u8 = 0x0E;
 const CMD_READY: u8 = 0x0F;
 const CMD_STAT_RSSI: u8 = 0x23;
 const CMD_STAT_SNR: u8 = 0x24;
@@ -93,6 +94,9 @@ struct State {
     settings: Settings,
     st_alock: u16,
     lt_alock: u16,
+    /// Promiscuous: frames go to/from the air as-is (no RNode header,
+    /// no splitting), so any LoRa traffic can be seen and sent.
+    promisc: bool,
 }
 
 static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State {
@@ -102,6 +106,7 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCel
     settings: Settings::UNCONFIGURED,
     st_alock: 0,
     lt_alock: 0,
+    promisc: false,
 }));
 
 /// Everything for the host in RNode mode (command replies, received
@@ -136,6 +141,7 @@ fn enter() {
         s.settings = Settings { duty_percent: base.duty_percent, ..Settings::UNCONFIGURED };
         s.st_alock = 0;
         s.lt_alock = 0;
+        s.promisc = false;
     });
     settings::CHANGED.signal(());
 }
@@ -153,6 +159,14 @@ pub(crate) fn radio_settings() -> Option<Settings> {
     STATE.lock(|s| {
         let s = s.borrow();
         (s.radio_on && s.settings.is_complete()).then_some(s.settings)
+    })
+}
+
+/// Promiscuous mode on (see `State::promisc`)? Only in RNode mode.
+pub(crate) fn promiscuous() -> bool {
+    STATE.lock(|s| {
+        let s = s.borrow();
+        s.active && s.promisc
     })
 }
 
@@ -408,6 +422,18 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
                 send(cmd, &v.to_be_bytes()).await
             }
         }
+        CMD_PROMISC => {
+            let on = STATE.lock(|s| {
+                let mut s = s.borrow_mut();
+                match arg {
+                    Some(0x00) => s.promisc = false,
+                    Some(0x01) => s.promisc = true,
+                    _ => {}
+                }
+                s.promisc
+            });
+            send(CMD_PROMISC, &[on as u8]).await
+        }
         CMD_READY => send(CMD_READY, &[0x01]).await,
         CMD_LEAVE => leave(),
         CMD_RESET if arg == Some(RESET_BYTE) => return HostAction::Reboot,
@@ -426,8 +452,16 @@ pub(crate) fn queue_full() {
 
 /// Split a host packet into one or two LoRa frames, each starting with the
 /// RNode header byte (random sequence nibble + split flag).
-pub(crate) fn frames(packet: &[u8], random: u8) -> heapless::Vec<heapless::Vec<u8, 255>, 2> {
+/// `raw` (promiscuous): the packet is one frame as-is; none if it's over
+/// 255 bytes (a LoRa frame can't hold it).
+pub(crate) fn frames(packet: &[u8], random: u8, raw: bool) -> heapless::Vec<heapless::Vec<u8, 255>, 2> {
     let mut out = heapless::Vec::new();
+    if raw {
+        if let Ok(f) = heapless::Vec::from_slice(packet) {
+            let _ = out.push(f);
+        }
+        return out;
+    }
     let split = packet.len() > SINGLE_DATA;
     let header = (random & 0xF0) | if split { FLAG_SPLIT } else { 0 };
     for chunk in packet.chunks(SINGLE_DATA).take(2) {
@@ -505,6 +539,14 @@ mod tests {
     }
 
     #[test]
+    fn promiscuous_frames_are_raw() {
+        let fr = frames(b"hello", 0x30, true);
+        assert_eq!(fr.len(), 1);
+        assert_eq!(fr[0].as_slice(), b"hello");
+        assert!(frames(&[0u8; 256], 0x30, true).is_empty());
+    }
+
+    #[test]
     fn kiss_decoding() {
         let mut d = Decoder::new();
         // Reticulum's detect bundle.
@@ -520,7 +562,7 @@ mod tests {
     #[test]
     fn split_and_reassemble() {
         let packet: heapless::Vec<u8, MTU> = (0..400u16).map(|i| i as u8).collect();
-        let fr = frames(&packet, 0xA7);
+        let fr = frames(&packet, 0xA7, false);
         assert_eq!(fr.len(), 2);
         assert_eq!(fr[0][0], 0xA1); // seq 0xA, split flag
         assert_eq!(fr[0].len(), 255);
@@ -531,7 +573,7 @@ mod tests {
         assert!(r.push(&fr[0]).is_none());
         assert_eq!(r.push(&fr[1]).unwrap().as_slice(), packet.as_slice());
         // Small packet: one frame, no split flag.
-        let fr = frames(b"hello", 0x30);
+        let fr = frames(b"hello", 0x30, false);
         assert_eq!(fr.len(), 1);
         assert_eq!(fr[0].as_slice(), b"\x30hello");
         assert_eq!(r.push(&fr[0]).unwrap().as_slice(), b"hello");
