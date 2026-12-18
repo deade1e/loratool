@@ -45,7 +45,8 @@ fn write_line(args: core::fmt::Arguments) {
     // Whole line or nothing: a partial write would leave a cut-off line.
     // (Dropped when the host isn't reading and the pipe is full.)
     if LOG_PIPE.free_capacity() >= s.len() {
-        let _ = LOG_PIPE.try_write(s.as_bytes());
+        // `try_write_all`: `try_write` stops at the ring buffer's wrap point.
+        let _ = LOG_PIPE.try_write_all(s.as_bytes());
     }
 }
 

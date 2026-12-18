@@ -199,8 +199,10 @@ async fn send(cmd: u8, payload: &[u8]) {
 /// (dropped whole if the host isn't reading).
 fn try_send(cmd: u8, payload: &[u8]) {
     let buf = encode(cmd, payload);
+    // `try_write_all`, not `try_write`: the latter stops at the ring buffer's
+    // wrap-around point, which silently cut frames short.
     if HOST_OUT.free_capacity() >= buf.len() {
-        let _ = HOST_OUT.try_write(&buf);
+        let _ = HOST_OUT.try_write_all(&buf);
     }
 }
 
@@ -528,6 +530,26 @@ mod tests {
         assert_eq!(fr.len(), 1);
         assert_eq!(fr[0].as_slice(), b"\x30hello");
         assert_eq!(r.push(&fr[0]).unwrap().as_slice(), b"hello");
+    }
+
+    /// Regression: a frame written across the pipe's wrap-around point must
+    /// arrive whole (`try_write` used to stop at the wrap and cut it short).
+    #[test]
+    fn frames_survive_pipe_wrap() {
+        let mut sink = [0u8; 2048];
+        // Move the ring's write position near its end.
+        let _ = HOST_OUT.try_write_all(&[0u8; 1900]);
+        let mut n = 0;
+        while n < 1900 {
+            n += HOST_OUT.try_read(&mut sink[..1900 - n]).unwrap();
+        }
+        let packet: heapless::Vec<u8, MTU> = (0..400u16).map(|i| (i * 7) as u8).collect();
+        try_send(CMD_DATA, &packet);
+        let mut got: heapless::Vec<u8, 1024> = heapless::Vec::new();
+        while let Ok(k) = HOST_OUT.try_read(&mut sink) {
+            let _ = got.extend_from_slice(&sink[..k]);
+        }
+        assert_eq!(got.as_slice(), encode(CMD_DATA, &packet).as_slice());
     }
 
     #[test]

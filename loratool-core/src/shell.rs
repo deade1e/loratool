@@ -147,8 +147,8 @@ async fn write_text<C: Console>(p: &mut C, text: &str) {
 
 /// Run one command line; hardware actions are handed to the node.
 async fn run<C: Console>(line: &str, p: &mut C) {
-    // Big enough for the `preset` list (~45 lines).
-    let mut out: heapless::String<4096> = heapless::String::new();
+    // Big enough for the `preset` list (~45 lines of ~95 characters).
+    let mut out: heapless::String<6144> = heapless::String::new();
     let action = handle(line, &mut out);
     write_text(p, &out).await;
     match action {

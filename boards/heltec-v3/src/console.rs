@@ -36,7 +36,8 @@ fn write_line(args: core::fmt::Arguments) {
     let _ = s.push_str("\r\n");
     // Whole line or nothing: a partial write would leave a cut-off line.
     if OUT_PIPE.free_capacity() >= s.len() {
-        let _ = OUT_PIPE.try_write(s.as_bytes());
+        // `try_write_all`: `try_write` stops at the ring buffer's wrap point.
+        let _ = OUT_PIPE.try_write_all(s.as_bytes());
     }
 }
 
