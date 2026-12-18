@@ -25,6 +25,7 @@ payload bytes escaped (FEND -> FESC TFEND, FESC -> FESC TFESC).
 | FW_VERSION | 0x50 | 0x00 | 2 bytes maj, min — Reticulum needs >= 1.52 (official fw: 1.86) |
 | PLATFORM | 0x48 | 0x00 | 0x70 nRF52 / 0x80 ESP32 |
 | MCU | 0x49 | 0x00 | 0x71 nRF52 / 0x81 ESP32 |
+| CONF_SAVE | 0x53 | — | save current radio settings as the board's (used when KISS mode starts) |
 | RESET | 0x55 | 0xF8 | (reboots) |
 | ERROR | 0x90 | — | device->host: 0x01 init radio, 0x02 TX failed, 0x04 queue full |
 

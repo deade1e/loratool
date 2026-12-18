@@ -55,6 +55,7 @@ const CMD_STAT_TEMP: u8 = 0x29;
 const CMD_PLATFORM: u8 = 0x48;
 const CMD_MCU: u8 = 0x49;
 const CMD_FW_VERSION: u8 = 0x50;
+const CMD_CONF_SAVE: u8 = 0x53;
 const CMD_RESET: u8 = 0x55;
 const CMD_ERROR: u8 = 0x90;
 
@@ -105,6 +106,11 @@ struct State {
     /// Promiscuous: frames go to/from the air as-is (no RNode header,
     /// no splitting), so any LoRa traffic can be seen and sent.
     promisc: bool,
+    /// The host sent DETECT, so it speaks RNode (e.g. Reticulum): its radio
+    /// commands apply. Plain KISS programs never send it; their KISS
+    /// parameters (TXDELAY, SLOTTIME, TXTAIL...) reuse the same command
+    /// bytes as frequency / power / SF and are ignored.
+    detected: bool,
 }
 
 static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State {
@@ -115,6 +121,7 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCel
     st_alock: 0,
     lt_alock: 0,
     promisc: false,
+    detected: false,
 }));
 
 /// Everything for the host in RNode mode (command replies, received
@@ -146,9 +153,23 @@ fn enter() {
             return false;
         }
         s.active = true;
-        s.radio_on = false;
-        // Host decides the network; keep the duty limit and channel access.
-        s.settings = Settings { duty_percent: base.duty_percent, csma: base.csma, ..Settings::UNCONFIGURED };
+        // Start with the shell's radio settings and the radio on (if they
+        // are complete), so plain KISS programs work as is; an RNode host
+        // sets its own after DETECT. RNode framing: sync word 0x12, RNode
+        // preamble, no repeating or beacons (see `normalize`).
+        s.settings = Settings {
+            frequency_hz: base.frequency_hz,
+            bandwidth_hz: base.bandwidth_hz,
+            sf: base.sf,
+            cr: base.cr,
+            tx_power_dbm: base.tx_power_dbm,
+            duty_percent: base.duty_percent,
+            csma: base.csma,
+            ..Settings::UNCONFIGURED
+        };
+        s.radio_on = s.settings.is_complete();
+        s.detected = false;
+        normalize(&mut *s);
         s.st_alock = 0;
         s.lt_alock = 0;
         s.promisc = false;
@@ -250,6 +271,8 @@ pub(crate) enum HostAction {
     /// Transmit this packet.
     Data(heapless::Vec<u8, MTU>),
     Reboot,
+    /// Apply and save these settings (CONF_SAVE).
+    Save(Settings),
 }
 
 /// KISS frame decoder for the console's input. One per console.
@@ -336,23 +359,27 @@ fn update(f: impl FnOnce(&mut State)) -> State {
     let s = STATE.lock(|s| {
         let mut s = s.borrow_mut();
         f(&mut s);
-        // Like the real firmware: radio stays off with an invalid config.
-        if s.radio_on && (!s.settings.is_complete() || s.settings.validate().is_err()) {
-            s.radio_on = false;
-        }
-        // Network-neutral bits a real RNode uses.
-        s.settings.sync_word = 0x12;
-        s.settings.repeat = false;
-        s.settings.beacon_interval_s = 0;
-        if s.settings.is_complete() {
-            let pre = rnode_preamble(&s.settings);
-            s.settings.tx_preamble = pre;
-            s.settings.rx_preamble = pre;
-        }
+        normalize(&mut *s);
         *s
     });
     settings::CHANGED.signal(());
     s
+}
+
+/// Invalid config = radio off (like the real firmware), plus the
+/// network-neutral bits a real RNode uses.
+fn normalize(s: &mut State) {
+    if s.radio_on && (!s.settings.is_complete() || s.settings.validate().is_err()) {
+        s.radio_on = false;
+    }
+    s.settings.sync_word = 0x12;
+    s.settings.repeat = false;
+    s.settings.beacon_interval_s = 0;
+    if s.settings.is_complete() {
+        let pre = rnode_preamble(&s.settings);
+        s.settings.tx_preamble = pre;
+        s.settings.rx_preamble = pre;
+    }
 }
 
 async fn handle(cmd: u8, p: &[u8]) -> HostAction {
@@ -366,7 +393,14 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
             let _ = v.extend_from_slice(p);
             return HostAction::Data(v);
         }
-        CMD_DETECT if arg == Some(DETECT_REQ) => send(CMD_DETECT, &[DETECT_RESP]).await,
+        CMD_DETECT if arg == Some(DETECT_REQ) => {
+            STATE.lock(|s| s.borrow_mut().detected = true);
+            send(CMD_DETECT, &[DETECT_RESP]).await
+        }
+        // Plain KISS program (no DETECT): these bytes are its KISS
+        // parameters, not radio settings. Ignored, no reply (like a TNC).
+        CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_RADIO_STATE
+            if !STATE.lock(|s| s.borrow().detected) => {}
         CMD_FW_VERSION => send(CMD_FW_VERSION, &FW_VERSION).await,
         CMD_PLATFORM | CMD_MCU => {
             let (platform, mcu) = STATE.lock(|s| s.borrow().platform).bytes();
@@ -450,6 +484,23 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
         CMD_STAT_RX => send(CMD_STAT_RX, &RX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
         CMD_STAT_TX => send(CMD_STAT_TX, &TX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
         CMD_READY => send(CMD_READY, &[0x01]).await,
+        // The current radio settings become the shell's saved ones, used
+        // whenever KISS mode starts (only with the radio on, like RNode).
+        CMD_CONF_SAVE => {
+            let st = STATE.lock(|s| *s.borrow());
+            if st.radio_on {
+                let r = st.settings;
+                let base = settings::get();
+                return HostAction::Save(Settings {
+                    frequency_hz: r.frequency_hz,
+                    bandwidth_hz: r.bandwidth_hz,
+                    sf: r.sf,
+                    cr: r.cr,
+                    tx_power_dbm: r.tx_power_dbm,
+                    ..base
+                });
+            }
+        }
         CMD_LEAVE => leave(),
         CMD_RESET if arg == Some(RESET_BYTE) => return HostAction::Reboot,
         // Stats, display, Bluetooth, ROM, firmware update...: not supported.

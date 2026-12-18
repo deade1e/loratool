@@ -246,7 +246,11 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   radio timing, battery and temperature, packet counters.
   With `set access csma` (set before entering RNode mode) the board also transmits like an
   RNode and reports its contention window (`CMD_STAT_CSMA`).
-- Reported as firmware 1.86 on nRF52 / ESP32. Not supported: Bluetooth, display, `rnodeconf` provisioning and firmware updates.
+- Reported as firmware 1.86 on nRF52 / ESP32. KISS mode starts with the saved radio settings and the radio on, so plain KISS programs
+  work without configuring anything (like RNode's TNC mode). Radio commands from the host
+  apply only after RNode's DETECT (Reticulum sends it first); without it, those command
+  bytes are plain KISS parameters (TXDELAY, SLOTTIME...) and are ignored. A host's
+  `CONF_SAVE` saves its radio settings as the board's. Not supported: Bluetooth, display, `rnodeconf` provisioning and firmware updates.
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
   3/3 replies over LoRa.
 

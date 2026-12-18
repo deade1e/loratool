@@ -319,6 +319,13 @@ fn serve<B: Board>(req: Request, board: &mut B, node: Option<&mut Node>) {
                 }
             }
         }
+        Request::HostSave(s) => {
+            let r = settings::set(s).and_then(|_| board.save_settings(&s).map_err(|_| "saving failed"));
+            match r {
+                Ok(()) => info!("settings saved (from host): {}", s),
+                Err(e) => warn!("host save: {}", e),
+            }
+        }
         Request::Reboot => board.reboot(),
         Request::Bootloader => board.enter_bootloader(),
     }

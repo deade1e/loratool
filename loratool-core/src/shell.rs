@@ -60,6 +60,9 @@ pub(crate) enum Request {
     Send(Line),
     /// RNode mode: transmit a packet from the host.
     HostData(heapless::Vec<u8, { crate::rnode::MTU }>),
+    /// RNode mode: apply and save these settings (host's CONF_SAVE);
+    /// nobody waits for a reply.
+    HostSave(crate::settings::Settings),
     Reboot,
     Bootloader,
 }
@@ -100,6 +103,7 @@ impl Shell {
                 match self.kiss.feed(c).await {
                     crate::rnode::HostAction::Data(v) => REQUESTS.send(Request::HostData(v)).await,
                     crate::rnode::HostAction::Reboot => REQUESTS.send(Request::Reboot).await,
+                    crate::rnode::HostAction::Save(s) => REQUESTS.send(Request::HostSave(s)).await,
                     crate::rnode::HostAction::None => {}
                 }
                 continue;
