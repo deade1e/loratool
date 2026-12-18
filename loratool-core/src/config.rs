@@ -68,8 +68,9 @@ pub const DEFAULT_TX_POWER_DBM: i8 = 22;
 /// (e.g. when another repeater forwards it back to us).
 pub const DEDUP_ENTRIES: usize = 64;
 pub const DEDUP_EXPIRY_MS: u64 = 60_000;
-/// Max frames waiting to be forwarded. Each slot is ~260 bytes of RAM.
-pub const QUEUE_LEN: usize = 8;
+/// Max frames waiting to be transmitted (forwarded, beacons, RNode host
+/// packets). Each slot is ~260 bytes of RAM.
+pub const QUEUE_LEN: usize = 32;
 /// Random wait before checking the channel and transmitting. The randomness
 /// keeps several repeaters that heard the same frame from all transmitting at
 /// the same instant and colliding. (One symbol at SF8/62.5k is ~4.1 ms.)

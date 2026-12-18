@@ -62,12 +62,10 @@ const CMD_ROM_READ: u8 = 0x51;
 const CMD_CONF_SAVE: u8 = 0x53;
 const CMD_CONF_DELETE: u8 = 0x54;
 const CMD_RESET: u8 = 0x55;
-const CMD_ERROR: u8 = 0x90;
 
 const DETECT_REQ: u8 = 0x73;
 const DETECT_RESP: u8 = 0x46;
 const RESET_BYTE: u8 = 0xF8;
-const ERROR_QUEUE_FULL: u8 = 0x04;
 
 /// Reported firmware version: same as the official firmware these notes come
 /// from (1.86); Reticulum requires at least 1.52.
@@ -535,9 +533,11 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
     HostAction::None
 }
 
-/// Report a full transmit queue to the host.
+/// Transmit queue full: the packet is dropped. Deliberately no `CMD_ERROR`
+/// "queue full" frame: the official firmware never sends it, and Reticulum's
+/// drivers treat unknown errors as a hardware failure and drop the interface.
 pub(crate) fn queue_full() {
-    try_send(CMD_ERROR, &[ERROR_QUEUE_FULL]);
+    log::warn!("rnode: transmit queue full, host packet dropped");
 }
 
 /// Flow control: tell the host we can take the next packet. Sent after
