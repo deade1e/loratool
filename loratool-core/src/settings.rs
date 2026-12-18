@@ -47,6 +47,12 @@ pub struct Settings {
     /// Channel access: false = random back-off + CAD (low power), true =
     /// RNode-style CSMA (samples the channel every few ms, see `csma`).
     pub csma: bool,
+    /// LoRa header mode. 0 = explicit (default; MeshCore, Meshtastic and
+    /// RNode use it): each frame starts with a small header holding payload
+    /// length, coding rate and "has CRC". N = implicit: no header, every
+    /// frame is N bytes and all sides must agree on length, CR and CRC in
+    /// advance. Only an RNode host sets it (CMD_IMPLICIT); never saved.
+    pub implicit_len: u8,
 }
 
 impl Settings {
@@ -65,6 +71,7 @@ impl Settings {
         duty_percent: DEFAULT_DUTY_PERCENT,
         preset_duty: true,
         csma: false,
+        implicit_len: 0,
     };
 
     /// Reject anything the radio can't do, so a typo can't leave it in an
@@ -179,7 +186,8 @@ impl Settings {
         let sf = self.sf as i64;
         let ldro = if self.symbol_us() >= 16_000 { 1 } else { 0 };
         let crc = if CRC_ON { 16 } else { 0 };
-        let num = 8 * len as i64 - 4 * sf + 28 + crc;
+        let header = if self.implicit_len != 0 { 20 } else { 0 };
+        let num = 8 * len as i64 - 4 * sf + 28 + crc - header;
         let den = 4 * (sf - 2 * ldro);
         let blocks = if num > 0 { (num + den - 1) / den } else { 0 };
         let payload_syms = 8 + blocks as u64 * self.cr as u64;
@@ -251,6 +259,7 @@ impl Settings {
             duty_percent: b[25],
             preset_duty: b[26] == 0,
             csma: b[27] != 0,
+            implicit_len: 0,
         };
         (s.validate().is_ok() && s.is_complete()).then_some(s)
     }
@@ -293,7 +302,11 @@ impl core::fmt::Display for Settings {
             p => write!(f, "{}%", p)?,
         }
         write!(f, " presetduty={}", onoff(self.preset_duty))?;
-        write!(f, " access={}", if self.csma { "csma" } else { "cad" })
+        write!(f, " access={}", if self.csma { "csma" } else { "cad" })?;
+        if self.implicit_len != 0 {
+            write!(f, " implicit={}", self.implicit_len)?;
+        }
+        Ok(())
     }
 }
 
@@ -371,6 +384,15 @@ mod tests {
         let mut bad = b;
         bad[5] ^= 1;
         assert_eq!(Settings::from_bytes(&bad), None); // checksum
+    }
+
+    #[test]
+    fn implicit_header_saves_airtime() {
+        // SF8, CR 4/5, 20 bytes: no header = 20 bits less = one block
+        // (5 symbols at CR 4/5) less.
+        let e = Settings { sf: 8, bandwidth_hz: 62_500, cr: 5, ..Settings::UNCONFIGURED };
+        let i = Settings { implicit_len: 20, ..e };
+        assert_eq!(e.airtime_us(20, 16) - i.airtime_us(20, 16), 5 * e.symbol_us());
     }
 
     #[test]

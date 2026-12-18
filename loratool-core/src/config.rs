@@ -41,10 +41,6 @@
 /// converts 0x12 -> 0x1424 for us.
 pub const DEFAULT_SYNC_WORD: u8 = 0x12;
 
-/// Explicit header = each frame starts with a small header holding payload
-/// length, coding rate and "has CRC". Implicit = both sides must know these
-/// in advance. MeshCore and RNode use explicit.
-pub const IMPLICIT_HEADER: bool = false;
 /// Append a 16-bit payload CRC so the receiver can detect corrupted frames.
 pub const CRC_ON: bool = true;
 /// Inverted IQ flips the chirp direction. LoRaWAN uses it for downlinks so

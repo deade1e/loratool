@@ -38,6 +38,7 @@ const CMD_SF: u8 = 0x04;
 const CMD_CR: u8 = 0x05;
 const CMD_RADIO_STATE: u8 = 0x06;
 const CMD_DETECT: u8 = 0x08;
+const CMD_IMPLICIT: u8 = 0x09;
 const CMD_LEAVE: u8 = 0x0A;
 const CMD_ST_ALOCK: u8 = 0x0B;
 const CMD_LT_ALOCK: u8 = 0x0C;
@@ -399,7 +400,7 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
         }
         // Plain KISS program (no DETECT): these bytes are its KISS
         // parameters, not radio settings. Ignored, no reply (like a TNC).
-        CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_RADIO_STATE
+        CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_RADIO_STATE | CMD_IMPLICIT
             if !STATE.lock(|s| s.borrow().detected) => {}
         CMD_FW_VERSION => send(CMD_FW_VERSION, &FW_VERSION).await,
         CMD_PLATFORM | CMD_MCU => {
@@ -445,6 +446,15 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
             if let Some(v) = arg {
                 let s = if v == 0xFF { STATE.lock(|s| *s.borrow()) } else { update(|s| s.settings.cr = v.clamp(5, 8)) };
                 send(CMD_CR, &[s.settings.cr]).await
+            }
+        }
+        // Implicit header with this frame length (RNode framing included:
+        // the host sends packets of length - 1, or raw ones in promiscuous
+        // mode); 0 = explicit header again.
+        CMD_IMPLICIT => {
+            if let Some(v) = arg {
+                let s = update(|s| s.settings.implicit_len = v);
+                send(CMD_IMPLICIT, &[s.settings.implicit_len]).await
             }
         }
         CMD_RADIO_STATE => {

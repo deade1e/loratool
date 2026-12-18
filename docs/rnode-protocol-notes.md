@@ -18,6 +18,7 @@ payload bytes escaped (FEND -> FESC TFEND, FESC -> FESC TFESC).
 | CR | 0x05 | u8 5..8 (0xFF = query) | echo u8 |
 | RADIO_STATE | 0x06 | 0x00 off / 0x01 on / 0xFF query | u8 radio_online |
 | DETECT | 0x08 | 0x73 | 0x46 |
+| IMPLICIT | 0x09 | u8 frame length (0 = explicit header) | echo u8; implicit header, fixed length incl. the RNode header byte |
 | LEAVE | 0x0A | 0xFF | none |
 | ST_ALOCK / LT_ALOCK | 0x0B / 0x0C | u16 BE, percent*100 (0 = off) | echo u16 BE |
 | PROMISC | 0x0E | 0x01 on / 0x00 off | echo u8; on = frames to/from air raw (no header, no split, max 255) |
