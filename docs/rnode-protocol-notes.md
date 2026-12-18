@@ -46,6 +46,11 @@ header (same) + rest. Receiver: split flag + new seq -> start buffer; same seq -
 deliver; non-split -> deliver directly (discarding any half split). Header is stripped
 before delivering to the host. Explicit header, CRC on, sync 0x1424 (0x12).
 
+## Airtime locks
+Airtime in 7.5 s bins over 1 h (480 bins). Short-term = (current + previous bin) / 15 s,
+long-term = sum of bins / 3600 s. Locked while either >= its limit; the TX queue is held
+(packets wait, not dropped). Official fw: `add_airtime`/`update_airtime`, `tx_queue_handler`.
+
 ## Preamble
 symbols = max(18, ceil(24 ms / symbol_time_ms)); if bitrate > LORA_FAST_THRESHOLD_BPS the
 24 ms target is reduced by 18 ms. (SF8/62.5 kHz -> 18 symbols.)

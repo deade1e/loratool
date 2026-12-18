@@ -37,6 +37,7 @@
 // any microcontroller target.
 #![no_std]
 
+mod airtime;
 mod battery;
 pub mod beacon;
 mod board;

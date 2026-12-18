@@ -19,6 +19,7 @@ use crate::battery::{self, Battery};
 use crate::beacon::{self, Stats, Status};
 use crate::board::Board;
 use crate::config::*;
+use crate::airtime::Airtime;
 use crate::dutycycle::DutyCycle;
 use crate::hash;
 use crate::repeater::{Repeater, Verdict};
@@ -33,6 +34,9 @@ use log::{info, warn};
 use lora_phy::mod_params::{ModulationParams, PacketParams, RadioError};
 use lora_phy::mod_traits::{IrqState, RadioKind};
 use lora_phy::{DelayNs, LoRa, RxMode};
+
+/// While an RNode airtime lock holds the queue, re-check this often.
+const AIRTIME_RECHECK_MS: u64 = 500;
 
 /// One frame waiting to be transmitted. LoRa payloads are at most 255
 /// bytes, so a fixed array avoids any allocation.
@@ -76,6 +80,8 @@ struct Node {
     beacons: beacon::Schedule,
     battery: Battery,
     duty: DutyCycle,
+    /// RNode airtime locks (frames wait while locked).
+    airtime: Airtime,
     /// RNode mode: halves of split packets.
     rnode_rx: Reassembler,
 }
@@ -112,6 +118,7 @@ impl Node {
             beacons: beacon::Schedule::new(),
             battery: Battery::new(),
             duty: DutyCycle::new(),
+            airtime: Airtime::new(),
             rnode_rx: Reassembler::new(),
         }
     }
@@ -410,7 +417,13 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                     in_flight_until = None;
                 }
                 if in_flight_until.is_none() && deadline.is_some_and(|d| now >= d) {
-                    return Ok(Listen::Done);
+                    // RNode airtime lock: hold the queue, check again shortly.
+                    let (st, lt) = rnode::airtime_limits();
+                    if node.airtime.locked(now, st, lt) {
+                        deadline = Some(now + Duration::from_millis(AIRTIME_RECHECK_MS));
+                    } else {
+                        return Ok(Listen::Done);
+                    }
                 }
                 // Cutoff armed and everything sent: power down.
                 if node.battery.shutdown_pending && node.queue.is_empty() && in_flight_until.is_none() {
@@ -489,6 +502,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
                 continue;
             }
             node.duty.record(now, airtime_ms);
+            node.airtime.record(now, airtime_ms);
             let t0 = Instant::now();
             // Load payload into the chip's buffer, set power, then transmit
             // and wait for the "TX done" interrupt. The bytes are unchanged.

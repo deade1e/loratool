@@ -237,7 +237,8 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
 - While in RNode mode the host owns the radio settings (never saved), and repeating and
   beacons pause. Packets up to 508 bytes are split over two LoRa frames exactly like a
   real RNode, so loratool boards and RNodes interoperate. The duty-cycle limit still
-  applies (an `airtime_limit_long` from the host sets it).
+  applies. The host's `airtime_limit_short` / `airtime_limit_long` work like on an RNode
+  (~15 s and 1 h windows): frames wait, not dropped, while over the limit.
 - Reported as firmware 1.86 on nRF52 / ESP32. Not supported: Bluetooth, display,
   statistics commands, `rnodeconf` provisioning and firmware updates.
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),

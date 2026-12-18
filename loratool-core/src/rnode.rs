@@ -156,6 +156,15 @@ pub(crate) fn radio_settings() -> Option<Settings> {
     })
 }
 
+/// Host's airtime locks (short, long), percent * 100, 0 = off. Both 0
+/// outside RNode mode.
+pub(crate) fn airtime_limits() -> (u16, u16) {
+    STATE.lock(|s| {
+        let s = s.borrow();
+        if s.active { (s.st_alock, s.lt_alock) } else { (0, 0) }
+    })
+}
+
 /// RNode's preamble: enough symbols for ~24 ms (6 ms above 30 kbps), at
 /// least 18 (RNode_Firmware `Utilities.h`).
 fn rnode_preamble(s: &Settings) -> u16 {
@@ -393,10 +402,6 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
                         s.st_alock = at;
                     } else {
                         s.lt_alock = at;
-                        // Long-term limit (percent * 100) -> our duty cycle.
-                        if at != 0 {
-                            s.settings.duty_percent = at.div_ceil(100).clamp(1, 100) as u8;
-                        }
                     }
                 });
                 let v = if cmd == CMD_ST_ALOCK { s.st_alock } else { s.lt_alock };
