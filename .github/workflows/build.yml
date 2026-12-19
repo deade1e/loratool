@@ -30,7 +30,7 @@ jobs:
         run: cargo build --release ${{ matrix.features }}
       - name: Convert to UF2
         run: |
-          objcopy="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy"
+          objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-objcopy"
           "$objcopy" -O binary target/thumbv7em-none-eabihf/release/faketec-nrf52840 target/fw.bin
           python3 tools/uf2conv.py -c -b 0x26000 -f 0xADA52840 \
             -o target/loratool-faketec-${{ matrix.radio }}.uf2 target/fw.bin

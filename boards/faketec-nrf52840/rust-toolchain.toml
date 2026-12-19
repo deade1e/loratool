@@ -2,3 +2,4 @@
 channel = "stable"
 targets = ["thumbv7em-none-eabihf"]
 profile = "minimal"
+components = ["llvm-tools"]
