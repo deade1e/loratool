@@ -246,7 +246,6 @@ impl Node {
         let h = hash(&bytes[..len]);
         let _ = self.queue.push_back(Frame { len: len as u8, hash: h, data: bytes });
         self.repeater.remember(h, Instant::now());
-        info!("TEXT queued: {}", msg);
         Ok(())
     }
 
@@ -336,8 +335,11 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
         Request::HostData(p) => {
             if on {
                 let fr = rnode::frames(&p, n.rng.next() as u8, rnode::raw());
+                // Queue full: the packet is dropped. Deliberately no RNode
+                // `CMD_ERROR` "queue full" frame: the official firmware never
+                // sends it, and Reticulum treats unknown errors as a hardware
+                // failure and drops the interface.
                 if QUEUE_LEN - n.queue.len() < fr.len() {
-                    rnode::queue_full();
                     return;
                 }
                 for f in fr {
@@ -347,12 +349,10 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
                 }
             }
         }
+        // Nobody to tell: the host doesn't wait for an answer, and logs are
+        // muted in RNode mode.
         Request::HostSave(s) => {
-            let r = settings::set(s).and_then(|_| board.save_settings(&s).map_err(|_| "saving failed"));
-            match r {
-                Ok(()) => info!("settings saved (from host): {}", s),
-                Err(e) => warn!("host save: {}", e),
-            }
+            let _ = settings::set(s).and_then(|_| board.save_settings(&s).map_err(|_| "saving failed"));
         }
         Request::Reboot => board.reboot(),
         Request::Bootloader => board.enter_bootloader(),

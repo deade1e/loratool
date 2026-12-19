@@ -560,13 +560,6 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
     HostAction::None
 }
 
-/// Transmit queue full: the packet is dropped. Deliberately no `CMD_ERROR`
-/// "queue full" frame: the official firmware never sends it, and Reticulum's
-/// drivers treat unknown errors as a hardware failure and drop the interface.
-pub(crate) fn queue_full() {
-    log::warn!("rnode: transmit queue full, host packet dropped");
-}
-
 /// Flow control: tell the host we can take the next packet. Sent after
 /// each frame goes out (or is dropped). Hosts using flow control (e.g.
 /// Columba over USB) send one packet and wait for this; others ignore it.
