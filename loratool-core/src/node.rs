@@ -209,7 +209,6 @@ impl Node {
         self.beacons.sent(settings::get().beacon_interval_s, now);
         let st = self.status(board).await;
         if self.queue.is_full() {
-            info!("BEACON skipped, queue full: {}", st);
             return;
         }
         let bytes = st.encode();
@@ -218,7 +217,6 @@ impl Node {
         f.data[..beacon::LEN].copy_from_slice(&bytes);
         let _ = self.queue.push_back(f);
         self.repeater.remember(h, now);
-        info!("BEACON queued: {}", st);
     }
 
     /// `send` from the host tool: queue a text message like a beacon (same
