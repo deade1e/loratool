@@ -1,0 +1,69 @@
+name: Build firmware
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  faketec:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - radio: ht-ra62
+            features: ""
+          - radio: ra01sh
+            features: "--features ra01sh"
+    defaults:
+      run:
+        working-directory: boards/faketec-nrf52840
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (from rust-toolchain.toml)
+        run: rustup show && rustup component add llvm-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: boards/faketec-nrf52840
+          key: ${{ matrix.radio }}
+      - name: Build
+        run: cargo build --release ${{ matrix.features }}
+      - name: Convert to UF2
+        run: |
+          objcopy="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy"
+          "$objcopy" -O binary target/thumbv7em-none-eabihf/release/faketec-nrf52840 target/fw.bin
+          python3 tools/uf2conv.py -c -b 0x26000 -f 0xADA52840 \
+            -o target/loratool-faketec-${{ matrix.radio }}.uf2 target/fw.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loratool-faketec-${{ matrix.radio }}
+          path: boards/faketec-nrf52840/target/loratool-faketec-${{ matrix.radio }}.uf2
+
+  heltec-v3:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: boards/heltec-v3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.6
+        with:
+          buildtargets: esp32s3
+          default: true
+          ldproxy: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: espflash
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: boards/heltec-v3
+      - name: Build
+        run: cargo build --release
+      - name: Merged flash image (bootloader + partitions + app, flash at 0x0)
+        run: |
+          espflash save-image --chip esp32s3 --merge \
+            target/xtensa-esp32s3-none-elf/release/heltec-v3 target/loratool-heltec-v3.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loratool-heltec-v3
+          path: boards/heltec-v3/target/loratool-heltec-v3.bin

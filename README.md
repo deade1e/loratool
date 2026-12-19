@@ -163,6 +163,8 @@ board can always be reflashed. The `dfu` shell command just reboots on this boar
 
 ## Flashing (UF2 bootloader, no debug probe)
 
+Prebuilt firmware: see [docs/flashing](docs/flashing/) for each board.
+
 The boards ship with the Adafruit nRF52 UF2 bootloader and SoftDevice S140 6.1.1, so the
 application starts at `0x26000` (`memory.x`). Check `SoftDevice:` in `INFO_UF2.TXT`; a
 different version means a different start address.
