@@ -274,7 +274,7 @@ pub(crate) enum HostAction {
     /// Transmit this packet.
     Data(heapless::Vec<u8, MTU>),
     Reboot,
-    /// Apply and save these settings (CONF_SAVE).
+    /// Apply and save these settings (CONF_SAVE, CONF_DELETE).
     Save(Settings),
 }
 
@@ -505,9 +505,9 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
             let image: [u8; ROM_LEN] = (&rom).into();
             send(CMD_ROM_READ, &image).await
         }
-        // `rnodeconf -N`: nothing to do, KISS mode always starts with the
-        // saved settings (an RNode host overrides them after DETECT).
-        CMD_CONF_DELETE => {}
+        // `rnodeconf -N`: like the shell's `clear` + `save`: stored settings
+        // erased, radio off once RNode mode ends.
+        CMD_CONF_DELETE => return HostAction::Save(Settings::UNCONFIGURED),
         // The current radio settings become the shell's saved ones, used
         // whenever KISS mode starts (only with the radio on, like RNode).
         CMD_CONF_SAVE => {
