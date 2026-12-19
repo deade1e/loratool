@@ -94,7 +94,10 @@ type UsbDriver = Driver<'static, HardwareVbusDetect>;
 #[embassy_executor::task]
 pub async fn usb_task(driver: UsbDriver) {
     // USB device descriptor: vendor/product IDs and the strings the host shows.
-    let mut config = Config::new(0x1209, 0x0001); // pid.codes test VID/PID
+    // Adafruit VID + the RAK4630 PID, as the official RNode firmware on nRF52
+    // uses: Android RNode apps (Columba) only open USB serial devices whose
+    // IDs they know. The Faketec's bootloader uses Adafruit's VID too.
+    let mut config = Config::new(0x239A, 0x8029);
     config.manufacturer = Some("loratool");
     config.product = Some("loratool");
     config.serial_number = Some("0001");
@@ -132,29 +135,39 @@ pub async fn usb_task(driver: UsbDriver) {
         let mut kiss = [0u8; 64];
         loop {
             tx.wait_connection().await;
-            // Wait until a program opens the port (DTR), then a bit more: a
-            // Linux tty starts in "echo" mode until the program switches it to
-            // raw, and anything we sent meanwhile would be echoed back to us as
-            // if typed, garbling the first command.
-            // Same again every time the port is closed and re-opened (DTR
-            // drops while closed), so output pauses until the next program is
-            // ready; meanwhile logs queue up in the pipe (and drop when full).
-            while !ctrl.dtr() {
-                ctrl.control_changed().await;
+            // Text (logs, shell) waits until a program opens the port (DTR),
+            // then a bit more: a Linux tty starts in "echo" mode until the
+            // program switches it to raw, and anything we sent meanwhile would
+            // be echoed back to us as if typed, garbling the first command.
+            // Meanwhile logs queue up in the pipe (and drop when full).
+            // RNode frames go out regardless, for hosts that talk to the port
+            // without raising DTR (an RNode host uses the port in raw mode, so
+            // the echo problem doesn't apply). The official RNode firmware on
+            // nRF52 drops all output while DTR is low.
+            let mut text_ok = false;
+            if ctrl.dtr() {
+                Timer::after_millis(300).await;
+                text_ok = true;
             }
-            Timer::after_millis(300).await;
             loop {
-                // Text logs/shell, or binary RNode frames when a host drives
-                // the board as an RNode (logs are discarded then).
-                let n = match select3(LOG_PIPE.read(&mut buf), rnode::HOST_OUT.read(&mut kiss), ctrl.control_changed()).await
-                {
+                let text = async {
+                    if text_ok { LOG_PIPE.read(&mut buf).await } else { core::future::pending().await }
+                };
+                let n = match select3(text, rnode::HOST_OUT.read(&mut kiss), ctrl.control_changed()).await {
+                    // In RNode mode the port carries only KISS frames.
                     Either3::First(_) if rnode::active() => continue,
                     Either3::First(n) => &buf[..n],
                     Either3::Second(n) => &kiss[..n],
-                    Either3::Third(()) if !ctrl.dtr() => {
+                    Either3::Third(()) if ctrl.dtr() && !text_ok => {
+                        Timer::after_millis(300).await;
+                        text_ok = true;
+                        continue;
+                    }
+                    Either3::Third(()) if !ctrl.dtr() && text_ok => {
                         // Port closed: a host in RNode mode is gone.
+                        text_ok = false;
                         rnode::host_disconnected();
-                        break;
+                        continue;
                     }
                     Either3::Third(()) => continue,
                 };
