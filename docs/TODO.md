@@ -20,3 +20,33 @@ interrupts enabled during CAD. Then, in `node.rs`, after a busy CAD, wait for
 that frame instead of re-programming RX. Re-run the 3-board test to confirm.
 Upstream the change as a PR afterwards. Don't shorten the CAD symbol count
 instead: fewer symbols miss real transmissions.
+
+## Bluetooth LE (RNode-compatible), tried and dropped for now
+
+Goal: the same KISS/shell stream over BLE (Nordic UART Service, as RNode
+does), with a fixed pairing PIN, for Sideband / Columba.
+
+What worked (reverted): a core `ble` module on `trouble-host` with the NUS
+service, a fixed PIN from the node id, and bond save/restore.
+
+Crate versions that fit together: all need bt-hci 0.9.
+- trouble-host git rev 20bf5c6 (has `set_passkey`; 0.7.0 doesn't, 0.8.0 is
+  on bt-hci 0.10).
+- nrf-sdc / nrf-mpsl git rev d287ce3 (embassy-nrf 0.11).
+- esp-radio 1.0.0-rc.0.
+
+What's still open:
+- Faketec (Nordic SoftDevice Controller + MPSL):
+  - MPSL owns the clocks: USB must keep HFCLK requested via MPSL, and the
+    low-power HFCLK stop must go.
+  - MPSL takes TEMP: read the temperature via MPSL.
+  - MPSL reserves interrupt priority 0: our drivers (USBD, SPIM, SAADC,
+    GPIOTE, RTC1) must use lower priorities.
+  - Flash writes (settings, bonds) must go through MPSL's async flash API
+    (timeslots), since an 85 ms erase breaks the radio timing. That makes
+    the board's save functions async.
+  - Use nrf-mpsl's critical-section implementation instead of cortex-m's.
+- Heltec: esp-radio needs a heap (esp-alloc). It's unknown whether flash
+  writes are safe while BLE runs.
+- Testing needs a phone (nRF Connect, Sideband or Columba) or a USB
+  Bluetooth dongle; the dev PC has no Bluetooth.
