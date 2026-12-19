@@ -1,19 +1,67 @@
 # loratool
 
-A **LoRa multi-tool firmware**, written in Rust with [Embassy](https://embassy.dev/) and
-[lora-phy](https://github.com/lora-rs/lora-rs). It listens on a LoRa channel and logs every
-frame, sends status beacons, and can work as a **blind repeater** (`set repeat on`).
+An **RNode-compatible LoRa tool firmware**, written in Rust with [Embassy](https://embassy.dev/)
+and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
+
+- **RNode modem** over USB: [Reticulum](https://reticulum.network/) and other RNode software
+  use it as their radio, interoperating with real RNodes (see [RNode mode](#rnode-mode-reticulum)).
+- **Listener**: logs every frame on a LoRa channel as a machine-readable line, and sends text.
+- **Status beacons**: battery, temperature, uptime and counters, to monitor nodes you can't reach.
+- **Blind repeater** (optional, `set repeat on`): forwards any LoRa protocol on the channel
+  unchanged; tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
+  RNode / Reticulum.
+
+Built mainly for unattended solar nodes: low-battery cutoff with automatic recovery, a
+hardware watchdog, a duty-cycle limit and periodic beacons.
+
+## RNode mode (Reticulum)
+
+The boards also work as an [RNode](https://unsigned.io/rnode/) modem over USB, so
+[Reticulum](https://reticulum.network/) (and other software speaking the RNode protocol)
+can use them as their radio. Point an `RNodeInterface` at the board's serial port:
+
+```
+[[loratool RNode]]
+  type = RNodeInterface
+  port = /dev/serial/by-id/usb-loratool_loratool_0001-if00   # Heltec V3: /dev/ttyUSB0
+  frequency = 869618000
+  bandwidth = 62500
+  txpower = 14
+  spreadingfactor = 8
+  codingrate = 5
+```
+
+- The board switches to RNode mode by itself on the first KISS frame from the host; the
+  console then carries only binary KISS frames (logs and shell are off). It returns to
+  normal on the host's `LEAVE`, when the port is closed (Faketec) or on reboot.
+- While in RNode mode the host owns the radio settings (never saved), and repeating and
+  beacons pause. Packets up to 508 bytes are split over two LoRa frames exactly like a
+  real RNode, so loratool boards and RNodes interoperate. The duty-cycle limit still
+  applies. The host's `airtime_limit_short` / `airtime_limit_long` work like on an RNode
+  (~15 s and 1 h windows): frames wait, not dropped, while over the limit.
+  Promiscuous mode (`CMD_PROMISC`) passes raw LoRa frames both ways, like an RNode.
+  Statistics like an RNode: airtime, channel load, RSSI, noise floor (every second),
+  radio timing, battery and temperature, packet counters.
+  With `set access csma` (set before entering RNode mode) the board also transmits like an
+  RNode and reports its contention window (`CMD_STAT_CSMA`).
+- Reported as firmware 1.86 on nRF52 / ESP32. KISS mode starts with the saved radio settings and the radio on, so plain KISS programs
+  work without configuring anything (like RNode's TNC mode). Radio commands from the host
+  apply only after RNode's DETECT (Reticulum sends it first); without it, those command
+  bytes are plain KISS parameters (TXDELAY, SLOTTIME...) and are ignored. A host's
+  `CONF_SAVE` saves its radio settings as the board's. Implicit-header mode (`CMD_IMPLICIT`, fixed frame length) is supported. `rnodeconf -i` / `-c` show the device (as an unsigned homebrew RNode, serial = node id, with
+  the saved radio settings as its TNC config) and `rnodeconf -T` saves radio settings; `-N`
+  does nothing. Not supported: Bluetooth, display, `rnodeconf` signing and firmware updates.
+- Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
+  3/3 replies over LoRa.
+
+Protocol notes: [`docs/rnode-protocol-notes.md`](docs/rnode-protocol-notes.md).
+
+## Repeat mode
 
 "Blind" means the repeater never parses or modifies payloads. It hears a frame, checks it hasn't
 repeated it recently, waits a random moment, makes sure the channel is free, and sends the
 exact same bytes again. It works with any LoRa protocol that uses the configured radio
-settings; it has been tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
-[RNode](https://unsigned.io/rnode/) / [Reticulum](https://reticulum.network/).
-
-Built for unattended solar nodes: low-battery cutoff with automatic recovery, a hardware
-watchdog, and periodic status beacons so you can monitor a node you can't reach.
-
-## How it works
+settings.
 
 ```
         ┌─────────────── continuous RX ───────────────┐
@@ -45,7 +93,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`set access csma`). |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
 | **USB logging** | Every RX/TX/drop with length, RSSI, SNR and hash, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
-| **Portable core** | All repeater logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
+| **Portable core** | All radio logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
 
 ## Radio settings
 
@@ -217,48 +265,6 @@ saved to flash
 | `save` | store in flash (page `0xF3000`, just below the bootloader) |
 | `reboot` | restart |
 | `dfu` | restart into the UF2 bootloader, no double-tap needed |
-
-## RNode mode (Reticulum)
-
-The boards also work as an [RNode](https://unsigned.io/rnode/) modem over USB, so
-[Reticulum](https://reticulum.network/) (and other software speaking the RNode protocol)
-can use them as their radio. Point an `RNodeInterface` at the board's serial port:
-
-```
-[[loratool RNode]]
-  type = RNodeInterface
-  port = /dev/serial/by-id/usb-loratool_loratool_0001-if00   # Heltec V3: /dev/ttyUSB0
-  frequency = 869618000
-  bandwidth = 62500
-  txpower = 14
-  spreadingfactor = 8
-  codingrate = 5
-```
-
-- The board switches to RNode mode by itself on the first KISS frame from the host; the
-  console then carries only binary KISS frames (logs and shell are off). It returns to
-  normal on the host's `LEAVE`, when the port is closed (Faketec) or on reboot.
-- While in RNode mode the host owns the radio settings (never saved), and repeating and
-  beacons pause. Packets up to 508 bytes are split over two LoRa frames exactly like a
-  real RNode, so loratool boards and RNodes interoperate. The duty-cycle limit still
-  applies. The host's `airtime_limit_short` / `airtime_limit_long` work like on an RNode
-  (~15 s and 1 h windows): frames wait, not dropped, while over the limit.
-  Promiscuous mode (`CMD_PROMISC`) passes raw LoRa frames both ways, like an RNode.
-  Statistics like an RNode: airtime, channel load, RSSI, noise floor (every second),
-  radio timing, battery and temperature, packet counters.
-  With `set access csma` (set before entering RNode mode) the board also transmits like an
-  RNode and reports its contention window (`CMD_STAT_CSMA`).
-- Reported as firmware 1.86 on nRF52 / ESP32. KISS mode starts with the saved radio settings and the radio on, so plain KISS programs
-  work without configuring anything (like RNode's TNC mode). Radio commands from the host
-  apply only after RNode's DETECT (Reticulum sends it first); without it, those command
-  bytes are plain KISS parameters (TXDELAY, SLOTTIME...) and are ignored. A host's
-  `CONF_SAVE` saves its radio settings as the board's. Implicit-header mode (`CMD_IMPLICIT`, fixed frame length) is supported. `rnodeconf -i` / `-c` show the device (as an unsigned homebrew RNode, serial = node id, with
-  the saved radio settings as its TNC config) and `rnodeconf -T` saves radio settings; `-N`
-  does nothing. Not supported: Bluetooth, display, `rnodeconf` signing and firmware updates.
-- Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
-  3/3 replies over LoRa.
-
-Protocol notes: [`docs/rnode-protocol-notes.md`](docs/rnode-protocol-notes.md).
 
 ## Logs
 
