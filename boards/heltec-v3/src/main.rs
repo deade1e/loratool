@@ -48,15 +48,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     esp_hal::system::software_reset()
 }
 
-/// Background task: periodic sign of life on the log.
-#[embassy_executor::task]
-async fn heartbeat() {
-    loop {
-        Timer::after_secs(10).await;
-        info!("alive");
-    }
-}
-
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
     let p = esp_hal::init(esp_hal::Config::default());
@@ -84,7 +75,6 @@ async fn main(spawner: Spawner) {
         .with_rx(p.GPIO44)
         .into_async();
     spawner.spawn(console::uart_task(uart).unwrap());
-    spawner.spawn(heartbeat().unwrap());
 
     // Saved radio settings, else unconfigured (radio off until set).
     let mut flash = FlashStorage::new(p.FLASH);

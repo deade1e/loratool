@@ -54,17 +54,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     cortex_m::peripheral::SCB::sys_reset();
 }
 
-/// Background task: periodic sign of life on the USB log.
-/// `#[embassy_executor::task]` turns an async fn into something the executor
-/// can run concurrently; task arguments must be `'static`.
-#[embassy_executor::task]
-async fn heartbeat() {
-    loop {
-        Timer::after_secs(10).await;
-        info!("alive");
-    }
-}
-
 // Real entry point: Embassy sets up the executor and runs this as the first task.
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
@@ -112,7 +101,6 @@ async fn main(spawner: Spawner) {
     loratool_core::rnode::set_platform(loratool_core::rnode::Platform::Nrf52);
     let driver = Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
     spawner.spawn(usblog::usb_task(driver).unwrap());
-    spawner.spawn(heartbeat().unwrap());
     info!("boot: usb up");
     info!(
         "boot: reset reason {:?} (0x{:08x}), watchdog resets {}, watchdog {}",
