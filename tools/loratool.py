@@ -125,6 +125,38 @@ def fmt(s):
     ])
 
 
+# ---- INFO: status record (beacon.rs layout) + radio state + radio errors
+# + airtime used in the last hour + version ----
+
+RESET = ["unknown", "power-on", "reset pin", "watchdog", "software", "lockup"]
+RADIO = ["on", "off (not configured)", "off (low battery)"]
+
+
+def fmt_info(r, settings):
+    (_, fw, node, up, mv, rx, txc, dup, crc, hdr, qfull, cad, temp, rst, wdt,
+     lbs, lbt, duty_drops) = struct.unpack("<3s3sIIH7IhBHIII", r[:61])
+    radio = r[61]
+    errs, air_ms = struct.unpack("<II", r[62:70])
+    duty = settings["duty"]
+    budget = "no duty-cycle limit" if duty == 0 else f"of {duty * 36} s allowed ({duty}%)"
+    d, rem = divmod(up, 86400)
+    h, rem = divmod(rem, 3600)
+    return "\n".join([
+        f"loratool {r[70:].decode(errors='replace')}  node id {node:08x}",
+        f"uptime      {d}d {h:02}:{rem // 60:02}:{rem % 60:02}",
+        f"radio       {RADIO[radio] if radio < len(RADIO) else radio}",
+        "battery     " + ("unknown" if mv == 0xFFFF else f"{mv} mV"),
+        "temperature " + ("unknown" if temp == 0x7FFF else f"{temp / 4:g} °C"),
+        f"last reset  {RESET[rst] if rst < len(RESET) else rst}, watchdog resets {wdt}",
+        f"low battery {lbs} shutdowns, {lbt} s off",
+        f"radio errs  {errs} (re-inits)",
+        f"received    {rx} ok, {crc} CRC errors, {hdr} header errors, {dup} duplicates",
+        f"sent        {txc} (incl. beacons), {cad} CAD busy back-offs",
+        f"dropped     {qfull} queue full, {duty_drops} duty-cycle limit",
+        f"airtime     {air_ms / 1000:.1f} s in the last hour, {budget}",
+    ])
+
+
 def missing(s):
     return [k for k in ("freq", "bw", "sf", "cr") if s[k] == 0]
 
@@ -205,23 +237,23 @@ class Board:
     def __init__(self, port, timeout):
         s = serial.Serial()
         s.port, s.baudrate, s.timeout = port, 115200, 0.05
-        # No DTR/RTS: on ESP32 boards they drive the reset circuit.
-        s.dtr = s.rts = False
+        # Leave DTR and RTS as the OS sets them (both on at once): ESP32
+        # auto-reset circuits reset the chip when only one of them is on,
+        # which is what clearing them one after the other does.
         s.open()
         self.s, self.timeout, self.buf = s, timeout, bytearray()
         self.sync()
 
     def sync(self):
-        """Wait until the board answers. Opening the port can still reset
-        ESP32 boards (the OS toggles DTR/RTS), and what we send while they
-        boot is lost, so ping with INFO until a reply comes."""
+        """Wait until the board answers (in case it was booting, e.g. after
+        another program reset it): ping with GET until a reply comes."""
         end = time.time() + self.timeout
         while time.time() < end:
-            self.frame(CMD_HW, bytes([HW_INFO]))
+            self.frame(CMD_HW, bytes([HW_GET]))
             t = time.time() + 0.5
             while time.time() < t:
                 self.buf += self.s.read(4096)
-                if any(f[:2] == bytes([CMD_HW, HW_INFO]) for f in self.frames()):
+                if any(f[:2] == bytes([CMD_HW, HW_GET]) for f in self.frames()):
                     return
         sys.exit("no reply from the board (not loratool, or wrong port?)")
 
@@ -300,7 +332,7 @@ def main():
     p.add_argument("--no-save", action="store_true", help="apply changes without saving them")
     p.add_argument("--timeout", type=float, default=5.0, help="reply timeout in seconds")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("info", help="node id and firmware version")
+    sub.add_parser("info", help="version, uptime, battery, resets, counters, settings")
     sub.add_parser("show", help="current settings")
     sp = sub.add_parser("set", help="change settings: set KEY VALUE [KEY VALUE ...]",
                         epilog=SET_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -327,8 +359,9 @@ def main():
     leave = True
     try:
         if a.cmd == "info":
-            r = b.hw(HW_INFO)
-            print(f"loratool {r[4:].decode()} node id {struct.unpack('<I', r[:4])[0]:08x}")
+            s = decode(b.hw(HW_GET))
+            print(fmt_info(b.hw(HW_INFO), s))
+            print("settings    " + fmt(s))
         elif a.cmd == "show":
             s = decode(b.hw(HW_GET))
             print(fmt(s))

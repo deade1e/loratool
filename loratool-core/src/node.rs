@@ -77,6 +77,8 @@ struct Node {
     tx_count: u32,
     /// Counters reported in status beacons.
     stats: Stats,
+    /// Radio errors that forced a re-init since boot (reported by INFO).
+    radio_errors: u32,
     repeater: Repeater,
     beacons: beacon::Schedule,
     battery: Battery,
@@ -136,6 +138,7 @@ impl Node {
             rx_air: Airtime::new(),
             next_stats: None,
             stats_sent: 0,
+            radio_errors: 0,
             rssi: -128,
             noise: NoiseFloor::new(),
             next_sample: None,
@@ -193,6 +196,19 @@ impl Node {
         log_frame(buf, rssi_q, snr_q, h, action);
     }
 
+    /// The status record: sent in beacons and returned to the host (INFO).
+    async fn status<B: Board>(&self, board: &mut B) -> Status {
+        Status {
+            node_id: board.node_id(),
+            uptime_s: Instant::now().as_secs() as u32,
+            battery_mv: board.battery_mv().await,
+            temp_quarter_c: board.temperature_quarter_c().await,
+            reset: board.reset_info(),
+            firmware: beacon::FIRMWARE,
+            stats: self.stats,
+        }
+    }
+
     /// Build our own status beacon and queue it, so it goes through the same
     /// back-off + CAD as forwarded frames. The repeater remembers its hash so
     /// we don't forward it if another repeater echoes it back.
@@ -202,15 +218,7 @@ impl Node {
             return; // the host owns the channel
         }
         self.beacons.sent(settings::get().beacon_interval_s, now);
-        let st = Status {
-            node_id: board.node_id(),
-            uptime_s: now.as_secs() as u32,
-            battery_mv: board.battery_mv().await,
-            temp_quarter_c: board.temperature_quarter_c().await,
-            reset: board.reset_info(),
-            firmware: beacon::FIRMWARE,
-            stats: self.stats,
-        };
+        let st = self.status(board).await;
         if self.queue.is_full() {
             info!("BEACON skipped, queue full: {}", st);
             return;
@@ -294,19 +302,39 @@ impl core::fmt::Display for Quarter {
     }
 }
 
-/// Carry out a request from the host. `node` is `None` while the radio is
-/// off (unconfigured or low battery): then nothing can be transmitted.
-fn serve<B: Board>(req: Request, board: &mut B, node: Option<&mut Node>) {
+/// What the radio is doing, for [`serve`] and INFO.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Radio {
+    On = 0,
+    /// Not configured (or the RNode host turned it off).
+    Off = 1,
+    LowBattery = 2,
+}
+
+/// Carry out a request from the host. Nothing can be transmitted unless the
+/// radio is on.
+async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio) {
+    let on = radio == Radio::On;
     match req {
         Request::Save => host::REPLY.signal(board.save_settings(&settings::get()).map_err(|_| "saving failed")),
-        Request::Send(t) => host::REPLY.signal(match node {
-            Some(n) => n.queue_text(board, &t),
-            None => Err("radio is off (not configured, or low battery)"),
+        Request::Send(t) => host::REPLY.signal(match on {
+            true => n.queue_text(board, &t),
+            false => Err("radio is off (not configured, or low battery)"),
         }),
+        // Status record + radio state + radio errors + airtime this hour
+        // (see `host::INFO_REPLY`).
+        Request::Info => {
+            let mut b = [0u8; host::INFO_LEN];
+            b[..beacon::LEN].copy_from_slice(&n.status(board).await.encode());
+            b[beacon::LEN] = radio as u8;
+            b[beacon::LEN + 1..beacon::LEN + 5].copy_from_slice(&n.radio_errors.to_le_bytes());
+            b[beacon::LEN + 5..].copy_from_slice(&(n.duty.used_ms(Instant::now()) as u32).to_le_bytes());
+            host::INFO_REPLY.signal(b);
+        }
         // RNode mode: queue the packet as one or two RNode frames (both, or
         // none, so a half never goes out alone). Dropped while the radio is off.
         Request::HostData(p) => {
-            if let Some(n) = node {
+            if on {
                 let fr = rnode::frames(&p, n.rng.next() as u8, rnode::raw());
                 if QUEUE_LEN - n.queue.len() < fr.len() {
                     rnode::queue_full();
@@ -398,7 +426,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
 
         match select4(lora.wait_for_irq(), timer, settings::CHANGED.wait(), host::REQUESTS.receive()).await {
             Either4::Third(()) => return Ok(Listen::SettingsChanged),
-            Either4::Fourth(req) => serve(req, board, Some(node)),
+            Either4::Fourth(req) => serve(req, board, node, Radio::On).await,
             Either4::First(r) => {
                 r?;
                 // Read which interrupt flags are set, then clear them so DIO1
@@ -562,12 +590,10 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
                     rnode::tx_ready();
                 }
                 warn!(
-                    "DROP duty-cycle: len={} hash={:08x} needs {}ms, used {}ms of {}ms this hour (q={})",
+                    "DROP duty-cycle: len={} hash={:08x} needs {}ms (q={})",
                     f.len,
                     f.hash,
                     airtime_ms,
-                    node.duty.used_ms(now),
-                    DutyCycle::budget_ms(s.duty_percent),
                     node.queue.len()
                 );
                 continue;
@@ -587,14 +613,12 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
                 rnode::tx_ready();
             }
             info!(
-                "TX #{} len={} hash={:08x} {}ms (q={}) airtime this hour {}.{}s",
+                "TX #{} len={} hash={:08x} {}ms (q={})",
                 node.tx_count,
                 f.len,
                 f.hash,
                 t0.elapsed().as_millis(),
-                node.queue.len(),
-                node.duty.used_ms(Instant::now()) / 1000,
-                node.duty.used_ms(Instant::now()) % 1000 / 100
+                node.queue.len()
             );
         }
     }
@@ -687,7 +711,11 @@ async fn send_rnode_stats<RK: RadioKind, DLY: DelayNs, B: Board>(
 /// No network chosen yet (fresh board, or `clear`): keep the radio in
 /// standby, so it neither listens nor transmits, until the host completes
 /// the settings. Reminds on the log every `WATCHDOG_FEED_S`.
-async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B) {
+async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(
+    lora: &mut LoRa<RK, DLY>,
+    node: &mut Node,
+    board: &mut B,
+) {
     let _ = lora.enter_standby().await;
     loop {
         if effective().is_some() {
@@ -704,7 +732,7 @@ async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoR
         board.feed_watchdog();
         let wait = Timer::after_secs(WATCHDOG_FEED_S);
         if let Either3::Third(req) = select3(settings::CHANGED.wait(), wait, host::REQUESTS.receive()).await {
-            serve(req, board, None);
+            serve(req, board, node, Radio::Off).await;
         }
     }
 }
@@ -730,7 +758,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
         // Wait in chunks so the watchdog is fed; still serve the host.
         for _ in 0..BATT_SLEEP_CHECK_S.div_ceil(WATCHDOG_FEED_S) {
             if let Either::Second(req) = select(Timer::after_secs(WATCHDOG_FEED_S), host::REQUESTS.receive()).await {
-                serve(req, board, None);
+                serve(req, board, node, Radio::LowBattery).await;
             }
             board.feed_watchdog();
         }
@@ -781,11 +809,12 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
     node.battery.start(Instant::now());
     loop {
         if effective().is_none() {
-            wait_for_settings(lora, board).await;
+            wait_for_settings(lora, &mut node, board).await;
             continue;
         }
         if let Err(e) = session(lora, &mut node, board).await {
             warn!("radio error: {:?}, re-init", e);
+            node.radio_errors = node.radio_errors.saturating_add(1);
             Timer::after_millis(500).await;
             if let Err(e) = lora.init().await {
                 warn!("re-init failed: {:?}", e);

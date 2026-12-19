@@ -294,6 +294,8 @@ pub(crate) enum HostAction {
     Bootloader,
     /// Apply and save these settings (CONF_SAVE, CONF_DELETE).
     Save(Settings),
+    /// SetHardware INFO: ask the node for its status, then [`hw_reply_data`].
+    HwInfo,
     /// SetHardware SAVE: save `settings::get()`, then [`hw_reply`].
     HwSave,
     /// SetHardware SEND: queue a text message, then [`hw_reply`].
@@ -579,8 +581,10 @@ pub(crate) fn tx_ready() {
 // Settings travel in the flash layout (`Settings::to_bytes`, 32 bytes); the
 // host reads them, changes fields and writes them back.
 
-/// -> node id (u32 LE) + loratool version (ASCII, e.g. "0.4.0").
-const HW_INFO: u8 = 0x01;
+/// -> status record (61 bytes, `beacon.rs` layout) + radio state (u8: 0 on,
+/// 1 off, 2 low battery) + radio errors since boot (u32 LE) + airtime used
+/// in the last hour, ms (u32 LE) + loratool version (ASCII, e.g. "0.4.0").
+pub(crate) const HW_INFO: u8 = 0x01;
 /// -> current settings (32 bytes).
 const HW_GET: u8 = 0x02;
 /// <- settings (32 bytes): validated and applied, not saved.
@@ -597,13 +601,7 @@ async fn hw(p: &[u8]) -> HostAction {
         return HostAction::None;
     };
     match op {
-        HW_INFO => {
-            let mut out: heapless::Vec<u8, 32> = heapless::Vec::new();
-            let _ = out.extend_from_slice(&[op, 0]);
-            let _ = out.extend_from_slice(&SERIAL.load(Ordering::Relaxed).to_le_bytes());
-            let _ = out.extend_from_slice(crate::VERSION.as_bytes());
-            send(CMD_RADIO_STATE, &out).await;
-        }
+        HW_INFO => return HostAction::HwInfo,
         HW_GET => {
             let mut out = [0u8; 2 + Settings::STORED_LEN];
             out[0] = op;
@@ -638,6 +636,14 @@ async fn hw(p: &[u8]) -> HostAction {
         _ => hw_reply(op, Err("unknown command")).await,
     }
     HostAction::None
+}
+
+/// Successful reply to a SetHardware command, with data.
+pub(crate) async fn hw_reply_data(op: u8, data: &[u8]) {
+    let mut out: heapless::Vec<u8, 128> = heapless::Vec::new();
+    let _ = out.extend_from_slice(&[op, 0]);
+    let _ = out.extend_from_slice(data);
+    send(CMD_RADIO_STATE, &out).await;
 }
 
 /// Status reply to a SetHardware command.

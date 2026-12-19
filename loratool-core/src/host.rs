@@ -21,6 +21,8 @@ pub(crate) enum Request {
     Save,
     /// Queue a text message; the result comes back on [`REPLY`].
     Send(Text),
+    /// Status for the host; the answer comes back on [`INFO_REPLY`].
+    Info,
     /// Transmit a packet from the host.
     HostData(heapless::Vec<u8, { rnode::MTU }>),
     /// Apply and save these settings (RNode host's CONF_SAVE / CONF_DELETE);
@@ -36,6 +38,13 @@ pub(crate) type Text = heapless::String<{ crate::text::MAX_LEN }>;
 pub(crate) static REQUESTS: Channel<CriticalSectionRawMutex, Request, 1> = Channel::new();
 /// The node's answer to `Save` / `Send`: `Err` carries the reason.
 pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str>> = Signal::new();
+
+/// INFO data from the node: the status record (`beacon.rs` layout), the
+/// radio state (0 on, 1 off, 2 low battery), radio errors since boot (u32
+/// LE) and airtime used in the last hour, ms (u32 LE, what the duty-cycle
+/// limit counts). The version string is appended when replying.
+pub(crate) const INFO_LEN: usize = crate::beacon::LEN + 1 + 4 + 4;
+pub(crate) static INFO_REPLY: Signal<CriticalSectionRawMutex, [u8; INFO_LEN]> = Signal::new();
 
 /// KISS input from the host. One per console (e.g. per serial port).
 pub struct Input {
@@ -70,6 +79,14 @@ impl Input {
                     REPLY.reset();
                     REQUESTS.send(Request::Save).await;
                     rnode::hw_reply(rnode::HW_SAVE, REPLY.wait().await).await;
+                }
+                HostAction::HwInfo => {
+                    INFO_REPLY.reset();
+                    REQUESTS.send(Request::Info).await;
+                    let mut data: heapless::Vec<u8, { INFO_LEN + 16 }> = heapless::Vec::new();
+                    let _ = data.extend_from_slice(&INFO_REPLY.wait().await);
+                    let _ = data.extend_from_slice(crate::VERSION.as_bytes());
+                    rnode::hw_reply_data(rnode::HW_INFO, &data).await;
                 }
                 HostAction::HwSend(t) => {
                     REPLY.reset();

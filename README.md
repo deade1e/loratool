@@ -148,8 +148,9 @@ GPIO1 (divider switched by GPIO37, polarity auto-detected for V3.0/3.1 vs V3.2).
 The console (logs + KISS) is UART0 through the CP2102 on the USB-C port:
 `/dev/ttyUSB0`, 115200 baud. Settings are stored at 0x9000 (the `nvs` partition).
 
-Note: like most ESP32 boards, opening the serial port can reset it (the CP2102's DTR/RTS
-lines drive the auto-reset circuit).
+Note: like most ESP32 boards, it resets when DTR and RTS differ (the CP2102's DTR/RTS lines
+drive the auto-reset circuit). Opening the port normally sets both at once and doesn't
+reset it; programs that clear them one at a time do.
 
 ## Repository layout
 
@@ -252,7 +253,7 @@ saved: ... rxpre=18 ... repeat=on ...
 
 | Command | |
 |---|---|
-| `info` | node id and firmware version |
+| `info` | version, node id, uptime, radio state, battery, temperature, last reset, watchdog resets, low-battery shutdowns, radio errors, frame counters, airtime used in the last hour, settings |
 | `show` | current settings |
 | `set <key> <value> ...` | one or more settings, see the keys below (`set --help`) |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
@@ -277,8 +278,6 @@ saved: ... rxpre=18 ... repeat=on ...
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
 
-Opening the Heltec V3's port resets it (CP2102 auto-reset); the tool waits for it to boot.
-
 ## Logs
 
 ```sh
@@ -287,7 +286,7 @@ picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 
 ```
 [      13.390] FRAME rssi=0 snr=10.5 len=12 hash=c7953709 action=queued data=2600ef18246b000000000088
-[      14.502] TX #1 len=12 hash=c7953709 258ms (q=0) airtime this hour 0.2s
+[      14.502] TX #1 len=12 hash=c7953709 258ms (q=0)
 [      25.139] FRAME_ERR crc
 ```
 
