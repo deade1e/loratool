@@ -1,8 +1,8 @@
 //! The node: the main loop that owns the radio and the board and runs the
 //! features on top of them.
 //!
-//! - always: listen and log every frame as a machine-readable `FRAME` line
-//!   (see `log_frame`); decoding protocols is a job for the client
+//! - always: listen (counters in [`crate::beacon::Stats`]); a KISS host on
+//!   the console gets the received frames ([`crate::rnode`])
 //! - `repeat on`: forward frames ([`crate::repeater`])
 //! - `beacon <s>`: send our own status beacon ([`crate::beacon`])
 //! - low-battery cutoff ([`crate::battery`])
@@ -172,28 +172,20 @@ impl Node {
         }
         let now = Instant::now();
         let h = hash(buf);
-        let action = if self.battery.shutdown_pending {
-            "low-battery"
-        } else {
-            match self.repeater.on_frame(h, now, s.repeat, self.queue.is_full()) {
-                Verdict::Duplicate => {
-                    self.stats.dup += 1;
-                    "dup"
-                }
-                Verdict::Heard => "heard",
-                Verdict::QueueFull => {
-                    self.stats.queue_full += 1;
-                    "queue-full"
-                }
-                Verdict::Forward => {
-                    let mut f = Frame { len: buf.len() as u8, hash: h, data: [0; 255] };
-                    f.data[..buf.len()].copy_from_slice(buf);
-                    let _ = self.queue.push_back(f);
-                    "queued"
-                }
+        // Shutting down for low battery: nothing more to forward.
+        if self.battery.shutdown_pending {
+            return;
+        }
+        match self.repeater.on_frame(h, now, s.repeat, self.queue.is_full()) {
+            Verdict::Duplicate => self.stats.dup += 1,
+            Verdict::Heard => {}
+            Verdict::QueueFull => self.stats.queue_full += 1,
+            Verdict::Forward => {
+                let mut f = Frame { len: buf.len() as u8, hash: h, data: [0; 255] };
+                f.data[..buf.len()].copy_from_slice(buf);
+                let _ = self.queue.push_back(f);
             }
-        };
-        log_frame(buf, rssi_q, snr_q, h, action);
+        }
     }
 
     /// The status record: sent in beacons and returned to the host (INFO).
@@ -256,47 +248,6 @@ impl Node {
             warn!("battery cutoff: sending final beacon, then sleeping");
             self.stats.lowbatt_shutdowns += 1;
             self.queue_beacon(board).await;
-        }
-    }
-}
-
-/// One machine-readable line per received frame, for clients on the
-/// console (decoding protocols is their job, not the board's):
-///
-/// `FRAME rssi=<dBm> snr=<dB> len=<bytes> hash=<fnv1a hex> action=<a> data=<hex>`
-///
-/// `action`: `queued` (will be repeated), `heard` (repeat off), `dup`
-/// (seen recently), `queue-full`, `low-battery` (shutting down). RSSI and
-/// SNR come in 0.25 steps. Frames that failed the CRC or header check are
-/// `FRAME_ERR crc` / `FRAME_ERR header` (the chip doesn't hand over their
-/// bytes). The log prefix `[seconds.millis]` is the board's uptime.
-fn log_frame(buf: &[u8], rssi_q: i16, snr_q: i16, h: u32, action: &str) {
-    use core::fmt::Write;
-    let mut hex: heapless::String<510> = heapless::String::new();
-    for b in buf {
-        let _ = write!(hex, "{:02x}", b);
-    }
-    info!(
-        "FRAME rssi={} snr={} len={} hash={:08x} action={} data={}",
-        Quarter(rssi_q),
-        Quarter(snr_q),
-        buf.len(),
-        h,
-        action,
-        hex
-    );
-}
-
-/// A value in 0.25 units printed as a decimal without floats: -61 -> "-15.25".
-struct Quarter(i16);
-
-impl core::fmt::Display for Quarter {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        let sign = if self.0 < 0 { "-" } else { "" };
-        let a = self.0.unsigned_abs();
-        match a % 4 {
-            0 => write!(f, "{}{}", sign, a / 4),
-            r => write!(f, "{}{}.{}", sign, a / 4, ["", "25", "5", "75"][r as usize]),
         }
     }
 }
@@ -451,13 +402,11 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                     Err(RadioError::CrcError) => {
                         in_flight_until = None;
                         node.stats.crc_err += 1;
-                        info!("FRAME_ERR crc");
                     }
                     // Header corrupted: the chip couldn't even read the length.
                     Err(RadioError::HeaderError) => {
                         in_flight_until = None;
                         node.stats.header_err += 1;
-                        info!("FRAME_ERR header");
                     }
                     Err(e) => return Err(e),
                 }
@@ -811,20 +760,5 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
                 warn!("re-init failed: {:?}", e);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Quarter;
-    extern crate std;
-    use std::format;
-
-    #[test]
-    fn quarter_units() {
-        assert_eq!(format!("{}", Quarter(-61)), "-15.25");
-        assert_eq!(format!("{}", Quarter(47)), "11.75");
-        assert_eq!(format!("{}", Quarter(-2)), "-0.5");
-        assert_eq!(format!("{}", Quarter(0)), "0");
     }
 }

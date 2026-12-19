@@ -92,12 +92,12 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 | | |
 |---|---|
-| **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Receivers log it as a `FRAME` line; decoding it is the client's job. |
+| **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Decoding it is the client's job. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
-| **USB logging** | Every RX/TX/drop with length, RSSI, SNR and hash, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
+| **USB logging** | Transmissions, drops, beacons, battery events and radio errors, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All radio logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
 
 ## Radio settings
@@ -258,7 +258,7 @@ saved: ... rxpre=18 ... repeat=on ...
 | `set <key> <value> ...` | one or more settings, see the keys below (`set --help`) |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` |
-| `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to 248 bytes); receivers log it as a `FRAME` line, a client shows the text |
+| `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to 248 bytes); a client on the receiving side shows the text |
 | `clear` | unset everything, radio off (and erase the stored settings) |
 | `save` | store the current settings in flash (page `0xF3000` on the Faketec) |
 | `reboot` | restart |
@@ -285,20 +285,13 @@ picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 ```
 
 ```
-[      13.390] FRAME rssi=0 snr=10.5 len=12 hash=c7953709 action=queued data=2600ef18246b000000000088
 [      14.502] TX #1 len=12 hash=c7953709 258ms (q=0)
-[      25.139] FRAME_ERR crc
 ```
 
-Every received frame is one machine-readable line; decoding protocols (MeshCore,
-Meshtastic, the `LRB` beacon, `LRT` text) is left to a client on the PC:
-
-`[uptime] FRAME rssi=<dBm> snr=<dB> len=<bytes> hash=<hex> action=<action> data=<hex>`
-
-- `action`: `queued` (will be repeated), `heard` (repeat off), `dup` (seen in the last
-  60 s), `queue-full`, `low-battery` (shutting down)
-- `rssi` / `snr` in 0.25 steps; `hash` is the FNV-1a of the payload used for duplicates
-- `FRAME_ERR crc` / `FRAME_ERR header`: a frame failed its check (no bytes available)
+Outside a KISS session the console prints boot information, transmissions (`TX`, `CAD busy`,
+`DROP duty-cycle`), beacons, battery events and radio errors. Received frames are not
+logged: a KISS program on the port gets them (see [RNode mode](#rnode-mode-reticulum)), and
+`loratool.py info` shows the counters (received, CRC/header errors, duplicates...).
 
 ## Status beacon format
 
@@ -326,12 +319,12 @@ The layout is identified by the firmware version: loratool's, from `version` in
 
 Example with the default settings, using MeshCore and RNode:
 
-1. Watch the log of the repeater.
+1. Watch the log of the repeater (`repeat on`).
 2. **MeshCore**: set a node to 869.618 MHz / 62.5 kHz / SF8 / CR5 and send an advert or a
-   channel message. Expect `RX … QUEUED` followed by `TX …`.
+   channel message. Expect a `TX …` line.
 3. **RNode**: same parameters in the Reticulum interface config; send a large LXMF message.
-   Expect two `QUEUED` frames and two `TX` lines, in order.
-4. Frames echoed back by other repeaters show up as `DROP dup`.
+   Expect two `TX` lines, in order.
+4. Frames echoed back by other repeaters are counted as duplicates (`loratool.py info`).
 
 ## Porting to another board
 
