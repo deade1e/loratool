@@ -16,8 +16,6 @@ use esp_storage::FlashStorage;
 use loratool_core::beacon::{ResetInfo, ResetReason};
 use loratool_core::settings::Settings;
 
-/// Shown in the boot banner.
-pub const BOARD_NAME: &str = "Heltec WiFi LoRa 32 V3, ESP32-S3 + SX1262 (TCXO)";
 
 /// Hardware watchdog timeout; must be well above `WATCHDOG_FEED_S` (60 s).
 pub const WATCHDOG_TIMEOUT_S: u64 = 300;

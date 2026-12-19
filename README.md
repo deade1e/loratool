@@ -96,8 +96,8 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
-| **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
-| **USB logging** | Boot information, beacons, battery events and radio errors, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
+| **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is in `loratool.py info` and the status beacon. |
+| **USB logging** | Failures (radio init, radio errors, panics) and battery events, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All radio logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
 
 ## Radio settings
@@ -284,8 +284,9 @@ saved: ... rxpre=18 ... repeat=on ...
 picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 ```
 
-Outside a KISS session the console prints boot information, beacons, battery events and
-radio errors. Frames are not logged: a KISS program on the port gets the received ones (see
+Outside a KISS session the console prints only failures (radio init failed, radio errors,
+watchdog not started, panics) and battery events; a healthy board is silent. Status is in
+`loratool.py info`. Frames are not logged: a KISS program on the port gets the received ones (see
 [RNode mode](#rnode-mode-reticulum)), and `loratool.py info` shows the counters (received,
 sent, CRC/header errors, duplicates, CAD back-offs, duty-cycle drops, airtime...).
 

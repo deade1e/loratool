@@ -26,7 +26,7 @@ use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_nrf::{bind_interrupts, pac, peripherals, rng, saadc, spim, temp, usb, wdt};
 use embassy_time::{Delay, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
-use log::{error, info};
+use log::{error, warn};
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
@@ -101,20 +101,14 @@ async fn main(spawner: Spawner) {
     loratool_core::rnode::set_platform(loratool_core::rnode::Platform::Nrf52);
     let driver = Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
     spawner.spawn(usblog::usb_task(driver).unwrap());
-    info!("boot: usb up");
-    info!(
-        "boot: reset reason {:?} (0x{:08x}), watchdog resets {}, watchdog {}",
-        reset_info.reason,
-        reset_reason.0,
-        reset_info.watchdog_resets,
-        if wdt_handle.is_some() { "on" } else { "NOT started" }
-    );
+    if wdt_handle.is_none() {
+        warn!("boot: watchdog NOT started (left running by the previous firmware), it will reboot us once");
+    }
 
     // Seed for the repeater's random back-off, from the hardware RNG.
     let mut hwrng = rng::Rng::new(p.RNG, Irqs);
     let mut seed = [0u8; 4];
     hwrng.fill_bytes(&mut seed).await;
-    info!("boot: rng ok");
 
     // Battery voltage on P0.31 (analog input 7) via the 2x 1M divider.
     // 8x oversampling averages out noise. The divider is high-impedance, so
@@ -158,19 +152,6 @@ async fn main(spawner: Spawner) {
     // chip itself through DIO2, so no TX pin.
     let iv = GenericSx126xInterfaceVariant::new(reset, dio1, busy, Some(rxen), None).unwrap();
 
-    // Give the host time to open the serial port before the banner.
-    Timer::after_secs(2).await;
-    info!(
-        "loratool v{} ({})",
-        loratool_core::VERSION,
-        BOARD_NAME
-    );
-    match saved {
-        Some(s) => info!("settings (from flash): {}", s),
-        None => info!("settings: none saved, radio stays OFF until configured"),
-    }
-    info!("configure with tools/loratool.py");
-
     // Reset the chip, start the TCXO, calibrate, set the sync word.
     let mut lora = match LoRa::with_syncword(Sx126x::new(spi, iv, radio_cfg), settings::get().sync_word, Delay).await {
         Ok(l) => l,
@@ -181,7 +162,6 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    info!("boot: radio init ok");
     // From here on the node owns the radio and the board.
     loratool_core::run(&mut lora, &mut board, u32::from_le_bytes(seed)).await
 }

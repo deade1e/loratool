@@ -54,8 +54,8 @@ pub mod text;
 pub use board::Board;
 pub use node::run;
 
-/// loratool's version: this crate's `Cargo.toml` version. Shown in the boot
-/// banner and sent in status beacons (which identify their layout by it),
+/// loratool's version: this crate's `Cargo.toml` version. Returned by INFO
+/// and sent in status beacons (which identify their layout by it),
 /// the same on every board. Bump it for every firmware you deploy.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

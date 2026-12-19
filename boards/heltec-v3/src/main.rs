@@ -28,7 +28,7 @@ use esp_hal::time::{Duration, Rate};
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_storage::FlashStorage;
-use log::{error, info};
+use log::error;
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
@@ -101,14 +101,6 @@ async fn main(spawner: Spawner) {
 
     let mut board = Heltec { adc, batt, adc_ctrl, adc_ctrl_on, temp, rtc, flash, reset: reset_info };
 
-    info!("boot: reset reason {:?}, watchdog resets {}", reset_info.reason, reset_info.watchdog_resets);
-    info!("loratool v{} ({})", loratool_core::VERSION, BOARD_NAME);
-    match saved {
-        Some(s) => info!("settings (from flash): {}", s),
-        None => info!("settings: none saved, radio stays OFF until configured"),
-    }
-    info!("configure with tools/loratool.py");
-
     // SX1262 control pins. NSS and RESET idle high (active low); DIO1 is the
     // interrupt line, pulled down until the chip drives it.
     let nss = Output::new(p.GPIO8, Level::High, OutputConfig::default());
@@ -142,7 +134,6 @@ async fn main(spawner: Spawner) {
             esp_hal::system::software_reset();
         }
     };
-    info!("boot: radio init ok");
 
     // From here on the node owns the radio and the board.
     loratool_core::run(&mut lora, &mut board, seed).await

@@ -17,12 +17,6 @@
 /// Same pins on both. Wrong setting = radio never finishes RX/TX (no clock).
 pub const TCXO_1V8: bool = !cfg!(feature = "ra01sh");
 
-/// Shown in the boot banner.
-pub const BOARD_NAME: &str = if cfg!(feature = "ra01sh") {
-    "Faketec v4, ProMicro nRF52840 + RA-01SH (crystal)"
-} else {
-    "Faketec v4, ProMicro nRF52840 + HT-RA62 (TCXO)"
-};
 // DIO2 as RF switch: the SX1262 itself drives the antenna TX/RX switch via
 // DIO2. Enabled by default by lora-phy's `Sx1262` variant.
 
