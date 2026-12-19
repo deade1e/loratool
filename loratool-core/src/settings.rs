@@ -1,11 +1,11 @@
-//! Runtime radio settings: changed from the USB shell, saved in flash by the
+//! Runtime radio settings: changed from the host tool, saved in flash by the
 //! board, applied by the repeater without a reboot.
 //!
 //! A fresh board has no network settings: frequency, bandwidth, SF and coding
 //! rate start "unset" (0) and the radio stays silent until all four are
 //! chosen ([`Settings::is_complete`]). They can be set one at a time.
 //!
-//! One global copy lives here. The shell calls [`set`]; the repeater loop
+//! One global copy lives here. The host tool (via `rnode.rs`) calls [`set`]; the repeater loop
 //! notices through [`CHANGED`], stops listening, and re-configures the radio
 //! with [`get`]. Saving to flash is the board's job ([`Settings::to_bytes`] /
 //! [`Settings::from_bytes`]), since flash access is MCU-specific.
@@ -237,12 +237,18 @@ impl Settings {
     /// `None` for erased flash, garbage, another layout, invalid values or
     /// incomplete settings (only complete settings are ever saved).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        Self::decode(b).ok().filter(|s| s.is_complete())
+    }
+
+    /// The same layout, also used by the host's configuration tool (see
+    /// `rnode.rs`, KISS SetHardware). Incomplete settings are allowed here.
+    pub fn decode(b: &[u8]) -> Result<Self, &'static str> {
         if b.len() < Self::STORED_LEN || b[0..3] != Self::MAGIC || b[3] != Self::LAYOUT {
-            return None;
+            return Err("unknown settings layout");
         }
         let sum = u32::from_le_bytes([b[28], b[29], b[30], b[31]]);
         if sum != crate::hash(&b[..28]) {
-            return None;
+            return Err("settings checksum mismatch");
         }
         let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let s = Self {
@@ -261,7 +267,8 @@ impl Settings {
             csma: b[27] != 0,
             implicit_len: 0,
         };
-        (s.validate().is_ok() && s.is_complete()).then_some(s)
+        s.validate()?;
+        Ok(s)
     }
 }
 
@@ -339,10 +346,33 @@ pub fn set(s: Settings) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
 
     /// The settings the boards were tested with.
     const EU_NARROW: Settings =
         Settings { frequency_hz: 869_618_000, bandwidth_hz: 62_500, sf: 8, cr: 5, ..Settings::UNCONFIGURED };
+
+    /// `tools/loratool.py` builds the same bytes (its `encode`); if this
+    /// changes, update the tool (and bump LAYOUT).
+    #[test]
+    fn layout_matches_host_tool() {
+        let hex: std::string::String = EU_NARROW.to_bytes().iter().map(|b| std::format!("{:02x}", b)).collect();
+        assert_eq!(hex, "4c5253045051d53324f40000080512161000100008070000000a0000ff62bb54");
+    }
+
+    /// The host tool's path: incomplete settings decode (but don't load
+    /// from flash), invalid ones are refused with a reason.
+    #[test]
+    fn decode_for_host() {
+        let partial = Settings { sf: 9, ..Settings::UNCONFIGURED };
+        assert_eq!(Settings::decode(&partial.to_bytes()), Ok(partial));
+        assert_eq!(Settings::from_bytes(&partial.to_bytes()), None);
+        assert_eq!(Settings::decode(&EU_NARROW.to_bytes()), Ok(EU_NARROW));
+        let mut bad = Settings { sf: 13, ..EU_NARROW }.to_bytes();
+        assert!(Settings::decode(&bad).is_err());
+        bad[4] ^= 1; // checksum no longer matches
+        assert_eq!(Settings::decode(&bad), Err("settings checksum mismatch"));
+    }
 
     #[test]
     fn unconfigured_and_partial() {

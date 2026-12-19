@@ -9,7 +9,7 @@
 //! - duty-cycle limit on everything we transmit ([`crate::dutycycle`])
 //! - RNode modem mode: a host on the console drives the radio
 //!   ([`crate::rnode`]); repeating and beacons pause meanwhile
-//! - hardware requests from the shell: save settings, reboot, bootloader
+//! - hardware requests from the host: save settings, send text, reboot, bootloader
 //!
 //! Radio cycle: listen -> (random back-off) -> CAD -> transmit -> listen ...
 //! Everything we transmit, forwarded frames and our beacons, goes through
@@ -26,7 +26,7 @@ use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
 use crate::settings::{self, Settings};
-use crate::shell::{self, Request};
+use crate::host::{self, Request};
 use crate::text;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_time::{Duration, Instant, Timer};
@@ -224,7 +224,7 @@ impl Node {
         info!("BEACON queued: {}", st);
     }
 
-    /// `send` from the shell: queue a text message like a beacon (same
+    /// `send` from the host tool: queue a text message like a beacon (same
     /// back-off, CAD and duty cycle), remembering its hash so an echo from a
     /// repeater isn't forwarded back.
     fn queue_text<B: Board>(&mut self, board: &mut B, msg: &str) -> Result<(), &'static str> {
@@ -294,12 +294,12 @@ impl core::fmt::Display for Quarter {
     }
 }
 
-/// Carry out a request from the shell. `node` is `None` while the radio is
+/// Carry out a request from the host. `node` is `None` while the radio is
 /// off (unconfigured or low battery): then nothing can be transmitted.
 fn serve<B: Board>(req: Request, board: &mut B, node: Option<&mut Node>) {
     match req {
-        Request::Save => shell::REPLY.signal(board.save_settings(&settings::get()).map_err(|_| "saving failed")),
-        Request::Send(t) => shell::REPLY.signal(match node {
+        Request::Save => host::REPLY.signal(board.save_settings(&settings::get()).map_err(|_| "saving failed")),
+        Request::Send(t) => host::REPLY.signal(match node {
             Some(n) => n.queue_text(board, &t),
             None => Err("radio is off (not configured, or low battery)"),
         }),
@@ -343,7 +343,7 @@ fn serve<B: Board>(req: Request, board: &mut B, node: Option<&mut Node>) {
 ///
 /// How waiting works: the SX1262 raises its DIO1 pin when something happens
 /// (preamble detected, frame done, CRC error...). We `select` between "DIO1
-/// went high", "timer expired", "settings changed" and "shell request",
+/// went high", "timer expired", "settings changed" and "host request",
 /// whichever comes first. Waiting on the pin is safe to cancel; the lora-phy
 /// calls that talk to the chip are not, so those only run outside the `select`.
 #[allow(clippy::too_many_arguments)]
@@ -396,7 +396,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
             }
         };
 
-        match select4(lora.wait_for_irq(), timer, settings::CHANGED.wait(), shell::REQUESTS.receive()).await {
+        match select4(lora.wait_for_irq(), timer, settings::CHANGED.wait(), host::REQUESTS.receive()).await {
             Either4::Third(()) => return Ok(Listen::SettingsChanged),
             Either4::Fourth(req) => serve(req, board, Some(node)),
             Either4::First(r) => {
@@ -685,7 +685,7 @@ async fn send_rnode_stats<RK: RadioKind, DLY: DelayNs, B: Board>(
 }
 
 /// No network chosen yet (fresh board, or `clear`): keep the radio in
-/// standby, so it neither listens nor transmits, until the shell completes
+/// standby, so it neither listens nor transmits, until the host completes
 /// the settings. Reminds on the log every `WATCHDOG_FEED_S`.
 async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B) {
     let _ = lora.enter_standby().await;
@@ -697,13 +697,13 @@ async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoR
         // In RNode mode the host turns the radio on; the console is binary.
         if !rnode::active() {
             warn!(
-            "radio OFF, not configured (missing: {}). Pick a network: 'preset' to list, 'preset <name>' or 'set ...', then 'save'",
+            "radio OFF, not configured (missing: {}). Pick a network with tools/loratool.py: 'preset <name>' or 'set ...'",
                 s.missing()
             );
         }
         board.feed_watchdog();
         let wait = Timer::after_secs(WATCHDOG_FEED_S);
-        if let Either3::Third(req) = select3(settings::CHANGED.wait(), wait, shell::REQUESTS.receive()).await {
+        if let Either3::Third(req) = select3(settings::CHANGED.wait(), wait, host::REQUESTS.receive()).await {
             serve(req, board, None);
         }
     }
@@ -727,9 +727,9 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     lora.sleep(false).await?;
     board.enter_low_power().await;
     loop {
-        // Wait in chunks so the watchdog is fed; still serve the shell.
+        // Wait in chunks so the watchdog is fed; still serve the host.
         for _ in 0..BATT_SLEEP_CHECK_S.div_ceil(WATCHDOG_FEED_S) {
-            if let Either::Second(req) = select(Timer::after_secs(WATCHDOG_FEED_S), shell::REQUESTS.receive()).await {
+            if let Either::Second(req) = select(Timer::after_secs(WATCHDOG_FEED_S), host::REQUESTS.receive()).await {
                 serve(req, board, None);
             }
             board.feed_watchdog();
@@ -752,7 +752,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
 }
 
 /// The radio settings in force: the host's in RNode mode, otherwise the
-/// saved/shell ones. `None` = the radio must stay off.
+/// saved/host ones. `None` = the radio must stay off.
 fn effective() -> Option<Settings> {
     if rnode::active() {
         rnode::radio_settings()
@@ -771,7 +771,7 @@ fn effective() -> Option<Settings> {
 /// `seed` should come from a hardware RNG (random back-off delays).
 ///
 /// On a radio error it logs, re-initialises the chip and resumes; the queue,
-/// dedup table and counters survive. Settings changed from the shell are
+/// dedup table and counters survive. Settings changed from the host are
 /// applied without a reboot.
 pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, seed: u32) -> ! {
     let mut node = Node::new(seed);

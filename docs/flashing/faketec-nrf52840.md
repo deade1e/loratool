@@ -8,7 +8,7 @@ a different app start address and this image won't boot.
    [Build firmware](https://github.com/deade1e/loratool/actions/workflows/build.yml) run:
    - `loratool-faketec-ht-ra62` (HT-RA62, the default)
    - `loratool-faketec-ra01sh` (Ai-Thinker RA-01SH)
-2. Enter the bootloader: type `dfu` in the USB shell, or double-tap RST to GND.
+2. Enter the bootloader: `tools/loratool.py PORT dfu`, or double-tap RST to GND.
    A `NICENANO` drive appears.
 3. Copy the `.uf2` to the drive. The board reboots into the new firmware.
 

@@ -1,6 +1,6 @@
 //! loratool, hardware-independent part: a LoRa tool that listens on a
-//! channel and logs every frame, sends status beacons, and can act as a
-//! blind repeater (`set repeat on`).
+//! channel and logs every frame, works as a KISS / RNode modem, sends status
+//! beacons, and can act as a blind repeater (`loratool.py set repeat on`).
 //!
 //! "Blind" repeating = it never parses payloads: it receives a LoRa frame,
 //! checks it hasn't seen it recently, waits a random moment, checks the
@@ -14,13 +14,12 @@
 //! - pass a random seed (hardware RNG),
 //! - implement [`Board`] (node id, battery, watchdog, low power, flash,
 //!   reboots),
-//! - feed its console's received bytes to [`shell::Shell`] and implement
-//!   [`shell::Console`] for the output,
+//! - feed its console's received bytes to [`host::Input`],
 //!
 //! then call [`run`], which owns the radio and the board from then on.
 //!
 //! Layout: `node` is the main loop; `repeater`, `beacon` and `battery` are
-//! the features it runs; `shell` and `settings` are the user interface.
+//! the features it runs; `host`, `rnode` and `settings` are the interface to the host.
 //!
 //! Embedded Rust primer for readers coming from std Rust:
 //! - `no_std`: no OS, no heap, no threads. Everything is statically sized
@@ -44,13 +43,12 @@ mod board;
 pub mod config;
 mod csma;
 mod dutycycle;
+pub mod host;
 mod node;
-pub mod presets;
 mod repeater;
 pub mod rnode;
 mod rom;
 pub mod settings;
-pub mod shell;
 pub mod text;
 
 pub use board::Board;

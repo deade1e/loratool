@@ -2,16 +2,20 @@
 
 The USB console has three states:
 
-1. **Shell**: text console (logs and commands).
+1. **Logs**: text logs out; input is ignored until a KISS frame arrives (there is no shell).
 2. **KISS**: entered on the first KISS frame (`0xC0`). Frames go on air exactly as the
    program sends them, no extra bytes (up to 255), and received frames reach it unchanged,
-   like any KISS modem. The radio uses the saved settings.
+   like any KISS modem, and only data frames are sent to the program (no RNode status
+   frames). The radio uses the saved settings. KISS SetHardware (`0x06`)
+   carries loratool's configuration commands (`tools/loratool.py`).
 3. **RNode**: entered when the program sends RNode's `DETECT` (Reticulum and `rnodeconf`
    always do). From then on every frame carries RNode's 1-byte header, and packets up to
-   508 bytes are split over two LoRa frames, like a real RNode. The program sets the radio.
+   508 bytes are split over two LoRa frames, like a real RNode. The program sets the radio,
+   and `0x06` is RNode's RADIO_STATE, not SetHardware.
 
 Once in RNode mode, frames keep the header until the program sends `LEAVE`, the port is
-closed (Faketec) or the board reboots. The next program then starts again in KISS mode.
+closed (Faketec) or the board reboots. The console then goes back to logs, and the next
+program starts again in KISS mode.
 
 ## "TNC mode"
 
@@ -31,3 +35,18 @@ program that connects later gets the saved settings and raw frames.
 - **RNode program (Reticulum) ↔ loratool or real RNode**: works (header on both sides).
 - **KISS program ↔ real RNode in TNC mode**: doesn't work. A real RNode always adds the
   header, also in TNC mode.
+
+## SetHardware commands
+
+Host → board `0x06 <op> [data]`, board → host `0x06 <op> <status> [data]`; status 0 = ok,
+1 = error with a UTF-8 reason. Only before DETECT.
+
+| op | command | data |
+|---|---|---|
+| `0x01` | INFO | → node id (u32 LE) + version (ASCII) |
+| `0x02` | GET | → settings (32 bytes, the flash layout of `settings.rs`) |
+| `0x03` | SET | ← settings (32 bytes): validated and applied, not saved |
+| `0x04` | SAVE | save the current settings (incomplete ones erase them) |
+| `0x05` | SEND | ← UTF-8 text: transmit a text message |
+| `0x06` | REBOOT | |
+| `0x07` | BOOTLOADER | |

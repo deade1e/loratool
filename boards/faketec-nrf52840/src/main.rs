@@ -99,7 +99,7 @@ async fn main(spawner: Spawner) {
     pac::POWER.resetreas().write_value(reset_reason);
     let reset_info = reset_info_at_boot(reset_reason.0);
 
-    // Radio settings saved with the shell's `save` command, else defaults.
+    // Radio settings saved with `loratool.py`, else defaults.
     let mut nvmc = embassy_nrf::nvmc::Nvmc::new(p.NVMC);
     let saved = load_settings(&mut nvmc);
     if let Some(s) = saved {
@@ -181,7 +181,7 @@ async fn main(spawner: Spawner) {
         Some(s) => info!("settings (from flash): {}", s),
         None => info!("settings: none saved, radio stays OFF until configured"),
     }
-    info!("type 'help' + Enter for commands");
+    info!("configure with tools/loratool.py");
 
     // Reset the chip, start the TCXO, calibrate, set the sync word.
     let mut lora = match LoRa::with_syncword(Sx126x::new(spi, iv, radio_cfg), settings::get().sync_word, Delay).await {

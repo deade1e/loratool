@@ -204,7 +204,7 @@ use loratool_core::settings::Settings;
 /// the file contains, so saved settings survive firmware updates.
 const SETTINGS_ADDR: u32 = 0xF3000;
 
-/// Settings saved with the `save` shell command, or `None` (erased page,
+/// Settings saved with `loratool.py`, or `None` (erased page,
 /// leftovers from another firmware, invalid values) -> use the defaults.
 pub fn load_settings(nvmc: &mut Nvmc<'static>) -> Option<Settings> {
     let mut b = [0u8; Settings::STORED_LEN];

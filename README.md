@@ -7,7 +7,7 @@ and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
   use it as their radio, interoperating with real RNodes (see [RNode mode](#rnode-mode-reticulum)).
 - **Listener**: logs every frame on a LoRa channel as a machine-readable line, and sends text.
 - **Status beacons**: battery, temperature, uptime and counters, to monitor nodes you can't reach.
-- **Blind repeater** (optional, `set repeat on`): forwards any LoRa protocol on the channel
+- **Blind repeater** (optional, `loratool.py PORT set repeat on`): forwards any LoRa protocol on the channel
   unchanged; tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
   RNode / Reticulum.
 
@@ -32,7 +32,7 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
 ```
 
 - The board switches to RNode mode by itself on the first KISS frame from the host; the
-  console then carries only binary KISS frames (logs and shell are off). It returns to
+  console then carries only binary KISS frames (logs are off). It returns to
   normal on the host's `LEAVE`, when the port is closed (Faketec) or on reboot.
 - While in RNode mode the host owns the radio settings (never saved), and repeating and
   beacons pause. With an RNode host (one that sends DETECT, like Reticulum), packets up to
@@ -46,7 +46,7 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   Promiscuous mode (`CMD_PROMISC`) passes raw LoRa frames both ways, like an RNode.
   Statistics like an RNode: airtime, channel load, RSSI, noise floor (every second),
   radio timing, battery and temperature, packet counters.
-  With `set access csma` (set before entering RNode mode) the board also transmits like an
+  With `access csma` (set before entering RNode mode) the board also transmits like an
   RNode and reports its contention window (`CMD_STAT_CSMA`).
 - Reported as firmware 1.86 on nRF52 / ESP32. KISS mode starts with the saved radio settings and the radio on, so plain KISS programs
   work without configuring anything (like RNode's TNC mode). Radio commands from the host
@@ -54,7 +54,7 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   bytes are plain KISS parameters (TXDELAY, SLOTTIME...) and are ignored. A host's
   `CONF_SAVE` saves its radio settings as the board's. Implicit-header mode (`CMD_IMPLICIT`, fixed frame length) is supported. `rnodeconf -i` / `-c` show the device (as an unsigned homebrew RNode, serial = node id, with
   the saved radio settings as its TNC config) and `rnodeconf -T` saves radio settings; `-N`
-  erases them (like `clear` + `save`). Not supported: Bluetooth, display, `rnodeconf` signing and firmware updates.
+  erases them (like `loratool.py clear`). Not supported: Bluetooth, display, `rnodeconf` signing and firmware updates.
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
   3/3 replies over LoRa.
 
@@ -95,20 +95,20 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Receivers log it as a `FRAME` line; decoding it is the client's job. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
-| **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`set access csma`). |
+| **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
 | **USB logging** | Every RX/TX/drop with length, RSSI, SNR and hash, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All radio logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
 
 ## Radio settings
 
-**Repeating is a setting, off by default**: `set repeat on` (and `save`) turns a board into
+**Repeating is a setting, off by default**: `loratool.py PORT set repeat on` turns a board into
 the repeater described above. With it off, the board listens, logs every frame and decodes
 beacons, but only transmits its own status beacon (if `beacon` is on).
 
 **There are no built-in network settings.** A fresh board keeps its radio off until you
-pick a network from the USB shell (`preset <name>`, or `set` freq, bw, sf and cr) and
-`save` it (see [Configuration](#configuration)). These are the settings it was tested with:
+pick a network with `tools/loratool.py` (`preset <name>`, or `set` freq, bw, sf and cr;
+see [Configuration](#configuration)). These are the settings it was tested with:
 
 | Setting | Value |
 |---|---|
@@ -145,7 +145,7 @@ DIO1 P0.10, RXEN P0.17, DIO2 as RF switch, battery on P0.31 through a 2× 1 MΩ 
 ESP32-S3 + SX1262 (1.8 V TCXO). Pins from the Meshtastic/MeshCore `heltec_v3` variants:
 SCK 9, MOSI 10, MISO 11, NSS 8, RESET 12, BUSY 13, DIO1 14, DIO2 as RF switch. Battery on
 GPIO1 (divider switched by GPIO37, polarity auto-detected for V3.0/3.1 vs V3.2).
-The console (logs + shell) is UART0 through the CP2102 on the USB-C port:
+The console (logs + KISS) is UART0 through the CP2102 on the USB-C port:
 `/dev/ttyUSB0`, 115200 baud. Settings are stored at 0x9000 (the `nvs` partition).
 
 Note: like most ESP32 boards, opening the serial port can reset it (the CP2102's DTR/RTS
@@ -160,21 +160,22 @@ loratool-core/              portable no_std library
   src/beacon.rs             status beacon format and schedule
   src/battery.rs            low-battery cutoff decisions
   src/board.rs              `Board` trait a board crate implements
-  src/shell.rs              command shell: line editing, commands, `Console` trait
+  src/host.rs               console input: KISS frames from the host, requests to the node
+  src/rnode.rs              KISS / RNode modem, loratool's SetHardware commands
   src/settings.rs           runtime radio settings, flash format
-  src/presets.rs            MeshCore / Meshtastic presets
   src/config.rs             compile-time constants
 boards/faketec-nrf52840/    firmware for the Faketec
   src/main.rs               clocks, pins, SPI, watchdog, startup
   src/board.rs              module options, battery ADC, temperature, low power
-  src/usblog.rs             USB serial: log backend + command shell
+  src/usblog.rs             USB serial: log backend + KISS input
   memory.x                  flash layout for the UF2 bootloader (app at 0x26000)
   tools/uf2conv.py          Microsoft's UF2 converter
 boards/heltec-v3/           firmware for the Heltec V3 (ESP32-S3)
   src/main.rs               clocks/runtime (esp-rtos), pins, SPI, watchdog, startup
   src/board.rs              battery ADC, temperature, flash settings, reset reason
-  src/console.rs            UART console: log backend + shell
+  src/console.rs            UART console: log backend + KISS input
   fhs.nix / shell.nix       FHS environment for the Xtensa Rust toolchain on NixOS
+tools/loratool.py           host tool: configure a board over its serial port
 ```
 
 ## Building
@@ -211,7 +212,7 @@ espflash flash --port /dev/ttyUSB0 target/xtensa-esp32s3-none-elf/release/heltec
 
 `espflash` writes the ESP-IDF second-stage bootloader, the partition table and the app;
 saved settings (0x9000) are kept. The chip's ROM bootloader can't be overwritten, so the
-board can always be reflashed. The `dfu` shell command just reboots on this board:
+board can always be reflashed. `loratool.py dfu` just reboots on this board:
 `espflash` enters the ROM download mode by itself.
 
 ## Flashing (UF2 bootloader, no debug probe)
@@ -227,7 +228,7 @@ different version means a different start address.
    llvm-objcopy -O binary target/thumbv7em-none-eabihf/release/faketec-nrf52840 target/repeater.bin
    python3 tools/uf2conv.py -c -b 0x26000 -f 0xADA52840 -o target/repeater.uf2 target/repeater.bin
    ```
-2. Type `dfu` in the USB shell, or **double-tap** RST to GND. A `NICENANO` drive appears.
+2. Run `tools/loratool.py PORT dfu`, or **double-tap** RST to GND. A `NICENANO` drive appears.
 3. Copy `target/repeater.uf2` to the drive. The board reboots into the new firmware.
 
 This only writes the application area: the bootloader and SoftDevice are untouched.
@@ -235,41 +236,48 @@ The watchdog may keep running in the bootloader, so copy the file within 5 minut
 
 ## Configuration
 
-Open the USB serial port and type `help`. On a fresh board the radio stays off until
-frequency, bandwidth, SF and coding rate are all set; a `preset` sets them in one go.
-Changes apply immediately (the radio is re-configured without a reboot) and are kept
-across reboots and firmware updates once you `save` them.
+Settings are changed with [`tools/loratool.py`](tools/loratool.py) (Python 3 + pyserial),
+which talks KISS to the board (loratool's commands travel in KISS SetHardware frames, see
+[`docs/kiss-and-rnode.md`](docs/kiss-and-rnode.md)). There is no text shell on the board.
+On a fresh board the radio stays off until frequency, bandwidth, SF and coding rate are all
+set; a `preset` sets them in one go. Changes apply immediately (no reboot) and are saved,
+so they survive reboots and firmware updates; `--no-save` (before the command) only applies them.
 
 ```
-> show
-freq=869.618 MHz bw=62.50 kHz sf=8 cr=4/5 sync=0x12 txpre=32 rxpre=32 power=22 dBm beacon=1800s
-> set rxpre 18
-ok (applied, not saved): ... rxpre=18 ...
-> save
-saved to flash
+$ tools/loratool.py /dev/ttyACM0 show
+freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 txpre=16 rxpre=16 power=22 dBm ...
+$ tools/loratool.py /dev/ttyACM0 set rxpre 18 repeat on
+saved: ... rxpre=18 ... repeat=on ...
 ```
 
 | Command | |
 |---|---|
+| `info` | node id and firmware version |
 | `show` | current settings |
-| `set freq <MHz\|Hz>` | e.g. `set freq 869.618` |
-| `set bw <kHz>` | 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 |
-| `set sf <7..12>` / `set cr <5..8>` | spreading factor / coding rate 4/5..4/8 |
-| `set sync <byte>` | legacy sync word, e.g. `0x12` |
-| `set txpre <n>` / `set rxpre <n>` | preamble symbols |
-| `set power <dBm>` | -9..22 |
-| `set beacon <s>` | seconds between status beacons, `0` = off |
-| `set repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
-| `set duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
-| `set presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
-| `set access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
+| `set <key> <value> ...` | one or more settings, see the keys below (`set --help`) |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
-| `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` (not saved) |
-| `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to ~90 characters from the shell); receivers log it as a `FRAME` line, a client shows the text |
-| `clear` | unset everything, radio off (`save` then erases the stored settings) |
-| `save` | store in flash (page `0xF3000`, just below the bootloader) |
+| `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` |
+| `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to 248 bytes); receivers log it as a `FRAME` line, a client shows the text |
+| `clear` | unset everything, radio off (and erase the stored settings) |
+| `save` | store the current settings in flash (page `0xF3000` on the Faketec) |
 | `reboot` | restart |
-| `dfu` | restart into the UF2 bootloader, no double-tap needed |
+| `dfu` | restart into the UF2 bootloader, no double-tap needed (Faketec) |
+
+| Key | |
+|---|---|
+| `freq <MHz\|Hz>` | e.g. `freq 869.618` |
+| `bw <kHz>` | 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 |
+| `sf <7..12>` / `cr <5..8>` | spreading factor / coding rate 4/5..4/8 |
+| `sync <byte>` | legacy sync word, e.g. `0x12` |
+| `txpre <n>` / `rxpre <n>` | preamble symbols |
+| `power <dBm>` | -9..22 |
+| `beacon <s\|off>` | seconds between status beacons |
+| `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
+| `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
+| `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
+| `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
+
+Opening the Heltec V3's port resets it (CP2102 auto-reset); the tool waits for it to boot.
 
 ## Logs
 
@@ -335,7 +343,7 @@ Create `boards/<name>/` with that chip's HAL, then:
 3. Implement `loratool_core::Board`: node id, firmware version, battery, save settings,
    reboot, bootloader, and optionally temperature, reset info, watchdog and low power.
 4. For the console (USB serial, UART...): feed received bytes to
-   `loratool_core::shell::Shell::feed` and implement `shell::Console` (one `write` method).
+   `loratool_core::host::Input::feed`.
 5. Load saved settings (`settings::init`) and call `loratool_core::run(&mut lora, &mut board, seed)`.
 
 ## License

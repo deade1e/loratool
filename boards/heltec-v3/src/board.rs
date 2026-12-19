@@ -126,7 +126,7 @@ impl loratool_core::Board for Heltec {
     }
 }
 
-/// Settings saved with the shell's `save`, or `None` -> unconfigured.
+/// Settings saved with `loratool.py`, or `None` -> unconfigured.
 pub fn load_settings(flash: &mut FlashStorage<'static>) -> Option<Settings> {
     let mut b = [0u8; Settings::STORED_LEN];
     flash.read(SETTINGS_ADDR, &mut b).ok()?;

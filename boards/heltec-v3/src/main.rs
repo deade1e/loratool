@@ -117,7 +117,7 @@ async fn main(spawner: Spawner) {
         Some(s) => info!("settings (from flash): {}", s),
         None => info!("settings: none saved, radio stays OFF until configured"),
     }
-    info!("type 'help' + Enter for commands");
+    info!("configure with tools/loratool.py");
 
     // SX1262 control pins. NSS and RESET idle high (active low); DIO1 is the
     // interrupt line, pulled down until the chip drives it.

@@ -3,16 +3,20 @@
 //! radio. Protocol details: `docs/rnode-protocol-notes.md`, taken from the
 //! official RNode firmware and Reticulum's `RNodeInterface`.
 //!
-//! Entering and leaving: the console switches to this mode by itself when
-//! the first KISS frame byte (`0xC0`) arrives, which never occurs when typing
-//! shell commands. In this mode the console carries only binary KISS frames:
-//! logs are muted and the text shell is off. It ends with the host's `LEAVE`
-//! command, when the host closes the port (boards that can tell), or a reboot.
+//! Entering and leaving: the console switches to KISS by itself when the
+//! first KISS frame byte (`0xC0`) arrives; it then carries only binary KISS
+//! frames and logs are muted. It ends with the host's `LEAVE` command, when
+//! the host closes the port (boards that can tell), or a reboot.
 //!
-//! While active, the host owns the radio settings (they're never saved), and
-//! the node stops repeating and beaconing: received frames go to the host,
-//! frames from the host go on air. Packets up to 508 bytes are split over two
-//! LoRa frames exactly like a real RNode, so both interoperate.
+//! While active, the node stops repeating and beaconing: received frames go
+//! to the host, frames from the host go on air. Plain KISS programs get raw
+//! frames; after RNode's DETECT the host owns the radio settings (never
+//! saved) and packets up to 508 bytes are split over two LoRa frames exactly
+//! like a real RNode, so both interoperate. See `docs/kiss-and-rnode.md`.
+//!
+//! Configuration: before DETECT, KISS SetHardware (`0x06`) carries
+//! loratool's own commands (`HW_*`), used by `tools/loratool.py`. After
+//! DETECT, `0x06` is RNode's RADIO_STATE.
 
 use crate::rom::{ROM_LEN, Rom, TncConfig};
 use crate::settings::{self, Settings};
@@ -156,20 +160,10 @@ fn enter() {
             return false;
         }
         s.active = true;
-        // Start with the shell's radio settings and the radio on (if they
+        // Start with the saved radio settings and the radio on (if they
         // are complete), so plain KISS programs work as is; an RNode host
-        // sets its own after DETECT. RNode framing: sync word 0x12, RNode
-        // preamble, no repeating or beacons (see `normalize`).
-        s.settings = Settings {
-            frequency_hz: base.frequency_hz,
-            bandwidth_hz: base.bandwidth_hz,
-            sf: base.sf,
-            cr: base.cr,
-            tx_power_dbm: base.tx_power_dbm,
-            duty_percent: base.duty_percent,
-            csma: base.csma,
-            ..Settings::UNCONFIGURED
-        };
+        // sets its own after DETECT.
+        s.settings = from_base(&base);
         s.radio_on = s.settings.is_complete();
         s.detected = false;
         normalize(&mut *s);
@@ -180,6 +174,21 @@ fn enter() {
     });
     if entered {
         settings::CHANGED.signal(());
+    }
+}
+
+/// The board's settings as KISS mode uses them. RNode framing: sync word
+/// 0x12, RNode preamble, no repeating or beacons (see `normalize`).
+fn from_base(base: &Settings) -> Settings {
+    Settings {
+        frequency_hz: base.frequency_hz,
+        bandwidth_hz: base.bandwidth_hz,
+        sf: base.sf,
+        cr: base.cr,
+        tx_power_dbm: base.tx_power_dbm,
+        duty_percent: base.duty_percent,
+        csma: base.csma,
+        ..Settings::UNCONFIGURED
     }
 }
 
@@ -258,8 +267,14 @@ async fn send(cmd: u8, payload: &[u8]) {
 }
 
 /// Same, but never waits: used from the radio loop for received packets
-/// (dropped whole if the host isn't reading).
+/// and RNode status frames (dropped whole if the host isn't reading).
+/// Plain KISS programs (no DETECT) get data frames only: RNode's status
+/// and flow-control frames would look like other KISS ports or commands
+/// to them (Linux mkiss even reads 0x2X as FlexNet CRC frames).
 fn try_send(cmd: u8, payload: &[u8]) {
+    if cmd != CMD_DATA && !STATE.lock(|s| s.borrow().detected) {
+        return;
+    }
     let buf = encode(cmd, payload);
     // `try_write_all`, not `try_write`: the latter stops at the ring buffer's
     // wrap-around point, which silently cut frames short.
@@ -276,8 +291,13 @@ pub(crate) enum HostAction {
     /// Transmit this packet.
     Data(heapless::Vec<u8, MTU>),
     Reboot,
+    Bootloader,
     /// Apply and save these settings (CONF_SAVE, CONF_DELETE).
     Save(Settings),
+    /// SetHardware SAVE: save `settings::get()`, then [`hw_reply`].
+    HwSave,
+    /// SetHardware SEND: queue a text message, then [`hw_reply`].
+    HwSend(crate::host::Text),
 }
 
 /// KISS frame decoder for the console's input. One per console.
@@ -402,9 +422,12 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
             STATE.lock(|s| s.borrow_mut().detected = true);
             send(CMD_DETECT, &[DETECT_RESP]).await
         }
+        // Plain KISS (no DETECT): 0x06 is KISS SetHardware, loratool's
+        // configuration commands.
+        CMD_RADIO_STATE if !STATE.lock(|s| s.borrow().detected) => return hw(p).await,
         // Plain KISS program (no DETECT): these bytes are its KISS
         // parameters, not radio settings. Ignored, no reply (like a TNC).
-        CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_RADIO_STATE | CMD_IMPLICIT
+        CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_IMPLICIT
             if !STATE.lock(|s| s.borrow().detected) => {}
         CMD_FW_VERSION => send(CMD_FW_VERSION, &FW_VERSION).await,
         CMD_PLATFORM | CMD_MCU => {
@@ -507,10 +530,10 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
             let image: [u8; ROM_LEN] = (&rom).into();
             send(CMD_ROM_READ, &image).await
         }
-        // `rnodeconf -N`: like the shell's `clear` + `save`: stored settings
+        // `rnodeconf -N`: like `loratool.py clear` (+ save): stored settings
         // erased, radio off once RNode mode ends.
         CMD_CONF_DELETE => return HostAction::Save(Settings::UNCONFIGURED),
-        // The current radio settings become the shell's saved ones, used
+        // The current radio settings become the board's saved ones, used
         // whenever KISS mode starts (only with the radio on, like RNode).
         CMD_CONF_SAVE => {
             let st = STATE.lock(|s| *s.borrow());
@@ -547,6 +570,90 @@ pub(crate) fn queue_full() {
 /// Columba over USB) send one packet and wait for this; others ignore it.
 pub(crate) fn tx_ready() {
     try_send(CMD_READY, &[0x01]);
+}
+
+// ---- KISS SetHardware: loratool's configuration (plain KISS only) ----
+//
+// Host -> board: `0x06 <op> [data]`. Board -> host: `0x06 <op> <status>
+// [data]`, status 0 = ok (data as below), 1 = error (data = UTF-8 reason).
+// Settings travel in the flash layout (`Settings::to_bytes`, 32 bytes); the
+// host reads them, changes fields and writes them back.
+
+/// -> node id (u32 LE) + loratool version (ASCII, e.g. "0.4.0").
+const HW_INFO: u8 = 0x01;
+/// -> current settings (32 bytes).
+const HW_GET: u8 = 0x02;
+/// <- settings (32 bytes): validated and applied, not saved.
+const HW_SET: u8 = 0x03;
+/// Save the current settings in flash (incomplete settings erase them).
+pub(crate) const HW_SAVE: u8 = 0x04;
+/// <- UTF-8 text: transmit a text message (`text.rs`).
+pub(crate) const HW_SEND: u8 = 0x05;
+const HW_REBOOT: u8 = 0x06;
+const HW_BOOTLOADER: u8 = 0x07;
+
+async fn hw(p: &[u8]) -> HostAction {
+    let Some((&op, data)) = p.split_first() else {
+        return HostAction::None;
+    };
+    match op {
+        HW_INFO => {
+            let mut out: heapless::Vec<u8, 32> = heapless::Vec::new();
+            let _ = out.extend_from_slice(&[op, 0]);
+            let _ = out.extend_from_slice(&SERIAL.load(Ordering::Relaxed).to_le_bytes());
+            let _ = out.extend_from_slice(crate::VERSION.as_bytes());
+            send(CMD_RADIO_STATE, &out).await;
+        }
+        HW_GET => {
+            let mut out = [0u8; 2 + Settings::STORED_LEN];
+            out[0] = op;
+            out[2..].copy_from_slice(&settings::get().to_bytes());
+            send(CMD_RADIO_STATE, &out).await;
+        }
+        HW_SET => {
+            let r = Settings::decode(data).and_then(|s| {
+                settings::set(s)?;
+                // KISS mode runs on its own copy: follow the new settings.
+                update(|st| {
+                    st.settings = from_base(&s);
+                    st.radio_on = st.settings.is_complete();
+                });
+                Ok(())
+            });
+            hw_reply(op, r).await;
+        }
+        HW_SAVE => return HostAction::HwSave,
+        HW_SEND => match core::str::from_utf8(data).ok().and_then(|t| crate::host::Text::try_from(t).ok()) {
+            Some(t) if !t.is_empty() => return HostAction::HwSend(t),
+            _ => hw_reply(op, Err("text empty, too long or not UTF-8")).await,
+        },
+        HW_REBOOT => {
+            hw_reply(op, Ok(())).await;
+            return HostAction::Reboot;
+        }
+        HW_BOOTLOADER => {
+            hw_reply(op, Ok(())).await;
+            return HostAction::Bootloader;
+        }
+        _ => hw_reply(op, Err("unknown command")).await,
+    }
+    HostAction::None
+}
+
+/// Status reply to a SetHardware command.
+pub(crate) async fn hw_reply(op: u8, r: Result<(), &'static str>) {
+    let mut out: heapless::Vec<u8, 96> = heapless::Vec::new();
+    let _ = out.push(op);
+    match r {
+        Ok(()) => {
+            let _ = out.push(0);
+        }
+        Err(e) => {
+            let _ = out.push(1);
+            let _ = out.extend_from_slice(&e.as_bytes()[..e.len().min(94)]);
+        }
+    }
+    send(CMD_RADIO_STATE, &out).await;
 }
 
 // ---- Over the air ----

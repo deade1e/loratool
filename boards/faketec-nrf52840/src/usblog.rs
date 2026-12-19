@@ -1,5 +1,5 @@
-//! USB serial (CDC-ACM, shows up as /dev/ttyACM* on Linux): logs out, command
-//! shell in.
+//! USB serial (CDC-ACM, shows up as /dev/ttyACM* on Linux): logs out, KISS
+//! in (configuration with tools/loratool.py, KISS / RNode modem).
 //!
 //! Logs: this module is the backend for the standard `log` crate facade, so
 //! `log::info!()` etc. work from any crate (including `loratool-core`). A call
@@ -8,9 +8,7 @@
 //! to the host. If nobody is reading, the pipe fills and new lines are
 //! dropped, so the radio loop is never slowed down by logging.
 //!
-//! Shell: received bytes are passed to `loratool_core::shell::Shell`, which
-//! does the line editing and runs commands; this module only provides its
-//! output (`shell::Console`).
+//! Input: received bytes are passed to `loratool_core::host::Input`.
 
 use core::fmt::Write as _;
 use embassy_futures::join::join3;
@@ -23,7 +21,7 @@ use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
 use loratool_core::rnode;
-use loratool_core::shell::{self, Shell};
+use loratool_core::host::Input;
 use static_cell::StaticCell;
 
 // `CriticalSectionRawMutex` = safe to touch from any task or interrupt
@@ -77,18 +75,6 @@ pub fn init() {
     }
 }
 
-/// Shell output goes to the USB serial port. Hardware actions (save,
-/// reboot, bootloader) are done by the node through `Board` (board.rs).
-struct UsbConsole;
-
-impl shell::Console for UsbConsole {
-    /// Waits for room in the pipe: the user is at the terminal, so it's
-    /// being read (unlike logs, which are dropped when the pipe is full).
-    async fn write(&mut self, text: &str) {
-        LOG_PIPE.write_all(text.as_bytes()).await;
-    }
-}
-
 type UsbDriver = Driver<'static, HardwareVbusDetect>;
 
 #[embassy_executor::task]
@@ -125,20 +111,20 @@ pub async fn usb_task(driver: UsbDriver) {
     let class = CdcAcmClass::new(&mut builder, STATE.init(State::new()), 64);
     let mut usb = builder.build();
 
-    // Sender (device -> host) carries logs and shell output; receiver
-    // (host -> device) carries typed commands; `ctrl` reports DTR (port open).
+    // Sender (device -> host) carries logs and KISS frames; receiver
+    // (host -> device) carries KISS frames; `ctrl` reports DTR (port open).
     let (mut tx, mut rx, ctrl) = class.split_with_control();
 
-    // Copy log/shell bytes to the host, max 64 bytes per USB packet.
+    // Copy log / KISS bytes to the host, max 64 bytes per USB packet.
     let out_fut = async {
         let mut buf = [0u8; 64];
         let mut kiss = [0u8; 64];
         loop {
             tx.wait_connection().await;
-            // Text (logs, shell) waits until a program opens the port (DTR),
+            // Text logs wait until a program opens the port (DTR),
             // then a bit more: a Linux tty starts in "echo" mode until the
             // program switches it to raw, and anything we sent meanwhile would
-            // be echoed back to us as if typed, garbling the first command.
+            // be echoed back to us as input.
             // Meanwhile logs queue up in the pipe (and drop when full).
             // RNode frames go out regardless, for hosts that talk to the port
             // without raising DTR (an RNode host uses the port in raw mode, so
@@ -178,15 +164,14 @@ pub async fn usb_task(driver: UsbDriver) {
         }
     };
 
-    // Typed bytes go straight to the core shell, which does the rest.
+    // Received bytes go straight to the core, which does the rest.
     let in_fut = async {
         let mut pkt = [0u8; 64];
-        let mut sh = Shell::new();
-        let mut console = UsbConsole;
+        let mut input = Input::new();
         loop {
             rx.wait_connection().await;
             while let Ok(n) = rx.read_packet(&mut pkt).await {
-                sh.feed(&pkt[..n], &mut console).await;
+                input.feed(&pkt[..n]).await;
             }
         }
     };

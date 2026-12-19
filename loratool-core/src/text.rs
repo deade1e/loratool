@@ -1,4 +1,4 @@
-//! Plain text messages: the `send` shell command.
+//! Plain text messages: `loratool.py send`.
 //!
 //! Frame: magic `b"LRT"` (LoRa Text), sender node id (4 bytes, little
 //! endian), then the message as UTF-8. Receivers log it as a normal `FRAME`

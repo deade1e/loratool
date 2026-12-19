@@ -1,7 +1,7 @@
 //! Radio and repeater settings shared by every board.
 //! Board-specific settings (pins, TCXO, ...) live in each board crate.
 //!
-//! Radio settings are chosen at runtime from the USB shell and saved in flash
+//! Radio settings are chosen at runtime with tools/loratool.py and saved in flash
 //! (see `settings.rs`); the `DEFAULT_*` values here only fill in parameters
 //! that don't identify a network. Everything else is compile-time.
 //!
@@ -17,7 +17,7 @@
 //
 // There are deliberately no defaults for frequency, bandwidth, spreading
 // factor or coding rate: they depend on which network the node joins, so a
-// fresh board stays silent until they're chosen from the shell
+// fresh board stays silent until they're chosen with tools/loratool.py
 // (`preset <name>` or `set ...`, then `save`; see settings.rs).
 //
 // What they mean:
