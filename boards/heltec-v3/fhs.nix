@@ -5,7 +5,7 @@
 #   nix-shell                             # interactive shell (shell.nix)
 #   $(nix-build fhs.nix --no-out-link)/bin/esp-rust -c '<command>'   # one command
 #
-# Inside, once:   espup install --targets esp32s3 --std false
+# Inside, once:   espup install --targets esp32s3
 # Then:           . ~/export-esp.sh && cargo build --release
 { pkgs ? import <nixpkgs> {} }:
 pkgs.buildFHSEnv {
