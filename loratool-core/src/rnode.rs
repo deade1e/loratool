@@ -199,11 +199,13 @@ pub(crate) fn radio_settings() -> Option<Settings> {
     })
 }
 
-/// Promiscuous mode on (see `State::promisc`)? Only in RNode mode.
-pub(crate) fn promiscuous() -> bool {
+/// Raw frames, no RNode header or splitting? In promiscuous mode (see
+/// `State::promisc`), and for plain KISS programs (no DETECT), which expect
+/// their bytes on air unchanged, like any KISS modem. Only in RNode mode.
+pub(crate) fn raw() -> bool {
     STATE.lock(|s| {
         let s = s.borrow();
-        s.active && s.promisc
+        s.active && (s.promisc || !s.detected)
     })
 }
 

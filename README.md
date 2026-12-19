@@ -35,8 +35,12 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   console then carries only binary KISS frames (logs and shell are off). It returns to
   normal on the host's `LEAVE`, when the port is closed (Faketec) or on reboot.
 - While in RNode mode the host owns the radio settings (never saved), and repeating and
-  beacons pause. Packets up to 508 bytes are split over two LoRa frames exactly like a
-  real RNode, so loratool boards and RNodes interoperate. The duty-cycle limit still
+  beacons pause. With an RNode host (one that sends DETECT, like Reticulum), packets up to
+  508 bytes get RNode's 1-byte header and are split over two LoRa frames exactly like a
+  real RNode, so loratool boards and RNodes interoperate. Plain KISS programs (no DETECT)
+  get raw frames instead, like any KISS modem: their bytes go on air unchanged (up to 255),
+  and received frames reach them unchanged. So they talk to other KISS LoRa modems, but
+  not to a real RNode in TNC mode, which always adds the header. The duty-cycle limit still
   applies. The host's `airtime_limit_short` / `airtime_limit_long` work like on an RNode
   (~15 s and 1 h windows): frames wait, not dropped, while over the limit.
   Promiscuous mode (`CMD_PROMISC`) passes raw LoRa frames both ways, like an RNode.
@@ -54,6 +58,7 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
   3/3 replies over LoRa.
 
+KISS vs RNode framing and "TNC mode": [`docs/kiss-and-rnode.md`](docs/kiss-and-rnode.md).
 Protocol notes: [`docs/rnode-protocol-notes.md`](docs/rnode-protocol-notes.md).
 
 ## Repeat mode

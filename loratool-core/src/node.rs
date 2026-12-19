@@ -158,9 +158,9 @@ impl Node {
         self.rx_air.record(Instant::now(), air_ms);
         if rnode::active() {
             rnode::count_rx();
-            // Modem mode: whole packets to the host, nothing else.
-            // Promiscuous: every frame as received.
-            if rnode::promiscuous() {
+            // RNode host: whole packets to the host, nothing else.
+            // Promiscuous or plain KISS: every frame as received.
+            if rnode::raw() {
                 rnode::deliver(buf, rssi_q, snr_q);
             } else if let Some(packet) = self.rnode_rx.push(buf) {
                 rnode::deliver(&packet, rssi_q, snr_q);
@@ -307,7 +307,7 @@ fn serve<B: Board>(req: Request, board: &mut B, node: Option<&mut Node>) {
         // none, so a half never goes out alone). Dropped while the radio is off.
         Request::HostData(p) => {
             if let Some(n) = node {
-                let fr = rnode::frames(&p, n.rng.next() as u8, rnode::promiscuous());
+                let fr = rnode::frames(&p, n.rng.next() as u8, rnode::raw());
                 if QUEUE_LEN - n.queue.len() < fr.len() {
                     rnode::queue_full();
                     return;
