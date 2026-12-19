@@ -519,7 +519,6 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
 ) -> Result<(), RadioError> {
     // Snapshot of the settings for this session; a change ends it.
     let Some(s) = effective() else { return Ok(()) };
-    info!("radio ON: {}", s);
     lora.set_lora_sync_word(s.sync_word_sx126x()).await?;
     // "Modulation params" = how bits become chirps (SF, BW, CR, frequency).
     // "Packet params" = frame layout (preamble, header mode, CRC, IQ).
@@ -720,14 +719,6 @@ async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(
     loop {
         if effective().is_some() {
             return;
-        }
-        let s = settings::get();
-        // In RNode mode the host turns the radio on; the console is binary.
-        if !rnode::active() {
-            warn!(
-            "radio OFF, not configured (missing: {}). Pick a network with tools/loratool.py: 'preset <name>' or 'set ...'",
-                s.missing()
-            );
         }
         board.feed_watchdog();
         let wait = Timer::after_secs(WATCHDOG_FEED_S);

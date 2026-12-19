@@ -110,25 +110,6 @@ impl Settings {
         self.frequency_hz != 0 && self.bandwidth_hz != 0 && self.sf != 0 && self.cr != 0
     }
 
-    /// Names of the network parameters still unset, e.g. "freq bw".
-    pub fn missing(&self) -> heapless::String<16> {
-        let mut m = heapless::String::new();
-        for (unset, name) in [
-            (self.frequency_hz == 0, "freq "),
-            (self.bandwidth_hz == 0, "bw "),
-            (self.sf == 0, "sf "),
-            (self.cr == 0, "cr "),
-        ] {
-            if unset {
-                let _ = m.push_str(name);
-            }
-        }
-        if m.ends_with(' ') {
-            m.pop();
-        }
-        m
-    }
-
     // ---- lora-phy types (only meaningful when complete) ----
 
     pub fn bandwidth(&self) -> Bandwidth {
@@ -379,11 +360,9 @@ mod tests {
         let s = Settings::UNCONFIGURED;
         assert_eq!(s.validate(), Ok(()));
         assert!(!s.is_complete());
-        assert_eq!(s.missing().as_str(), "freq bw sf cr");
         let p = Settings { sf: 8, cr: 5, ..s };
-        assert_eq!(p.missing().as_str(), "freq bw");
+        assert!(!p.is_complete());
         assert!(EU_NARROW.is_complete());
-        assert_eq!(EU_NARROW.missing().as_str(), "");
     }
 
     #[test]
