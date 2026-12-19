@@ -43,7 +43,6 @@ const AIRTIME_RECHECK_MS: u64 = 500;
 /// bytes, so a fixed array avoids any allocation.
 struct Frame {
     len: u8,
-    hash: u32,
     data: [u8; 255],
 }
 
@@ -74,7 +73,6 @@ struct Node {
     /// Frames to transmit: forwarded ones and our beacons.
     queue: Deque<Frame, QUEUE_LEN>,
     rng: Prng,
-    tx_count: u32,
     /// Counters reported in status beacons.
     stats: Stats,
     /// Radio errors that forced a re-init since boot (reported by INFO).
@@ -117,7 +115,6 @@ impl Node {
         Self {
             queue: Deque::new(),
             rng: Prng(seed | 1), // xorshift must never be seeded with 0
-            tx_count: 0,
             stats: Stats {
                 rx_ok: 0,
                 tx: 0,
@@ -181,7 +178,7 @@ impl Node {
             Verdict::Heard => {}
             Verdict::QueueFull => self.stats.queue_full += 1,
             Verdict::Forward => {
-                let mut f = Frame { len: buf.len() as u8, hash: h, data: [0; 255] };
+                let mut f = Frame { len: buf.len() as u8, data: [0; 255] };
                 f.data[..buf.len()].copy_from_slice(buf);
                 let _ = self.queue.push_back(f);
             }
@@ -217,7 +214,7 @@ impl Node {
         }
         let bytes = st.encode();
         let h = hash(&bytes);
-        let mut f = Frame { len: beacon::LEN as u8, hash: h, data: [0; 255] };
+        let mut f = Frame { len: beacon::LEN as u8, data: [0; 255] };
         f.data[..beacon::LEN].copy_from_slice(&bytes);
         let _ = self.queue.push_back(f);
         self.repeater.remember(h, now);
@@ -236,7 +233,7 @@ impl Node {
         }
         let (bytes, len) = text::encode(board.node_id(), msg).ok_or("message empty or too long")?;
         let h = hash(&bytes[..len]);
-        let _ = self.queue.push_back(Frame { len: len as u8, hash: h, data: bytes });
+        let _ = self.queue.push_back(Frame { len: len as u8, data: bytes });
         self.repeater.remember(h, Instant::now());
         Ok(())
     }
@@ -296,7 +293,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
                 for f in fr {
                     let mut data = [0u8; 255];
                     data[..f.len()].copy_from_slice(&f);
-                    let _ = n.queue.push_back(Frame { len: f.len() as u8, hash: hash(&f), data });
+                    let _ = n.queue.push_back(Frame { len: f.len() as u8, data });
                 }
             }
         }
@@ -517,7 +514,6 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             lora.clear_irq_status().await?;
             if lora.cad(&mdl).await? {
                 node.stats.cad_busy += 1;
-                info!("CAD busy, backing off (q={})", node.queue.len());
                 continue;
             }
         }
@@ -537,37 +533,20 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
                 if rnode::active() {
                     rnode::tx_ready();
                 }
-                warn!(
-                    "DROP duty-cycle: len={} hash={:08x} needs {}ms (q={})",
-                    f.len,
-                    f.hash,
-                    airtime_ms,
-                    node.queue.len()
-                );
                 continue;
             }
             node.duty.record(now, airtime_ms);
             node.airtime.record(now, airtime_ms);
-            let t0 = Instant::now();
             // Load payload into the chip's buffer, set power, then transmit
             // and wait for the "TX done" interrupt. The bytes are unchanged.
             lora.prepare_for_tx(&mdl, &mut tx_params, s.tx_power_dbm as i32, data).await?;
             lora.tx().await?;
             board.feed_watchdog();
-            node.tx_count += 1;
             node.stats.tx += 1;
             if rnode::active() {
                 rnode::count_tx();
                 rnode::tx_ready();
             }
-            info!(
-                "TX #{} len={} hash={:08x} {}ms (q={})",
-                node.tx_count,
-                f.len,
-                f.hash,
-                t0.elapsed().as_millis(),
-                node.queue.len()
-            );
         }
     }
 }

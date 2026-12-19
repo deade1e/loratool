@@ -97,7 +97,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is logged at boot. |
-| **USB logging** | Transmissions, drops, beacons, battery events and radio errors, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
+| **USB logging** | Boot information, beacons, battery events and radio errors, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All radio logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
 
 ## Radio settings
@@ -284,14 +284,10 @@ saved: ... rxpre=18 ... repeat=on ...
 picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 ```
 
-```
-[      14.502] TX #1 len=12 hash=c7953709 258ms (q=0)
-```
-
-Outside a KISS session the console prints boot information, transmissions (`TX`, `CAD busy`,
-`DROP duty-cycle`), beacons, battery events and radio errors. Received frames are not
-logged: a KISS program on the port gets them (see [RNode mode](#rnode-mode-reticulum)), and
-`loratool.py info` shows the counters (received, CRC/header errors, duplicates...).
+Outside a KISS session the console prints boot information, beacons, battery events and
+radio errors. Frames are not logged: a KISS program on the port gets the received ones (see
+[RNode mode](#rnode-mode-reticulum)), and `loratool.py info` shows the counters (received,
+sent, CRC/header errors, duplicates, CAD back-offs, duty-cycle drops, airtime...).
 
 ## Status beacon format
 
@@ -319,12 +315,12 @@ The layout is identified by the firmware version: loratool's, from `version` in
 
 Example with the default settings, using MeshCore and RNode:
 
-1. Watch the log of the repeater (`repeat on`).
+1. Set the repeater to `repeat on` and check its counters with `loratool.py PORT info`.
 2. **MeshCore**: set a node to 869.618 MHz / 62.5 kHz / SF8 / CR5 and send an advert or a
-   channel message. Expect a `TX …` line.
+   channel message. Expect `received` and `sent` to go up by one.
 3. **RNode**: same parameters in the Reticulum interface config; send a large LXMF message.
-   Expect two `TX` lines, in order.
-4. Frames echoed back by other repeaters are counted as duplicates (`loratool.py info`).
+   Expect two frames received and two sent.
+4. Frames echoed back by other repeaters are counted as duplicates.
 
 ## Porting to another board
 
