@@ -176,6 +176,7 @@ async fn main(spawner: Spawner) {
     let hwrng = RNG.init(rng::Rng::new_blocking(p.RNG));
     let mut seed = [0u8; 4];
     hwrng.blocking_fill_bytes(&mut seed);
+    let identity = load_or_make_identity(&mut flash, hwrng).await;
 
     // Bluetooth, which takes the RNG from here on. Silent unless enabled.
     let sdc_p = nrf_sdc::Peripherals::new(
@@ -196,7 +197,7 @@ async fn main(spawner: Spawner) {
     ch.time = saadc::Time::_40US;
     let adc = saadc::Saadc::new(p.SAADC, Irqs, adc_cfg, [ch]);
     adc.calibrate().await;
-    let mut board = Faketec { adc, mpsl, hfclk, wdt: wdt_handle, reset: reset_info, flash };
+    let mut board = Faketec { adc, mpsl, hfclk, wdt: wdt_handle, reset: reset_info, flash, identity };
 
     // ProMicro: P0.13 switches the external 3V3 rail. Turn it on and give the
     // radio a moment to power up. Kept in a variable so the pin isn't released.

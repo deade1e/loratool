@@ -9,12 +9,14 @@
 
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcPin};
 use esp_hal::gpio::{Level, Output};
-use esp_hal::peripherals::{ADC1, GPIO1};
+use esp_hal::peripherals::{ADC1, GPIO1, RNG};
+use esp_hal::rng::{Trng, TrngSource};
 use esp_hal::rtc_cntl::{Rtc, SocResetReason};
 use esp_hal::tsens::TemperatureSensor;
 use esp_storage::FlashStorage;
 use loratool_core::ble;
 use loratool_core::beacon::{ResetInfo, ResetReason};
+use loratool_core::rns::identity;
 use loratool_core::settings::Settings;
 
 
@@ -27,6 +29,9 @@ const VBAT_MULTIPLIER_X1000: u32 = 5120;
 
 /// Saved Bluetooth state: the next sector of the same partition.
 const BLE_ADDR: u32 = 0xA000;
+
+/// The secret of our Reticulum identity: the sector after that.
+const IDENTITY_ADDR: u32 = 0xB000;
 
 /// Saved settings: first 4 KB sector of the `nvs` partition (0x9000) in the
 /// default partition table espflash writes. Nothing else uses it: this
@@ -48,6 +53,7 @@ pub struct Heltec {
     pub rtc: Rtc<'static>,
     pub flash: FlashStorage<'static>,
     pub reset: ResetInfo,
+    pub identity: Option<[u8; identity::SECRET_LEN]>,
 }
 
 /// The divider-enable pin has a pull-up on V3.0/3.1 (enable = LOW) and a
@@ -120,6 +126,10 @@ impl loratool_core::Board for Heltec {
         if load_settings(&mut self.flash).map(|x| x.to_bytes()) == Some(s.to_bytes()) { Ok(()) } else { Err(()) }
     }
 
+    fn identity_secret(&mut self) -> Option<[u8; identity::SECRET_LEN]> {
+        self.identity
+    }
+
     async fn save_ble(&mut self, b: &[u8; ble::STORED_LEN]) -> Result<(), ()> {
         self.flash.write(BLE_ADDR, b).map_err(|_| ())?;
         if load_ble(&mut self.flash).as_ref() == Some(b) { Ok(()) } else { Err(()) }
@@ -149,6 +159,32 @@ pub fn load_ble(flash: &mut FlashStorage<'static>) -> Option<[u8; ble::STORED_LE
     let mut b = [0u8; ble::STORED_LEN];
     flash.read(BLE_ADDR, &mut b).ok()?;
     Some(b)
+}
+
+/// Our Reticulum identity's secret; at the first boot it's made with the
+/// hardware RNG and saved. `None` if that failed (try again next boot).
+/// The RNG is only truly random with an entropy source: the ADC, borrowed
+/// for this before the battery reading needs it.
+pub fn load_or_make_identity(
+    flash: &mut FlashStorage<'static>,
+    rng: RNG<'_>,
+    adc: ADC1<'_>,
+) -> Option<[u8; identity::SECRET_LEN]> {
+    let mut b = [0u8; identity::STORED_LEN];
+    flash.read(IDENTITY_ADDR, &mut b).ok()?;
+    if let Some(secret) = identity::from_stored(&b) {
+        return Some(secret);
+    }
+    let mut secret = [0u8; identity::SECRET_LEN];
+    {
+        let _source = TrngSource::new(rng, adc);
+        let trng = Trng::try_new().ok()?;
+        trng.read(&mut secret);
+        // `trng` must go before `_source`: dropped in reverse order.
+    }
+    flash.write(IDENTITY_ADDR, &identity::to_stored(&secret)).ok()?;
+    flash.read(IDENTITY_ADDR, &mut b).ok()?;
+    identity::from_stored(&b)
 }
 
 // ---- Reset reason and watchdog-reset counter ----

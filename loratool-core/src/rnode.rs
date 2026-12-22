@@ -815,6 +815,13 @@ pub(crate) fn frames(packet: &[u8], random: u8, raw: bool) -> heapless::Vec<heap
     out
 }
 
+/// Time on air of a packet of `len` bytes, sent as [`frames`] does.
+pub(crate) fn airtime_ms(s: &Settings, len: usize) -> u64 {
+    let frame = |data: usize| s.airtime_us(data as u32 + 1, s.tx_preamble);
+    let us = if len > SINGLE_DATA { frame(SINGLE_DATA) + frame(len - SINGLE_DATA) } else { frame(len) };
+    us.div_ceil(1000)
+}
+
 /// Reassembles received LoRa frames into host packets (RNode receive logic),
 /// with one addition: a repeated copy of the first half (e.g. echoed by a
 /// repeater) is ignored instead of being glued on as the second half.

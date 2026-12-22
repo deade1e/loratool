@@ -10,6 +10,8 @@ and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
 - **Blind repeater** (optional, `loratool.py PORT set repeat on`): forwards any LoRa protocol on the channel
   unchanged; tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
   RNode / Reticulum.
+- **Reticulum transport** (unfinished, `set transport on`): learns paths from announces, rebroadcasts them and
+  answers path requests. It doesn't forward packets yet, so don't use it on a live network
 
 Built mainly for unattended solar nodes: low-battery cutoff with automatic recovery, a
 hardware watchdog, a duty-cycle limit and periodic beacons.
@@ -172,6 +174,7 @@ reset it; programs that clear them one at a time do.
 loratool-core/              portable no_std library
   src/node.rs               main loop: owns radio + board, listen → back-off → CAD → TX
   src/repeater.rs           blind repeater: dedup, forward or not
+  src/rns/                  Reticulum transport mode: packets, identities, announces, paths
   src/beacon.rs             status beacon format and schedule
   src/battery.rs            low-battery cutoff decisions
   src/board.rs              `Board` trait a board crate implements
@@ -288,6 +291,7 @@ saved: ... rxpre=18 ... repeat=on ...
 | `power <dBm>` | -9..22 |
 | `beacon <s\|off>` | seconds between status beacons |
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
+| `transport <on\|off>` | Reticulum transport node, instead of `repeat` (unfinished, see above). Default **off** |
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |

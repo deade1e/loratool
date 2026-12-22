@@ -63,7 +63,7 @@ async fn ble_task(bt: esp_hal::peripherals::BT<'static>) {
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
-    let p = esp_hal::init(esp_hal::Config::default());
+    let mut p = esp_hal::init(esp_hal::Config::default());
 
     // Heap, used only by the Bluetooth controller.
     esp_alloc::heap_allocator!(size: 72 * 1024);
@@ -103,6 +103,8 @@ async fn main(spawner: Spawner) {
     }
     spawner.spawn(ble_task(p.BT).unwrap());
 
+    let identity = load_or_make_identity(&mut flash, p.RNG.reborrow(), p.ADC1.reborrow());
+
     // Random seed for the back-off delays.
     let seed = esp_hal::rng::Rng::new().random();
 
@@ -119,7 +121,7 @@ async fn main(spawner: Spawner) {
     let adc = Adc::new(p.ADC1, adc_cfg).unwrap();
     let temp = esp_hal::tsens::TemperatureSensor::new(p.TSENS, Default::default()).unwrap();
 
-    let mut board = Heltec { adc, batt, adc_ctrl, adc_ctrl_on, temp, rtc, flash, reset: reset_info };
+    let mut board = Heltec { adc, batt, adc_ctrl, adc_ctrl_on, temp, rtc, flash, reset: reset_info, identity };
 
     // SX1262 control pins. NSS and RESET idle high (active low); DIO1 is the
     // interrupt line, pulled down until the chip drives it.

@@ -45,9 +45,13 @@ pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str
 /// INFO data from the node: the status record (`beacon.rs` layout), the
 /// radio state (0 on, 1 off, 2 low battery), radio errors since boot (u32
 /// LE) and airtime used in the last hour, ms (u32 LE, what the duty-cycle
-/// limit counts). The version string is appended when replying.
+/// limit counts); the version string goes here when replying; then, only in
+/// transport mode, a 0 byte, the transport id and the number of paths (u8).
 pub(crate) const INFO_LEN: usize = crate::beacon::LEN + 1 + 4 + 4;
-pub(crate) static INFO_REPLY: Signal<CriticalSectionRawMutex, [u8; INFO_LEN]> = Signal::new();
+pub(crate) const TRANSPORT_INFO_LEN: usize = 1 + crate::rns::HASH_LEN + 1;
+pub(crate) type TransportInfo = [u8; TRANSPORT_INFO_LEN];
+pub(crate) static INFO_REPLY: Signal<CriticalSectionRawMutex, ([u8; INFO_LEN], Option<TransportInfo>)> =
+    Signal::new();
 
 /// KISS input from the host. One per link (serial port, Bluetooth connection).
 pub struct Input {
@@ -105,9 +109,13 @@ impl Input {
                 HostAction::HwInfo => {
                     INFO_REPLY.reset();
                     REQUESTS.send(Request::Info).await;
-                    let mut data: heapless::Vec<u8, { INFO_LEN + 16 }> = heapless::Vec::new();
-                    let _ = data.extend_from_slice(&INFO_REPLY.wait().await);
+                    let mut data: heapless::Vec<u8, { INFO_LEN + 16 + TRANSPORT_INFO_LEN }> = heapless::Vec::new();
+                    let (info, transport) = INFO_REPLY.wait().await;
+                    let _ = data.extend_from_slice(&info);
                     let _ = data.extend_from_slice(crate::VERSION.as_bytes());
+                    if let Some(t) = transport {
+                        let _ = data.extend_from_slice(&t);
+                    }
                     rnode::hw_reply_data(rnode::HW_INFO, &data).await;
                 }
                 HostAction::HwSend(t) => {

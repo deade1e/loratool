@@ -1,13 +1,14 @@
-//! Reticulum wire format and identities, the base of the (planned) transport
-//! mode: a node that learns paths from announces and forwards packets along
-//! them, instead of blindly repeating everything.
+//! Reticulum transport mode (`set transport on`): a node that learns paths
+//! from announces, instead of blindly repeating everything.
 //!
 //! Written from the behaviour of the reference implementation (Reticulum's
-//! `Packet.py`, `Identity.py`, `Stamps.py`). Not used by the node yet.
+//! `Packet.py`, `Identity.py`, `Stamps.py`, `Transport.py`).
 
 pub mod announce;
 pub mod identity;
 pub mod packet;
+mod stamp;
+pub mod transport;
 
 use sha2::{Digest, Sha256};
 

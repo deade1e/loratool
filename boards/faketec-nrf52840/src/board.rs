@@ -60,6 +60,7 @@ pub struct Faketec {
     pub reset: ResetInfo,
     /// For the saved settings and Bluetooth state.
     pub flash: Flash<'static>,
+    pub identity: Option<[u8; identity::SECRET_LEN]>,
 }
 
 impl loratool_core::Board for Faketec {
@@ -69,6 +70,10 @@ impl loratool_core::Board for Faketec {
 
     async fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
         save_settings(&mut self.flash, s).await
+    }
+
+    fn identity_secret(&mut self) -> Option<[u8; identity::SECRET_LEN]> {
+        self.identity
     }
 
     async fn save_ble(&mut self, b: &[u8; ble::STORED_LEN]) -> Result<(), ()> {
@@ -207,7 +212,9 @@ pub fn reset_info_at_boot(resetreas: u32) -> ResetInfo {
 
 // ---- Settings storage in flash ----
 
+use embassy_nrf::rng::Rng;
 use loratool_core::ble;
+use loratool_core::rns::identity;
 use nrf_mpsl::{Flash, Hfclk, MultiprotocolServiceLayer};
 use loratool_core::settings::Settings;
 
@@ -217,6 +224,8 @@ use loratool_core::settings::Settings;
 const SETTINGS_ADDR: u32 = 0xF3000;
 /// The page below it: Bluetooth on/off and paired devices.
 const BLE_ADDR: u32 = 0xF2000;
+/// And below that: the secret of our Reticulum identity.
+const IDENTITY_ADDR: u32 = 0xF1000;
 const PAGE_SIZE: u32 = 4096;
 
 /// Settings saved with `loratool.py`, or `None` (erased page,
@@ -232,6 +241,24 @@ pub fn load_ble(flash: &mut Flash<'static>) -> Option<[u8; ble::STORED_LEN]> {
     let mut b = [0u8; ble::STORED_LEN];
     flash.read(BLE_ADDR, &mut b).ok()?;
     Some(b)
+}
+
+/// Our Reticulum identity's secret; at the first boot it's made with the
+/// hardware RNG and saved. `None` if saving failed (try again next boot).
+pub async fn load_or_make_identity(
+    flash: &mut Flash<'static>,
+    rng: &mut Rng<'static, embassy_nrf::mode::Blocking>,
+) -> Option<[u8; identity::SECRET_LEN]> {
+    let mut b = [0u8; identity::STORED_LEN];
+    flash.read(IDENTITY_ADDR, &mut b).ok()?;
+    if let Some(secret) = identity::from_stored(&b) {
+        return Some(secret);
+    }
+    let mut secret = [0u8; identity::SECRET_LEN];
+    rng.blocking_fill_bytes(&mut secret);
+    write_page(flash, IDENTITY_ADDR, &identity::to_stored(&secret)).await.ok()?;
+    flash.read(IDENTITY_ADDR, &mut b).ok()?;
+    identity::from_stored(&b)
 }
 
 /// Erase a page and write `b` at its start. MPSL runs this in slices between

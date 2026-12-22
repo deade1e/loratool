@@ -40,6 +40,8 @@ pub struct Settings {
     pub beacon_interval_s: u32,
     /// Retransmit received frames (blind repeater). Off = listen and log only.
     pub repeat: bool,
+    /// Reticulum transport node (see `rns`). Not together with `repeat`.
+    pub transport: bool,
     /// Max percent of each hour spent transmitting (1..=100); 0 = no limit.
     pub duty_percent: u8,
     /// `preset` also sets `duty_percent` to the preset band's limit.
@@ -68,6 +70,7 @@ impl Settings {
         tx_power_dbm: DEFAULT_TX_POWER_DBM,
         beacon_interval_s: DEFAULT_BEACON_INTERVAL_S,
         repeat: false,
+        transport: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
         preset_duty: true,
         csma: false,
@@ -95,6 +98,9 @@ impl Settings {
         }
         if !(-9..=22).contains(&self.tx_power_dbm) {
             return Err("power must be -9..22 dBm");
+        }
+        if self.repeat && self.transport {
+            return Err("repeat and transport can't both be on");
         }
         if self.duty_percent > 100 {
             return Err("duty must be 1..100 percent, or off");
@@ -205,7 +211,7 @@ impl Settings {
         b[16..18].copy_from_slice(&self.tx_preamble.to_le_bytes());
         b[18..20].copy_from_slice(&self.rx_preamble.to_le_bytes());
         b[20..24].copy_from_slice(&self.beacon_interval_s.to_le_bytes());
-        b[24] = self.repeat as u8;
+        b[24] = self.repeat as u8 | (self.transport as u8) << 1;
         b[25] = self.duty_percent;
         // Stored inverted so 0 (the old reserved value) means "on", the default.
         b[26] = !self.preset_duty as u8;
@@ -242,7 +248,8 @@ impl Settings {
             tx_preamble: u16::from_le_bytes([b[16], b[17]]),
             rx_preamble: u16::from_le_bytes([b[18], b[19]]),
             beacon_interval_s: u32_at(20),
-            repeat: b[24] != 0,
+            repeat: b[24] & 1 != 0,
+            transport: b[24] & 2 != 0,
             duty_percent: b[25],
             preset_duty: b[26] == 0,
             csma: b[27] != 0,
@@ -284,7 +291,7 @@ impl core::fmt::Display for Settings {
             s => write!(f, "{}s", s)?,
         }
         let onoff = |b: bool| if b { "on" } else { "off" };
-        write!(f, " repeat={} duty=", onoff(self.repeat))?;
+        write!(f, " repeat={} transport={} duty=", onoff(self.repeat), onoff(self.transport))?;
         match self.duty_percent {
             0 => write!(f, "off")?,
             p => write!(f, "{}%", p)?,
@@ -387,6 +394,11 @@ mod tests {
         };
         let b = s.to_bytes();
         assert_eq!(Settings::from_bytes(&b), Some(s));
+        let t = Settings { transport: true, ..EU_NARROW };
+        assert_eq!(Settings::from_bytes(&t.to_bytes()), Some(t));
+        let r = Settings { repeat: true, ..EU_NARROW };
+        assert_eq!(Settings::from_bytes(&r.to_bytes()), Some(r));
+        assert!(Settings { repeat: true, ..t }.validate().is_err());
         // Incomplete settings are never loaded.
         assert_eq!(Settings::from_bytes(&Settings::UNCONFIGURED.to_bytes()), None);
         assert_eq!(Settings::from_bytes(&[0xFF; 28]), None); // erased flash

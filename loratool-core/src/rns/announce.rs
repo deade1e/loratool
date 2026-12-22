@@ -16,7 +16,7 @@
 
 use super::identity::{self, PUBLIC_LEN, SIGNATURE_LEN};
 use super::packet::{DestinationType, Packet, PacketType};
-use super::{HASH_LEN, Hash, sha256, truncated_hash};
+use super::{HASH_LEN, Hash, stamp, truncated_hash};
 use heapless::Vec;
 
 pub const NAME_HASH_LEN: usize = 10;
@@ -24,13 +24,8 @@ pub const RANDOM_LEN: usize = 10;
 const RATCHET_LEN: usize = 32;
 
 const STAMP_EXT_LEN: usize = 18;
-const STAMP_MARKER: u8 = 0xC1;
 /// Highest link request cost Reticulum accepts, in 1/256 bits.
 const COST_CAP: u16 = 100 * 256;
-/// Reticulum's default cost of an announce is 23.5 bits: the stamp's hash,
-/// as a 256-bit number, must be at most `floor(2^33 * sqrt(2)) << 199`.
-const TARGET: u64 = 0x2_D413_CCCF;
-const TARGET_SHIFT: u32 = 199;
 
 /// Signed bytes of the largest packet an RNode carries.
 const SIGNED_MAX: usize = crate::rnode::MTU;
@@ -43,6 +38,8 @@ pub enum Error {
     /// The destination hash doesn't belong to the announced key and name.
     WrongDestination,
     BadSignature,
+    /// No valid proof of work.
+    Stamp,
 }
 
 /// Proof of work attached to an announce.
@@ -67,7 +64,8 @@ pub struct Announce<'a> {
 }
 
 impl<'a> Announce<'a> {
-    pub fn verify(p: &Packet<'a>) -> Result<Self, Error> {
+    /// `need_stamp`: refuse announces without a valid proof of work.
+    pub fn verify(p: &Packet<'a>, need_stamp: bool) -> Result<Self, Error> {
         if p.packet_type != PacketType::Announce || p.destination_type != DestinationType::Single {
             return Err(Error::NotAnAnnounce);
         }
@@ -78,9 +76,13 @@ impl<'a> Announce<'a> {
         let (ratchet, rest) = rest.split_at_checked(ratchet_len).ok_or(Error::TooShort)?;
         let (signature, app_data) = rest.split_first_chunk::<SIGNATURE_LEN>().ok_or(Error::TooShort)?;
 
-        // Cheapest check first: verifying a signature takes far longer.
+        // Cheapest checks first: verifying a signature takes far longer.
         if truncated_hash(&[name_hash, &identity::hash_of(public)]) != *p.destination {
             return Err(Error::WrongDestination);
+        }
+        let announce = Self { destination: p.destination, public, name_hash, random, app_data };
+        if need_stamp && announce.stamp() != Stamp::Valid {
+            return Err(Error::Stamp);
         }
         let mut signed: Vec<u8, SIGNED_MAX> = Vec::new();
         for part in [&p.destination[..], public, name_hash, random, ratchet, app_data] {
@@ -89,12 +91,12 @@ impl<'a> Announce<'a> {
         if !identity::verify(public, &signed, signature) {
             return Err(Error::BadSignature);
         }
-        Ok(Self { destination: p.destination, public, name_hash, random, app_data })
+        Ok(announce)
     }
 
     /// When it was emitted, by the sender's clock (unix seconds).
     pub fn emitted(&self) -> u64 {
-        self.random[5..].iter().fold(0, |t, b| t << 8 | *b as u64)
+        emitted(self.random)
     }
 
     /// Check the proof of work against Reticulum's default cost. Nodes that
@@ -103,21 +105,26 @@ impl<'a> Announce<'a> {
         let Some(ext) = self.app_data.last_chunk::<STAMP_EXT_LEN>() else { return Stamp::Missing };
         // With the reserved bit set the cost is above the cap as well.
         let link_cost = u16::from_be_bytes([ext[17], ext[16]]);
-        if ext[0] != STAMP_MARKER || link_cost > COST_CAP {
+        if ext[0] != stamp::MARKER || link_cost > COST_CAP {
             return Stamp::Missing;
         }
-        let h = sha256(&[self.destination, self.public, self.name_hash, &ext[2..16]]);
-        if meets_target(&h) { Stamp::Valid } else { Stamp::Insufficient }
+        let mut value = [0; stamp::STAMP_LEN];
+        value.copy_from_slice(&ext[2..16]);
+        if stamp::valid(&[self.destination, self.public, self.name_hash], &value, stamp::ANNOUNCE) {
+            Stamp::Valid
+        } else {
+            Stamp::Insufficient
+        }
     }
 }
 
-/// `h <= TARGET << TARGET_SHIFT`, for a big-endian 256-bit `h`.
-fn meets_target(h: &[u8; 32]) -> bool {
-    let mut top = [0; 8];
-    top.copy_from_slice(&h[..8]);
-    // The upper 57 bits; the target's lower 199 bits are all zero.
-    let high = u64::from_be_bytes(top) >> (TARGET_SHIFT - 192);
-    high < TARGET || (high == TARGET && h[7] & 0x7F == 0 && h[8..].iter().all(|b| *b == 0))
+fn emitted(random: &[u8; RANDOM_LEN]) -> u64 {
+    random[5..].iter().fold(0, |t, b| t << 8 | *b as u64)
+}
+
+/// Emission time claimed by an announce that isn't verified (yet).
+pub(super) fn claimed_emission(p: &Packet) -> Option<u64> {
+    p.data.get(PUBLIC_LEN + NAME_HASH_LEN..)?.first_chunk().map(emitted)
 }
 
 const _: () = assert!(SIGNED_MAX >= HASH_LEN + PUBLIC_LEN + NAME_HASH_LEN + RANDOM_LEN + RATCHET_LEN);
@@ -146,13 +153,16 @@ pub(super) mod tests {
         let raw = unhex::<PLAIN_LEN>(PLAIN);
         let p = Packet::parse(&raw).unwrap();
         assert_eq!(p.hash(), unhex("883bc2ddea61ea2b930388402bac2f2926e61e172ed3e3b4e7ca074aa2aa5574"));
-        let a = Announce::verify(&p).unwrap();
+        let a = Announce::verify(&p, false).unwrap();
         assert_eq!(a.public, &unhex::<64>(PUBLIC));
         assert_eq!((a.app_data, a.emitted(), a.stamp()), (&b"node"[..], 1_700_000_000, Stamp::Missing));
+        assert_eq!(claimed_emission(&p), Some(1_700_000_000));
+        assert_eq!(Announce::verify(&p, true), Err(Error::Stamp));
 
         let raw = unhex::<STAMPED_LEN>(STAMPED);
-        let a = Announce::verify(&Packet::parse(&raw).unwrap()).unwrap();
+        let a = Announce::verify(&Packet::parse(&raw).unwrap(), false).unwrap();
         assert_eq!((&a.app_data[..4], a.stamp()), (&b"node"[..], Stamp::Valid));
+        assert!(Announce::verify(&Packet::parse(&raw).unwrap(), true).is_ok());
     }
 
     #[test]
@@ -164,7 +174,7 @@ pub(super) mod tests {
             }
             let mut raw = good;
             raw[i] ^= 1;
-            assert!(Announce::verify(&Packet::parse(&raw).unwrap()).is_err(), "byte {i}");
+            assert!(Announce::verify(&Packet::parse(&raw).unwrap(), false).is_err(), "byte {i}");
         }
     }
 
@@ -172,10 +182,10 @@ pub(super) mod tests {
     fn truncated_or_not_an_announce() {
         let mut raw = unhex::<PLAIN_LEN>(PLAIN);
         for n in 20..PLAIN_LEN {
-            assert!(Announce::verify(&Packet::parse(&raw[..n]).unwrap()).is_err());
+            assert!(Announce::verify(&Packet::parse(&raw[..n]).unwrap(), false).is_err());
         }
         raw[0] = 0x00;
-        assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap()), Err(Error::NotAnAnnounce));
+        assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), false), Err(Error::NotAnAnnounce));
     }
 
     #[test]
@@ -183,13 +193,13 @@ pub(super) mod tests {
         // Correct destination hash, too much data to have come from an RNode.
         let mut raw = [0u8; 600];
         raw[..PLAIN_LEN].copy_from_slice(&unhex::<PLAIN_LEN>(PLAIN));
-        assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap()), Err(Error::TooLong));
+        assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), false), Err(Error::TooLong));
     }
 
     #[test]
     fn stamps() {
         let raw = unhex::<STAMPED_LEN>(STAMPED);
-        let a = Announce::verify(&Packet::parse(&raw).unwrap()).unwrap();
+        let a = Announce::verify(&Packet::parse(&raw).unwrap(), false).unwrap();
         let ext: [u8; STAMP_EXT_LEN] = *a.app_data.last_chunk().unwrap();
         let with = |i: usize, v: u8| {
             let mut e = ext;
@@ -201,12 +211,5 @@ pub(super) mod tests {
         assert_eq!(with(17, 0x97), Stamp::Missing); // reserved bit
         assert_eq!(with(17, 101), Stamp::Missing); // above the cap
         assert_eq!(with(17, 99), Stamp::Valid); // the cost isn't stamped
-
-        // Exactly the target, and one above.
-        let mut h = [0u8; 32];
-        h[..8].copy_from_slice(&(TARGET << 7).to_be_bytes());
-        assert!(meets_target(&h));
-        h[31] = 1;
-        assert!(!meets_target(&h));
     }
 }

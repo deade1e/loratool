@@ -88,9 +88,10 @@ PRESETS = [
 # ---- Settings: the board's flash layout (settings.rs, LAYOUT 4) ----
 
 MAGIC, LAYOUT = b"LRS", 4
+REPEAT, TRANSPORT = 1, 2  # "forward"
 FIELDS = "<IIBBBbHHIBBBB"  # bytes 4..28
 NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "txpre", "rxpre",
-         "beacon", "repeat", "duty", "presetduty_off", "csma"]
+         "beacon", "forward", "duty", "presetduty_off", "csma"]
 
 
 def fnv1a(data):
@@ -121,7 +122,8 @@ def fmt(s):
         f"sync=0x{s['sync']:02x}", f"txpre={s['txpre']}", f"rxpre={s['rxpre']}",
         f"power={s['power']} dBm",
         "beacon=" + ("off" if s["beacon"] == 0 else f"{s['beacon']}s"),
-        "repeat=" + ("on" if s["repeat"] else "off"),
+        "repeat=" + ("on" if s["forward"] == REPEAT else "off"),
+        "transport=" + ("on" if s["forward"] == TRANSPORT else "off"),
         "duty=" + ("off" if s["duty"] == 0 else f"{s['duty']}%"),
         "presetduty=" + ("off" if s["presetduty_off"] else "on"),
         "access=" + ("csma" if s["csma"] else "cad"),
@@ -129,7 +131,7 @@ def fmt(s):
 
 
 # ---- INFO: status record (beacon.rs layout) + radio state + radio errors
-# + airtime used in the last hour + version ----
+# + airtime used in the last hour + version (+ 0, transport id, paths) ----
 
 RESET = ["unknown", "power-on", "reset pin", "watchdog", "software", "lockup"]
 RADIO = ["on", "off (not configured)", "off (low battery)"]
@@ -140,12 +142,13 @@ def fmt_info(r, settings):
      lbs, lbt, duty_drops) = struct.unpack("<3s3sIIH7IhBHIII", r[:61])
     radio = r[61]
     errs, air_ms = struct.unpack("<II", r[62:70])
+    version, _, transport = r[70:].partition(b"\0")
     duty = settings["duty"]
     budget = "no duty-cycle limit" if duty == 0 else f"of {duty * 36} s allowed ({duty}%)"
     d, rem = divmod(up, 86400)
     h, rem = divmod(rem, 3600)
     return "\n".join([
-        f"loratool {r[70:].decode(errors='replace')}  node id {node:08x}",
+        f"loratool {version.decode(errors='replace')}  node id {node:08x}",
         f"uptime      {d}d {h:02}:{rem // 60:02}:{rem % 60:02}",
         f"radio       {RADIO[radio] if radio < len(RADIO) else radio}",
         "battery     " + ("unknown" if mv == 0xFFFF else f"{mv} mV"),
@@ -157,7 +160,7 @@ def fmt_info(r, settings):
         f"sent        {txc} (incl. beacons), {cad} CAD busy back-offs",
         f"dropped     {qfull} queue full, {duty_drops} duty-cycle limit",
         f"airtime     {air_ms / 1000:.1f} s in the last hour, {budget}",
-    ])
+    ] + ([f"transport   id {transport[:16].hex()}, {transport[16]} paths known"] if len(transport) == 17 else []))
 
 
 def missing(s):
@@ -213,7 +216,8 @@ SETTERS = {
     "rxpre": ("rxpre", int),
     "power": ("power", int),
     "beacon": ("beacon", lambda v: 0 if v == "off" else int(v)),
-    "repeat": ("repeat", on_off),
+    "repeat": ("forward", lambda v: REPEAT * on_off(v)),
+    "transport": ("forward", lambda v: TRANSPORT * on_off(v)),
     "duty": ("duty", parse_duty),
     "presetduty": ("presetduty_off", lambda v: 1 - on_off(v)),
     "access": ("csma", parse_access),
@@ -229,6 +233,9 @@ SET_HELP = """keys:
   power <dBm>          -9..22
   beacon <s|off>       seconds between status beacons (>= 60)
   repeat <on|off>      retransmit received frames (blind repeater)
+  transport <on|off>   Reticulum transport node, instead of repeat. UNFINISHED:
+                       learns and announces paths but doesn't forward packets,
+                       so it breaks routes on a network that's in use
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
   access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA"""
@@ -396,7 +403,12 @@ def main():
                     sys.exit(f"unknown key '{k}' (see: set --help)")
                 field, parse = SETTERS[k]
                 try:
-                    s[field] = parse(v)
+                    new = parse(v)
+                    # Repeat and transport exclude each other: turning one
+                    # off must not turn off the other.
+                    if field == "forward" and not new and s[field] != parse("on"):
+                        continue
+                    s[field] = new
                 except ValueError as e:
                     sys.exit(f"{k}: {e}" if str(e) and "literal" not in str(e) else f"{k}: bad value '{v}'")
             apply(b, s, not a.no_save)
@@ -414,7 +426,7 @@ def main():
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
             s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, txpre=16, rxpre=16, power=22,
-                     beacon=1800, repeat=0, duty=10, presetduty_off=0, csma=0)
+                     beacon=1800, forward=0, duty=10, presetduty_off=0, csma=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":
             s = decode(b.hw(HW_GET))

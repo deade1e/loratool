@@ -12,6 +12,26 @@ pub const SECRET_LEN: usize = 64;
 pub const PUBLIC_LEN: usize = 64;
 pub const SIGNATURE_LEN: usize = 64;
 
+/// A secret as kept in flash: magic, secret, checksum.
+pub const STORED_LEN: usize = 4 + SECRET_LEN + 4;
+const MAGIC: [u8; 4] = *b"LRI\x01";
+
+pub fn to_stored(secret: &[u8; SECRET_LEN]) -> [u8; STORED_LEN] {
+    let mut b = [0; STORED_LEN];
+    b[..4].copy_from_slice(&MAGIC);
+    b[4..4 + SECRET_LEN].copy_from_slice(secret);
+    let sum = crate::hash(&b[..4 + SECRET_LEN]);
+    b[4 + SECRET_LEN..].copy_from_slice(&sum.to_le_bytes());
+    b
+}
+
+/// `None` for erased flash or garbage.
+pub fn from_stored(b: &[u8; STORED_LEN]) -> Option<[u8; SECRET_LEN]> {
+    let mut secret = [0; SECRET_LEN];
+    secret.copy_from_slice(&b[4..4 + SECRET_LEN]);
+    (to_stored(&secret) == *b).then_some(secret)
+}
+
 /// Our own identity.
 pub struct Identity {
     signing: SigningKey,
@@ -80,6 +100,17 @@ pub(super) mod tests {
         let id = test_identity();
         assert_eq!(id.public(), &unhex::<64>(PUBLIC));
         assert_eq!(id.hash(), &unhex::<16>("aca31af0441d81dbec71e82da0b4b5f5"));
+    }
+
+    #[test]
+    fn stored_secret() {
+        let secret = [0x5A; SECRET_LEN];
+        let mut b = to_stored(&secret);
+        assert_eq!(from_stored(&b), Some(secret));
+        b[20] ^= 1;
+        assert_eq!(from_stored(&b), None);
+        assert_eq!(from_stored(&[0xFF; STORED_LEN]), None);
+        assert_eq!(from_stored(&[0; STORED_LEN]), None);
     }
 
     #[test]

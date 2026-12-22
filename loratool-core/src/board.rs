@@ -64,6 +64,13 @@ pub trait Board {
         async { Err(()) }
     }
 
+    /// The secret of this node's Reticulum identity, needed for transport
+    /// mode: made once with a true random generator, then kept in
+    /// non-volatile memory. Default: none, so no transport mode.
+    fn identity_secret(&mut self) -> Option<[u8; crate::rns::identity::SECRET_LEN]> {
+        None
+    }
+
     /// Restart the board.
     fn reboot(&mut self) -> !;
 

@@ -4,6 +4,7 @@
 //! - always: listen (counters in [`crate::beacon::Stats`]); a KISS host on
 //!   the console gets the received frames ([`crate::rnode`])
 //! - `repeat on`: forward frames ([`crate::repeater`])
+//! - `transport on`: Reticulum transport node ([`crate::rns::transport`])
 //! - `beacon <s>`: send our own status beacon ([`crate::beacon`])
 //! - low-battery cutoff ([`crate::battery`])
 //! - duty-cycle limit on everything we transmit ([`crate::dutycycle`])
@@ -25,6 +26,8 @@ use crate::dutycycle::DutyCycle;
 use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
+use crate::rns::identity::Identity;
+use crate::rns::transport::Transport;
 use crate::settings::{self, Settings};
 use crate::host::{self, Request};
 use crate::text;
@@ -35,6 +38,7 @@ use log::{info, warn};
 use lora_phy::mod_params::{ModulationParams, PacketParams, RadioError};
 use lora_phy::mod_traits::{IrqState, RadioKind};
 use lora_phy::{DelayNs, LoRa, RxMode};
+use static_cell::ConstStaticCell;
 
 /// While an RNode airtime lock holds the queue, re-check this often.
 const AIRTIME_RECHECK_MS: u64 = 500;
@@ -96,9 +100,14 @@ struct Node {
     next_sample: Option<Instant>,
     access: csma::Access,
     cw_band: u8,
-    /// RNode mode: halves of split packets.
+    /// RNode and transport mode: halves of split packets.
     rnode_rx: Reassembler,
+    transport: &'static mut Transport,
 }
+
+/// Large, so it's a static rather than part of `Node`, which is built on the
+/// stack.
+static TRANSPORT: ConstStaticCell<Transport> = ConstStaticCell::new(Transport::new());
 
 /// Why the listen phase ended.
 enum Listen {
@@ -111,7 +120,7 @@ enum Listen {
 impl Node {
     /// `seed` should come from a hardware RNG so that several nodes powered
     /// up together don't pick identical back-off delays.
-    const fn new(seed: u32) -> Self {
+    const fn new(seed: u32, transport: &'static mut Transport) -> Self {
         Self {
             queue: Deque::new(),
             rng: Prng(seed | 1), // xorshift must never be seeded with 0
@@ -142,6 +151,35 @@ impl Node {
             access: csma::Access::new(),
             cw_band: 1,
             rnode_rx: Reassembler::new(),
+            transport,
+        }
+    }
+
+    /// Transport mode may queue packets now: a packet can take two frames.
+    fn transport_ready(&self, s: &Settings) -> bool {
+        s.transport && !rnode::active() && !self.battery.shutdown_pending && QUEUE_LEN - self.queue.len() >= 2
+    }
+
+    /// Queue what transport mode wants to send by now.
+    fn run_transport(&mut self, s: &Settings) {
+        while self.transport_ready(s) {
+            let airtime = |len| rnode::airtime_ms(s, len);
+            let Some(p) = self.transport.poll(Instant::now(), airtime) else { return };
+            self.queue_packet(&p, false);
+        }
+    }
+
+    /// Queue a packet as one or two RNode frames (both, or none, so a half
+    /// never goes out alone).
+    fn queue_packet(&mut self, packet: &[u8], raw: bool) {
+        let frames = rnode::frames(packet, self.rng.next() as u8, raw);
+        if QUEUE_LEN - self.queue.len() < frames.len() {
+            return;
+        }
+        for f in frames {
+            let mut data = [0u8; 255];
+            data[..f.len()].copy_from_slice(&f);
+            let _ = self.queue.push_back(Frame { len: f.len() as u8, data });
         }
     }
 
@@ -172,6 +210,12 @@ impl Node {
         // Shutting down for low battery: nothing more to forward.
         if self.battery.shutdown_pending {
             return;
+        }
+        if s.transport
+            && let Some(packet) = self.rnode_rx.push(buf)
+        {
+            let random = self.rng.next();
+            self.transport.on_packet(&packet, now, random);
         }
         match self.repeater.on_frame(h, now, s.repeat, self.queue.is_full()) {
             Verdict::Duplicate => self.stats.dup += 1,
@@ -282,25 +326,22 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
             b[beacon::LEN] = radio as u8;
             b[beacon::LEN + 1..beacon::LEN + 5].copy_from_slice(&n.radio_errors.to_le_bytes());
             b[beacon::LEN + 5..].copy_from_slice(&(n.duty.used_ms(Instant::now()) as u32).to_le_bytes());
-            host::INFO_REPLY.signal(b);
+            let transport = settings::get().transport.then(|| {
+                let mut t = [0u8; host::TRANSPORT_INFO_LEN];
+                t[1..17].copy_from_slice(n.transport.id().unwrap_or(&[0; 16]));
+                t[17] = n.transport.path_count() as u8;
+                t
+            });
+            host::INFO_REPLY.signal((b, transport));
         }
-        // RNode mode: queue the packet as one or two RNode frames (both, or
-        // none, so a half never goes out alone). Dropped while the radio is off.
+        // RNode mode. Dropped while the radio is off.
         Request::HostData(p) => {
             if on {
-                let fr = rnode::frames(&p, n.rng.next() as u8, rnode::raw());
                 // Queue full: the packet is dropped. Deliberately no RNode
                 // `CMD_ERROR` "queue full" frame: the official firmware never
                 // sends it, and Reticulum treats unknown errors as a hardware
                 // failure and drops the interface.
-                if QUEUE_LEN - n.queue.len() < fr.len() {
-                    return;
-                }
-                for f in fr {
-                    let mut data = [0u8; 255];
-                    data[..f.len()].copy_from_slice(&f);
-                    let _ = n.queue.push_back(Frame { len: f.len() as u8, data });
-                }
+                n.queue_packet(&p, rnode::raw());
             }
         }
         // Nobody to tell: the host doesn't wait for an answer, and logs are
@@ -356,6 +397,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // Every wake-up of this loop (frame, timer, battery check at least
         // every BATT_CHECK_S) proves the main loop is alive.
         board.feed_watchdog();
+        node.run_transport(s);
 
         // Something queued (received, beacon, `send`): start the back-off.
         if !s.csma && deadline.is_none() && !node.queue.is_empty() {
@@ -368,8 +410,10 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
             (Some(d), None) => Some(d),
             (None, f) => f,
         };
-        // ...or the next beacon or battery check, whichever comes first.
-        let wake = [tx_wake, node.beacons.next(), node.battery.next_check(), node.next_stats, node.next_sample]
+        // ...or the next beacon, battery check or transport packet,
+        // whichever comes first.
+        let transport = if node.transport_ready(s) { node.transport.next() } else { None };
+        let wake = [tx_wake, node.beacons.next(), node.battery.next_check(), node.next_stats, node.next_sample, transport]
             .into_iter()
             .flatten()
             .min();
@@ -731,7 +775,11 @@ fn effective() -> Option<Settings> {
 /// dedup table and counters survive. Settings changed from the host are
 /// applied without a reboot.
 pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, seed: u32) -> ! {
-    let mut node = Node::new(seed);
+    let transport = TRANSPORT.take();
+    if let Some(secret) = board.identity_secret() {
+        transport.set_id(*Identity::from_secret(&secret).hash());
+    }
+    let mut node = Node::new(seed, transport);
     // rnodeconf shows the node id as the device serial number.
     rnode::set_serial(board.node_id());
     // The first beacon is scheduled by `session` from the current settings.
