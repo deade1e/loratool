@@ -23,14 +23,18 @@ use embassy_executor::Spawner;
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
-use embassy_nrf::{bind_interrupts, pac, peripherals, rng, saadc, spim, temp, usb, wdt};
+use embassy_nrf::interrupt::{self, InterruptExt, Priority};
+use embassy_nrf::{bind_interrupts, pac, peripherals, rng, saadc, spim, usb, wdt};
 use embassy_time::{Delay, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use log::{error, warn};
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use loratool_core::settings;
+use loratool_core::{ble, settings};
+use nrf_mpsl::MultiprotocolServiceLayer;
+use nrf_sdc::SoftdeviceController;
+use static_cell::StaticCell;
 
 // Hook hardware interrupt vectors to the Embassy drivers that need them.
 // Each driver wakes its pending futures from its interrupt handler.
@@ -38,10 +42,13 @@ use loratool_core::settings;
 bind_interrupts!(struct Irqs {
     TWISPI1 => spim::InterruptHandler<peripherals::TWISPI1>;
     USBD => usb::InterruptHandler<peripherals::USBD>;
-    CLOCK_POWER => usb::vbus_detect::InterruptHandler;
-    RNG => rng::InterruptHandler<peripherals::RNG>;
+    CLOCK_POWER => nrf_mpsl::ClockInterruptHandler, usb::vbus_detect::InterruptHandler;
     SAADC => saadc::InterruptHandler;
-    TEMP => temp::InterruptHandler;
+    // Bluetooth (MPSL): the last three run at the highest priority.
+    EGU0_SWI0 => nrf_mpsl::LowPrioInterruptHandler;
+    RADIO => nrf_mpsl::HighPrioInterruptHandler;
+    TIMER0 => nrf_mpsl::HighPrioInterruptHandler;
+    RTC0 => nrf_mpsl::HighPrioInterruptHandler;
 });
 
 // In no_std we must provide the panic handler ourselves. A repeater should
@@ -54,19 +61,54 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     cortex_m::peripheral::SCB::sys_reset();
 }
 
+#[embassy_executor::task]
+async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
+    mpsl.run().await
+}
+
+#[embassy_executor::task]
+async fn ble_task(controller: SoftdeviceController<'static>) {
+    ble::run(controller, node_id()).await
+}
+
+/// Nordic's Bluetooth controller: one connection, full-size packets.
+fn build_ble(
+    p: nrf_sdc::Peripherals<'static>,
+    rng: &'static mut rng::Rng<'static, embassy_nrf::mode::Blocking>,
+    mpsl: &'static MultiprotocolServiceLayer<'static>,
+) -> Result<SoftdeviceController<'static>, nrf_sdc::Error> {
+    /// Largest link-layer packet (trouble's default buffer size) and how
+    /// many are buffered each way.
+    const PACKET: u16 = 251;
+    const BUFFERS: u8 = 3;
+    static MEM: StaticCell<nrf_sdc::Mem<8192>> = StaticCell::new();
+    nrf_sdc::Builder::new()?
+        .support_adv()
+        .support_peripheral()
+        .support_dle_peripheral()
+        .peripheral_count(1)?
+        .buffer_cfg(PACKET, PACKET, BUFFERS, BUFFERS)?
+        .build(p, rng, mpsl, MEM.init(nrf_sdc::Mem::new()))
+}
+
 // Real entry point: Embassy sets up the executor and runs this as the first task.
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    // Clocks: USB needs the precise external 32 MHz crystal. The 32 kHz clock
-    // (used by the timer) comes from the internal RC oscillator, which avoids
-    // depending on the ProMicro's 32 kHz crystal.
+    // Clocks: the 32 kHz clock (used by the timer) comes from the internal RC
+    // oscillator, which avoids depending on the ProMicro's 32 kHz crystal.
+    // The 32 MHz crystal is started through MPSL below.
     // `Debug::NotConfigured` = don't touch the chip's debug-lock (APPROTECT)
     // settings in UICR (on-chip config flash).
     let mut cfg = embassy_nrf::config::Config::default();
-    cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
     cfg.lfclk_source = embassy_nrf::config::LfclkSource::InternalRC;
     cfg.debug = embassy_nrf::config::Debug::NotConfigured;
+    // MPSL reserves the highest interrupt priority: all our drivers go lower.
+    cfg.gpiote_interrupt_priority = Priority::P2;
+    cfg.time_interrupt_priority = Priority::P2;
     let p = embassy_nrf::init(cfg);
+    interrupt::TWISPI1.set_priority(Priority::P2);
+    interrupt::USBD.set_priority(Priority::P2);
+    interrupt::SAADC.set_priority(Priority::P2);
 
     // Hardware watchdog: reboots the chip unless `feed_watchdog` is called
     // within WATCHDOG_TIMEOUT_S. It keeps counting while the CPU sleeps, and
@@ -88,11 +130,35 @@ async fn main(spawner: Spawner) {
     pac::POWER.resetreas().write_value(reset_reason);
     let reset_info = reset_info_at_boot(reset_reason.0);
 
+    // MPSL: Nordic's layer under the Bluetooth controller. Always running,
+    // since it also owns the clocks, flash and temperature sensor. The RC
+    // oscillator is recalibrated against the crystal as Nordic recommends.
+    let lfclk = nrf_mpsl::raw::mpsl_clock_lfclk_cfg_t {
+        source: nrf_mpsl::raw::MPSL_CLOCK_LF_SRC_RC as u8,
+        rc_ctiv: nrf_mpsl::raw::MPSL_RECOMMENDED_RC_CTIV as u8,
+        rc_temp_ctiv: nrf_mpsl::raw::MPSL_RECOMMENDED_RC_TEMP_CTIV as u8,
+        accuracy_ppm: nrf_mpsl::raw::MPSL_DEFAULT_CLOCK_ACCURACY_PPM as u16,
+        skip_wait_lfclk_started: nrf_mpsl::raw::MPSL_DEFAULT_SKIP_WAIT_LFCLK_STARTED != 0,
+    };
+    let mpsl_p = nrf_mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
+    static MPSL: StaticCell<MultiprotocolServiceLayer> = StaticCell::new();
+    static SESSION: StaticCell<nrf_mpsl::SessionMem<1>> = StaticCell::new(); // for flash writes
+    let mpsl: &'static MultiprotocolServiceLayer = MPSL.init(
+        MultiprotocolServiceLayer::with_timeslots(mpsl_p, Irqs, lfclk, SESSION.init(nrf_mpsl::SessionMem::new()))
+            .expect("MPSL"),
+    );
+    spawner.spawn(mpsl_task(mpsl).unwrap());
+    // USB needs the precise external 32 MHz crystal.
+    let hfclk = start_hfclk(mpsl).await;
+
     // Radio settings saved with `loratool.py`, else defaults.
-    let mut nvmc = embassy_nrf::nvmc::Nvmc::new(p.NVMC);
-    let saved = load_settings(&mut nvmc);
+    let mut flash = nrf_mpsl::Flash::take(mpsl, p.NVMC);
+    let saved = load_settings(&mut flash);
     if let Some(s) = saved {
         let _ = settings::init(s);
+    }
+    if let Some(b) = load_ble(&mut flash) {
+        ble::init(&b);
     }
 
     // USB serial for logs. VBUS detection = notice the cable being plugged.
@@ -106,9 +172,20 @@ async fn main(spawner: Spawner) {
     }
 
     // Seed for the repeater's random back-off, from the hardware RNG.
-    let mut hwrng = rng::Rng::new(p.RNG, Irqs);
+    static RNG: StaticCell<rng::Rng<'static, embassy_nrf::mode::Blocking>> = StaticCell::new();
+    let hwrng = RNG.init(rng::Rng::new_blocking(p.RNG));
     let mut seed = [0u8; 4];
-    hwrng.fill_bytes(&mut seed).await;
+    hwrng.blocking_fill_bytes(&mut seed);
+
+    // Bluetooth, which takes the RNG from here on. Silent unless enabled.
+    let sdc_p = nrf_sdc::Peripherals::new(
+        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24, p.PPI_CH25, p.PPI_CH26,
+        p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
+    );
+    match build_ble(sdc_p, hwrng, mpsl) {
+        Ok(c) => spawner.spawn(ble_task(c).unwrap()),
+        Err(e) => error!("bluetooth init failed: {:?}", e),
+    }
 
     // Battery voltage on P0.31 (analog input 7) via the 2x 1M divider.
     // 8x oversampling averages out noise. The divider is high-impedance, so
@@ -119,8 +196,7 @@ async fn main(spawner: Spawner) {
     ch.time = saadc::Time::_40US;
     let adc = saadc::Saadc::new(p.SAADC, Irqs, adc_cfg, [ch]);
     adc.calibrate().await;
-    let temp = temp::Temp::new(p.TEMP, Irqs);
-    let mut board = Faketec { adc, temp, wdt: wdt_handle, reset: reset_info, nvmc };
+    let mut board = Faketec { adc, mpsl, hfclk, wdt: wdt_handle, reset: reset_info, flash };
 
     // ProMicro: P0.13 switches the external 3V3 rail. Turn it on and give the
     // radio a moment to power up. Kept in a variable so the pin isn't released.

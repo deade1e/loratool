@@ -44,32 +44,17 @@ that frame instead of re-programming RX. Re-run the 3-board test to confirm.
 Upstream the change as a PR afterwards. Don't shorten the CAD symbol count
 instead: fewer symbols miss real transmissions.
 
-## Bluetooth LE (RNode-compatible), tried and dropped for now
+## Bluetooth LE: test on hardware
 
-Goal: the same KISS/shell stream over BLE (Nordic UART Service, as RNode
-does), with a fixed pairing PIN, for Sideband / Columba.
+Booting, USB and saving settings / Bluetooth on-off (also while it's on) are
+tested on the Faketec and Heltec V3. No device has connected over Bluetooth yet
+(the dev PC has none). To check with a phone (Sideband, Columba or nRF Connect):
+- Pairing, reconnecting after a reboot, and a long RNode session.
+- Saving settings while connected: the Heltec's flash writes block
+  interrupts for tens of ms (the Faketec's go through MPSL timeslots).
+- Faketec: the low-battery current is as before, now that MPSL owns the clocks.
 
-What worked (reverted): a core `ble` module on `trouble-host` with the NUS
-service, a fixed PIN from the node id, and bond save/restore.
-
-Crate versions that fit together: all need bt-hci 0.9.
-- trouble-host git rev 20bf5c6 (has `set_passkey`; 0.7.0 doesn't, 0.8.0 is
-  on bt-hci 0.10).
-- nrf-sdc / nrf-mpsl git rev d287ce3 (embassy-nrf 0.11).
-- esp-radio 1.0.0-rc.0.
-
-What's still open:
-- Faketec (Nordic SoftDevice Controller + MPSL):
-  - MPSL owns the clocks: USB must keep HFCLK requested via MPSL, and the
-    low-power HFCLK stop must go.
-  - MPSL takes TEMP: read the temperature via MPSL.
-  - MPSL reserves interrupt priority 0: our drivers (USBD, SPIM, SAADC,
-    GPIOTE, RTC1) must use lower priorities.
-  - Flash writes (settings, bonds) must go through MPSL's async flash API
-    (timeslots), since an 85 ms erase breaks the radio timing. That makes
-    the board's save functions async.
-  - Use nrf-mpsl's critical-section implementation instead of cortex-m's.
-- Heltec: esp-radio needs a heap (esp-alloc). It's unknown whether flash
-  writes are safe while BLE runs.
-- Testing needs a phone (nRF Connect, Sideband or Columba) or a USB
-  Bluetooth dongle; the dev PC has no Bluetooth.
+Versions: trouble-host is in the core. Boards needn't share its bt-hci
+version: esp-radio (bt-hci 0.9) and trouble-host 0.8 (0.10) meet at the
+separate `bt-hci-transport` 0.1 traits. nrf-sdc implements bt-hci's own
+Controller trait, so it must use the same bt-hci as trouble-host.

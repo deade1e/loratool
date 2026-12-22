@@ -37,7 +37,6 @@ pub const WATCHDOG_TIMEOUT_S: u32 = 300;
 
 use embassy_nrf::pac;
 use embassy_nrf::saadc::Saadc;
-use embassy_nrf::temp::Temp;
 use embassy_nrf::wdt::WatchdogHandle;
 
 /// Faketec battery divider: 2x 1 MOhm, so P0.31 sees half the battery voltage.
@@ -51,15 +50,16 @@ const ADC_MAX: u32 = 4096;
 /// owns it and is the only one calling it.
 pub struct Faketec {
     pub adc: Saadc<'static, 1>,
-    /// nRF52840 on-die temperature sensor (±5 °C accuracy, 0.25 °C steps).
-    /// The chip barely self-heats, so it tracks the inside of the box.
-    pub temp: Temp<'static>,
+    /// Owns the clocks and the temperature sensor.
+    pub mpsl: &'static MultiprotocolServiceLayer<'static>,
+    /// Keeps the 32 MHz crystal running (USB needs it) while held.
+    pub hfclk: Option<Hfclk>,
     /// `None` if the watchdog couldn't be started (see `main.rs`).
     pub wdt: Option<WatchdogHandle>,
     /// From `reset_info_at_boot`.
     pub reset: ResetInfo,
-    /// Flash controller, for the saved settings.
-    pub nvmc: Nvmc<'static>,
+    /// For the saved settings and Bluetooth state.
+    pub flash: Flash<'static>,
 }
 
 impl loratool_core::Board for Faketec {
@@ -67,8 +67,13 @@ impl loratool_core::Board for Faketec {
         self.reset
     }
 
-    fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
-        save_settings(&mut self.nvmc, s)
+    async fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
+        save_settings(&mut self.flash, s).await
+    }
+
+    async fn save_ble(&mut self, b: &[u8; ble::STORED_LEN]) -> Result<(), ()> {
+        write_page(&mut self.flash, BLE_ADDR, b).await?;
+        if load_ble(&mut self.flash).as_ref() == Some(b) { Ok(()) } else { Err(()) }
     }
 
     fn reboot(&mut self) -> ! {
@@ -81,7 +86,7 @@ impl loratool_core::Board for Faketec {
 
     /// Factory-programmed 64-bit device ID (FICR), lower 32 bits.
     fn node_id(&self) -> u32 {
-        pac::FICR.deviceid(0).read()
+        node_id()
     }
 
     /// The main remaining draw once the radio sleeps is the 32 MHz crystal
@@ -101,19 +106,20 @@ impl loratool_core::Board for Faketec {
 
     async fn enter_low_power(&mut self) {
         if !pac::POWER.usbregstatus().read().vbusdetect() {
-            pac::CLOCK.tasks_hfclkstop().write_value(1);
+            self.hfclk = None;
         }
     }
 
     async fn exit_low_power(&mut self) {
-        pac::CLOCK.events_hfclkstarted().write_value(0);
-        pac::CLOCK.tasks_hfclkstart().write_value(1);
-        while pac::CLOCK.events_hfclkstarted().read() == 0 {}
+        if self.hfclk.is_none() {
+            self.hfclk = start_hfclk(self.mpsl).await;
+        }
     }
 
     async fn temperature_quarter_c(&mut self) -> Option<i16> {
-        // The sensor returns a fixed-point value; its raw bits are 0.25 °C units.
-        Some(self.temp.read().await.to_bits() as i16)
+        // On-die sensor (±5 °C accuracy), 0.25 °C units. The chip barely
+        // self-heats, so it tracks the inside of the box.
+        Some(self.mpsl.get_temperature().raw() as i16)
     }
 
     async fn battery_mv(&mut self) -> Option<u16> {
@@ -123,6 +129,18 @@ impl loratool_core::Board for Faketec {
         let raw = buf[0].max(0) as u32;
         Some((raw * ADC_FULL_SCALE_MV * VBAT_DIVIDER / ADC_MAX) as u16)
     }
+}
+
+pub fn node_id() -> u32 {
+    pac::FICR.deviceid(0).read()
+}
+
+/// Start the 32 MHz crystal and wait until it runs; it stops when the
+/// returned guard is dropped (unless Bluetooth needs it).
+pub async fn start_hfclk(mpsl: &MultiprotocolServiceLayer<'static>) -> Option<Hfclk> {
+    let guard = mpsl.request_hfclk().await.ok()?;
+    Hfclk::wait().await.ok()?;
+    Some(guard)
 }
 
 // ---- Reset reason and watchdog-reset counter ----
@@ -189,43 +207,62 @@ pub fn reset_info_at_boot(resetreas: u32) -> ResetInfo {
 
 // ---- Settings storage in flash ----
 
-use embassy_nrf::nvmc::{Nvmc, PAGE_SIZE};
-use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
+use loratool_core::ble;
+use nrf_mpsl::{Flash, Hfclk, MultiprotocolServiceLayer};
 use loratool_core::settings::Settings;
 
 /// One 4 KB flash page just below the UF2 bootloader (0xF4000), excluded
 /// from the application in `memory.x`. Flashing a UF2 only writes the pages
 /// the file contains, so saved settings survive firmware updates.
 const SETTINGS_ADDR: u32 = 0xF3000;
+/// The page below it: Bluetooth on/off and paired devices.
+const BLE_ADDR: u32 = 0xF2000;
+const PAGE_SIZE: u32 = 4096;
 
 /// Settings saved with `loratool.py`, or `None` (erased page,
 /// leftovers from another firmware, invalid values) -> use the defaults.
-pub fn load_settings(nvmc: &mut Nvmc<'static>) -> Option<Settings> {
+pub fn load_settings(flash: &mut Flash<'static>) -> Option<Settings> {
     let mut b = [0u8; Settings::STORED_LEN];
-    nvmc.read(SETTINGS_ADDR, &mut b).ok()?;
+    flash.read(SETTINGS_ADDR, &mut b).ok()?;
     Settings::from_bytes(&b)
+}
+
+/// Raw Bluetooth state (`ble::init` checks it).
+pub fn load_ble(flash: &mut Flash<'static>) -> Option<[u8; ble::STORED_LEN]> {
+    let mut b = [0u8; ble::STORED_LEN];
+    flash.read(BLE_ADDR, &mut b).ok()?;
+    Some(b)
+}
+
+/// Erase a page and write `b` at its start. MPSL runs this in slices between
+/// Bluetooth radio events, so connections survive it.
+async fn write_page<const N: usize>(flash: &mut Flash<'static>, addr: u32, b: &[u8; N]) -> Result<(), ()> {
+    // The driver copies whole words from the buffer: it must be aligned.
+    #[repr(C, align(4))]
+    struct Aligned<const N: usize>([u8; N]);
+    let b = Aligned(*b);
+    flash.erase(addr, addr + PAGE_SIZE).await.map_err(|_| ())?;
+    flash.write(addr, &b.0).await.map_err(|_| ())
 }
 
 /// Erase the page and write the settings; incomplete settings (e.g. after
 /// `clear`) just erase it, so the board boots unconfigured. Skipped if
 /// nothing would change, to spare the flash (rated ~10,000 erase cycles).
-/// The CPU stalls ~85 ms during the erase, which USB and the radio tolerate.
-pub fn save_settings(nvmc: &mut Nvmc<'static>, s: &Settings) -> Result<(), ()> {
-    let stored = load_settings(nvmc);
+async fn save_settings(flash: &mut Flash<'static>, s: &Settings) -> Result<(), ()> {
+    let stored = load_settings(flash);
     if !s.is_complete() {
         if stored.is_some() {
-            nvmc.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE as u32).map_err(|_| ())?;
+            flash.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE).await.map_err(|_| ())?;
         }
-        return if load_settings(nvmc).is_none() { Ok(()) } else { Err(()) };
+        return if load_settings(flash).is_none() { Ok(()) } else { Err(()) };
     }
     // Compare what would be stored (session-only fields like `sniff` aren't).
     if stored.map(|x| x.to_bytes()) == Some(s.to_bytes()) {
         return Ok(());
     }
-    nvmc.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE as u32).map_err(|_| ())?;
-    nvmc.write(SETTINGS_ADDR, &s.to_bytes()).map_err(|_| ())?;
+    write_page(flash, SETTINGS_ADDR, &s.to_bytes()).await?;
     // Read back to be sure.
-    if load_settings(nvmc).map(|x| x.to_bytes()) == Some(s.to_bytes()) { Ok(()) } else { Err(()) }
+    if load_settings(flash).map(|x| x.to_bytes()) == Some(s.to_bytes()) { Ok(()) } else { Err(()) }
 }
 
 // ---- Reboots ----

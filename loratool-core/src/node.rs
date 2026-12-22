@@ -261,7 +261,15 @@ enum Radio {
 async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio) {
     let on = radio == Radio::On;
     match req {
-        Request::Save => host::REPLY.signal(board.save_settings(&settings::get()).map_err(|_| "saving failed")),
+        Request::Save => {
+            host::REPLY.signal(board.save_settings(&settings::get()).await.map_err(|_| "saving failed"))
+        }
+        Request::SaveBle { reply } => {
+            let r = board.save_ble(&crate::ble::to_bytes()).await.map_err(|_| "saving failed");
+            if reply {
+                host::REPLY.signal(r);
+            }
+        }
         Request::Send(t) => host::REPLY.signal(match on {
             true => n.queue_text(board, &t),
             false => Err("radio is off (not configured, or low battery)"),
@@ -298,7 +306,9 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
         // Nobody to tell: the host doesn't wait for an answer, and logs are
         // muted in RNode mode.
         Request::HostSave(s) => {
-            let _ = settings::set(s).and_then(|_| board.save_settings(&s).map_err(|_| "saving failed"));
+            if settings::set(s).is_ok() {
+                let _ = board.save_settings(&s).await;
+            }
         }
         Request::Reboot => board.reboot(),
         Request::Bootloader => board.enter_bootloader(),
@@ -670,6 +680,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     // re-init afterwards, which `lora.init()` below does.
     let slept_since = Instant::now();
     lora.sleep(false).await?;
+    crate::ble::suspend(true);
     board.enter_low_power().await;
     loop {
         // Wait in chunks so the watchdog is fed; still serve the host.
@@ -687,6 +698,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
         info!("still low: {:?} mV", mv);
     }
     board.exit_low_power().await;
+    crate::ble::suspend(false);
     node.stats.lowbatt_s = node.stats.lowbatt_s.saturating_add(slept_since.elapsed().as_secs() as u32);
     lora.init().await?;
     let now = Instant::now();

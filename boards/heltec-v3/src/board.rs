@@ -13,6 +13,7 @@ use esp_hal::peripherals::{ADC1, GPIO1};
 use esp_hal::rtc_cntl::{Rtc, SocResetReason};
 use esp_hal::tsens::TemperatureSensor;
 use esp_storage::FlashStorage;
+use loratool_core::ble;
 use loratool_core::beacon::{ResetInfo, ResetReason};
 use loratool_core::settings::Settings;
 
@@ -23,6 +24,9 @@ pub const WATCHDOG_TIMEOUT_S: u64 = 300;
 /// Battery divider ratio from Meshtastic's `heltec_v3` variant (4.9, with a
 /// 1.045 correction). Calibrate against a multimeter if the reading is off.
 const VBAT_MULTIPLIER_X1000: u32 = 5120;
+
+/// Saved Bluetooth state: the next sector of the same partition.
+const BLE_ADDR: u32 = 0xA000;
 
 /// Saved settings: first 4 KB sector of the `nvs` partition (0x9000) in the
 /// default partition table espflash writes. Nothing else uses it: this
@@ -56,12 +60,16 @@ pub fn adc_ctrl_enable_level(idle: Level) -> Level {
     }
 }
 
+/// Lower 32 bits of the factory MAC address (eFuse).
+pub fn node_id() -> u32 {
+    let mac = esp_hal::efuse::base_mac_address();
+    let b = mac.as_bytes();
+    u32::from_be_bytes([b[2], b[3], b[4], b[5]])
+}
+
 impl loratool_core::Board for Heltec {
     fn node_id(&self) -> u32 {
-        // Lower 32 bits of the factory MAC address (eFuse).
-        let mac = esp_hal::efuse::base_mac_address();
-        let b = mac.as_bytes();
-        u32::from_be_bytes([b[2], b[3], b[4], b[5]])
+        node_id()
     }
 
     fn reset_info(&self) -> ResetInfo {
@@ -95,7 +103,7 @@ impl loratool_core::Board for Heltec {
         self.rtc.rwdt.feed();
     }
 
-    fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
+    async fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
         let stored = load_settings(&mut self.flash);
         if !s.is_complete() {
             if stored.is_some() {
@@ -110,6 +118,11 @@ impl loratool_core::Board for Heltec {
         // `FlashStorage::write` does the read-modify-erase-write of the sector.
         self.flash.write(SETTINGS_ADDR, &s.to_bytes()).map_err(|_| ())?;
         if load_settings(&mut self.flash).map(|x| x.to_bytes()) == Some(s.to_bytes()) { Ok(()) } else { Err(()) }
+    }
+
+    async fn save_ble(&mut self, b: &[u8; ble::STORED_LEN]) -> Result<(), ()> {
+        self.flash.write(BLE_ADDR, b).map_err(|_| ())?;
+        if load_ble(&mut self.flash).as_ref() == Some(b) { Ok(()) } else { Err(()) }
     }
 
     fn reboot(&mut self) -> ! {
@@ -129,6 +142,13 @@ pub fn load_settings(flash: &mut FlashStorage<'static>) -> Option<Settings> {
     let mut b = [0u8; Settings::STORED_LEN];
     flash.read(SETTINGS_ADDR, &mut b).ok()?;
     Settings::from_bytes(&b)
+}
+
+/// Raw Bluetooth state (`ble::init` checks it).
+pub fn load_ble(flash: &mut FlashStorage<'static>) -> Option<[u8; ble::STORED_LEN]> {
+    let mut b = [0u8; ble::STORED_LEN];
+    flash.read(BLE_ADDR, &mut b).ok()?;
+    Some(b)
 }
 
 // ---- Reset reason and watchdog-reset counter ----

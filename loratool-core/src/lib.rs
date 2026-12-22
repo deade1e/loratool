@@ -14,12 +14,14 @@
 //! - pass a random seed (hardware RNG),
 //! - implement [`Board`] (node id, battery, watchdog, low power, flash,
 //!   reboots),
+//! - spawn [`ble::run`] with its Bluetooth controller, if it has one,
 //! - feed its console's received bytes to [`host::Input`],
 //!
 //! then call [`run`], which owns the radio and the board from then on.
 //!
 //! Layout: `node` is the main loop; `repeater`, `beacon` and `battery` are
-//! the features it runs; `host`, `rnode` and `settings` are the interface to the host.
+//! the features it runs; `host`, `rnode`, `ble` and `settings` are the
+//! interface to the host.
 //!
 //! Embedded Rust primer for readers coming from std Rust:
 //! - `no_std`: no OS, no heap, no threads. Everything is statically sized
@@ -39,6 +41,7 @@
 mod airtime;
 mod battery;
 pub mod beacon;
+pub mod ble;
 mod board;
 pub mod config;
 mod csma;

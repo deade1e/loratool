@@ -30,7 +30,7 @@ pub static LOG_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
 
 fn write_line(args: core::fmt::Arguments) {
     // In RNode mode the port carries only binary KISS frames.
-    if rnode::active() {
+    if rnode::console_active() {
         return;
     }
     // Fixed-capacity string on the stack (no heap in no_std). Lines longer
@@ -141,7 +141,7 @@ pub async fn usb_task(driver: UsbDriver) {
                 };
                 let n = match select3(text, rnode::HOST_OUT.read(&mut kiss), ctrl.control_changed()).await {
                     // In RNode mode the port carries only KISS frames.
-                    Either3::First(_) if rnode::active() => continue,
+                    Either3::First(_) if rnode::console_active() => continue,
                     Either3::First(n) => &buf[..n],
                     Either3::Second(n) => &kiss[..n],
                     Either3::Third(()) if ctrl.dtr() && !text_ok => {

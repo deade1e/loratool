@@ -9,7 +9,8 @@
 //! are sent as [`Request`]s to the node, which owns the board; settings
 //! changes go through `settings::set`, which the node also watches.
 
-use crate::rnode::{self, FEND, HostAction};
+use crate::ble;
+use crate::rnode::{self, FEND, HostAction, Link};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -19,6 +20,8 @@ use embassy_sync::signal::Signal;
 pub(crate) enum Request {
     /// Save `settings::get()`; the result comes back on [`REPLY`].
     Save,
+    /// Save the Bluetooth state; the result comes back on [`REPLY`] if `reply`.
+    SaveBle { reply: bool },
     /// Queue a text message; the result comes back on [`REPLY`].
     Send(Text),
     /// Status for the host; the answer comes back on [`INFO_REPLY`].
@@ -46,7 +49,7 @@ pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str
 pub(crate) const INFO_LEN: usize = crate::beacon::LEN + 1 + 4 + 4;
 pub(crate) static INFO_REPLY: Signal<CriticalSectionRawMutex, [u8; INFO_LEN]> = Signal::new();
 
-/// KISS input from the host. One per console (e.g. per serial port).
+/// KISS input from the host. One per link (serial port, Bluetooth connection).
 pub struct Input {
     kiss: rnode::Decoder,
 }
@@ -58,15 +61,21 @@ impl Default for Input {
 }
 
 impl Input {
+    /// For the board's console (USB serial).
     pub const fn new() -> Self {
-        Self { kiss: rnode::Decoder::new() }
+        Self { kiss: rnode::Decoder::new(Link::Console) }
+    }
+
+    /// For a Bluetooth connection.
+    pub(crate) const fn ble() -> Self {
+        Self { kiss: rnode::Decoder::new(Link::Ble) }
     }
 
     /// Process received bytes. Anything before the first KISS frame byte is
     /// ignored; from then on bytes go to the KISS decoder.
     pub async fn feed(&mut self, bytes: &[u8]) {
         for &c in bytes {
-            if c != FEND && !rnode::active() {
+            if c != FEND && !rnode::owned_by(self.kiss.link()) {
                 continue;
             }
             match self.kiss.feed(c).await {
@@ -79,6 +88,19 @@ impl Input {
                     REPLY.reset();
                     REQUESTS.send(Request::Save).await;
                     rnode::hw_reply(rnode::HW_SAVE, REPLY.wait().await).await;
+                }
+                HostAction::Ble { cmd, hw } => {
+                    let mut r = Ok(());
+                    if ble::command(cmd) {
+                        REPLY.reset();
+                        REQUESTS.send(Request::SaveBle { reply: true }).await;
+                        r = REPLY.wait().await;
+                    }
+                    match r {
+                        _ if !hw => {} // RNode's command has no reply
+                        Ok(()) => rnode::hw_reply_data(rnode::HW_BLUETOOTH, &ble::status()).await,
+                        Err(_) => rnode::hw_reply(rnode::HW_BLUETOOTH, r).await,
+                    }
                 }
                 HostAction::HwInfo => {
                     INFO_REPLY.reset();

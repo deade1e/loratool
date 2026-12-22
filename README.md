@@ -3,7 +3,7 @@
 An **RNode-compatible LoRa tool firmware**, written in Rust with [Embassy](https://embassy.dev/)
 and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
 
-- **RNode modem** over USB: [Reticulum](https://reticulum.network/) and other RNode software
+- **RNode modem** over USB or Bluetooth LE: [Reticulum](https://reticulum.network/) and other RNode software
   use it as their radio, interoperating with real RNodes (see [RNode mode](#rnode-mode-reticulum)).
 - **Listener**: logs every frame on a LoRa channel as a machine-readable line, and sends text.
 - **Status beacons**: battery, temperature, uptime and counters, to monitor nodes you can't reach.
@@ -54,9 +54,23 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   bytes are plain KISS parameters (TXDELAY, SLOTTIME...) and are ignored. A host's
   `CONF_SAVE` saves its radio settings as the board's. Implicit-header mode (`CMD_IMPLICIT`, fixed frame length) is supported. `rnodeconf -i` / `-c` show the device (as an unsigned homebrew RNode, serial = node id, with
   the saved radio settings as its TNC config) and `rnodeconf -T` saves radio settings; `-N`
-  erases them (like `loratool.py clear`). Not supported: Bluetooth, display, `rnodeconf` signing and firmware updates.
+  erases them (like `loratool.py clear`). Not supported: display, `rnodeconf` signing and firmware updates.
 - Tested: Reticulum 1.2.9 `rnprobe` between two loratool boards (Faketec, Heltec V3),
   3/3 replies over LoRa.
+
+### Bluetooth
+
+Off by default. Enabling and pairing are done over USB:
+
+```
+tools/loratool.py PORT bluetooth pair     # turns it on, then shows the PIN
+tools/loratool.py PORT bluetooth on | off | unpair | status
+```
+
+`rnodeconf -b` / `-B` / `-p` work too. The board shows up as `RNode XXXX`. Pairing is open
+for 2 minutes with a random PIN; only paired devices (up to 4) can use the board. A
+Bluetooth host takes over from a USB one, and USB is ignored until it disconnects.
+Not tested with a phone yet.
 
 KISS vs RNode framing and "TNC mode": [`docs/kiss-and-rnode.md`](docs/kiss-and-rnode.md).
 Protocol notes: [`docs/rnode-protocol-notes.md`](docs/rnode-protocol-notes.md).

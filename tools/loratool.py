@@ -9,6 +9,7 @@ Talks KISS to the board: loratool's commands travel in KISS SetHardware
   loratool.py PORT preset                  (list)
   loratool.py PORT preset mc-eu-uk-narrow
   loratool.py PORT send hello
+  loratool.py PORT bluetooth on | off | pair | unpair | status
   loratool.py PORT clear | save | reboot | dfu | info
 
 Changes are applied and saved unless --no-save is given.
@@ -23,7 +24,9 @@ import serial
 
 FEND, FESC, TFEND, TFESC = 0xC0, 0xDB, 0xDC, 0xDD
 CMD_HW, CMD_LEAVE = 0x06, 0x0A
-HW_INFO, HW_GET, HW_SET, HW_SAVE, HW_SEND, HW_REBOOT, HW_BOOTLOADER = range(1, 8)
+HW_INFO, HW_GET, HW_SET, HW_SAVE, HW_SEND, HW_REBOOT, HW_BOOTLOADER, HW_BLUETOOTH, HW_PAIRING = range(1, 10)
+BLUETOOTH = {"off": b"\0", "on": b"\1", "pair": b"\2", "unpair": b"\3", "status": b""}
+PAIR_WINDOW_S = 120  # ble.rs
 
 BANDWIDTHS_HZ = [7_810, 10_420, 15_630, 20_830, 31_250, 41_670, 62_500, 125_000, 250_000, 500_000]
 TEXT_MAX = 255 - 7  # text.rs: MAX_LEN = 255 - HEADER
@@ -255,7 +258,7 @@ class Board:
                 self.buf += self.s.read(4096)
                 if any(f[:2] == bytes([CMD_HW, HW_GET]) for f in self.frames()):
                     return
-        sys.exit("no reply from the board (not loratool, or wrong port?)")
+        sys.exit("no reply from the board (not loratool, wrong port, or in use over Bluetooth?)")
 
     def frame(self, cmd, data=b""):
         esc = bytearray()
@@ -293,7 +296,10 @@ class Board:
         """Send a SetHardware command; return the reply data or exit with the
         board's error."""
         self.frame(CMD_HW, bytes([op]) + data)
-        end = time.time() + self.timeout
+        return self.reply(op, self.timeout, "no reply from the board (not loratool, or wrong port?)")
+
+    def reply(self, op, timeout, error):
+        end = time.time() + timeout
         while time.time() < end:
             self.buf += self.s.read(4096)
             for f in self.frames():
@@ -301,7 +307,7 @@ class Board:
                     if f[2] != 0:
                         sys.exit("board: " + f[3:].decode(errors="replace"))
                     return f[3:]
-        sys.exit("no reply from the board (not loratool, or wrong port?)")
+        sys.exit(error)
 
     def close(self, leave=True):
         if leave:
@@ -325,6 +331,20 @@ def apply(b, s, save):
         print(f"{state}: {fmt(s)}")
 
 
+def bluetooth(b, action):
+    on, bonds = b.hw(HW_BLUETOOTH, BLUETOOTH[action])
+    print(f"bluetooth {'on' if on else 'off'}, {bonds} paired")
+    if action != "pair":
+        return
+    print("now pair with \"RNode XXXX\" from the phone or PC (Ctrl-C to cancel)")
+    while True:
+        r = b.reply(HW_PAIRING, PAIR_WINDOW_S, "nobody paired in time")
+        if not r:
+            print("paired")
+            return
+        print(f"PIN: {int.from_bytes(r, 'big'):06}")
+
+
 def main():
     p = argparse.ArgumentParser(description="Configure a loratool board over USB serial.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -339,6 +359,8 @@ def main():
     sp.add_argument("pairs", nargs="+", metavar="KEY VALUE")
     pp = sub.add_parser("preset", help="list presets, or apply one")
     pp.add_argument("name", nargs="?")
+    bt = sub.add_parser("bluetooth", help="Bluetooth on/off, pair a device, forget all devices")
+    bt.add_argument("action", choices=BLUETOOTH)
     sub.add_parser("clear", help="unset everything (radio off)")
     sub.add_parser("save", help="save the current settings")
     tp = sub.add_parser("send", help="transmit a text message")
@@ -398,6 +420,8 @@ def main():
             s = decode(b.hw(HW_GET))
             b.hw(HW_SAVE)
             print("saved" if not missing(s) else "stored settings erased: the board will boot unconfigured")
+        elif a.cmd == "bluetooth":
+            bluetooth(b, a.action)
         elif a.cmd == "send":
             t = " ".join(a.text).encode()
             if len(t) > TEXT_MAX:
@@ -408,6 +432,8 @@ def main():
             b.hw(HW_REBOOT if a.cmd == "reboot" else HW_BOOTLOADER)
             leave = False
             print("rebooting" + (" into the bootloader" if a.cmd == "dfu" else ""))
+    except KeyboardInterrupt:
+        sys.exit("cancelled")
     finally:
         b.close(leave)
 

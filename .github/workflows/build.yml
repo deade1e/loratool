@@ -26,7 +26,11 @@ jobs:
         with:
           workspaces: boards/faketec-nrf52840
           key: ${{ matrix.radio }}
+      - name: Headers for the Bluetooth controller's bindings
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev libnewlib-dev
       - name: Build
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS: -isystem /usr/include/newlib
         run: cargo build --release ${{ matrix.features }}
       - name: Convert to UF2
         run: |

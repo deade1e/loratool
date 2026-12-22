@@ -56,7 +56,13 @@ pub trait Board {
 
     /// Store complete settings in non-volatile memory, or erase the stored
     /// settings when `s` is incomplete (the board then boots unconfigured).
-    fn save_settings(&mut self, s: &Settings) -> Result<(), ()>;
+    fn save_settings(&mut self, s: &Settings) -> impl Future<Output = Result<(), ()>>;
+
+    /// Store the Bluetooth state (on/off, paired devices); the board passes
+    /// it to [`crate::ble::init`] at boot. Default: no Bluetooth, fails.
+    fn save_ble(&mut self, _b: &[u8; crate::ble::STORED_LEN]) -> impl Future<Output = Result<(), ()>> {
+        async { Err(()) }
+    }
 
     /// Restart the board.
     fn reboot(&mut self) -> !;

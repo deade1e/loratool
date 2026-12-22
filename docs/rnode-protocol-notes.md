@@ -74,5 +74,5 @@ symbols = max(18, ceil(24 ms / symbol_time_ms)); if bitrate > LORA_FAST_THRESHOL
 24 ms target is reduced by 18 ms. (SF8/62.5 kHz -> 18 symbols.)
 
 ## Design decisions agreed
-- USB only, no BLE. Board console must switch to a pure binary KISS mode (no logs/shell
+- USB and BLE (Nordic UART Service). Board console must switch to a pure binary KISS mode (no logs/shell
   text) while in RNode mode.

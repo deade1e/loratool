@@ -14,8 +14,13 @@ embassy-futures = "0.1"
 embassy-sync = "0.9"
 heapless = "0.9"
 log = "0.4"
+# Bluetooth LE host stack (ble.rs), generic over the board's controller.
+trouble-host = { version = "0.8", default-features = false, features = ["peripheral", "gatt", "derive", "security", "default-packet-pool"] }
 # MD5 for the RNode device-info checksum rnodeconf checks (rom.rs).
 md-5 = { version = "0.10", default-features = false }
+
+# Used by the code trouble-host's GATT macros generate.
+static_cell = "2"
 
 # Host (`cargo test`) implementations of what a board normally provides:
 # a critical section and a time driver. Not used in firmware builds.

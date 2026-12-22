@@ -14,17 +14,20 @@ lora-phy = { git = "https://github.com/lora-rs/lora-rs", rev = "fdc0f74" }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
 embassy-time = "0.5"
 embassy-nrf = { version = "0.11", features = ["nrf52840", "time-driver-rtc1", "gpiote", "time", "unstable-pac", "nfc-pins-as-gpio"] }
+# Nordic's Bluetooth LE controller and the layer below it (MPSL), which owns
+# the clocks, the temperature sensor and flash writes, and provides the
+# critical sections. The BLE host stack is in loratool-core.
+nrf-sdc = { version = "0.4", features = ["nrf52840", "peripheral"] }
+nrf-mpsl = { version = "0.4", features = ["nrf52840", "critical-section-impl"] }
 embassy-sync = "0.9"
 embassy-futures = "0.1"
 # 0.6 matches the embassy-usb-driver version embassy-nrf 0.11 implements.
 embassy-usb = "0.6"
 embedded-hal-bus = { version = "0.3", features = ["async"] }
-cortex-m = { version = "0.7.7", features = ["inline-asm", "critical-section-single-core"] }
+cortex-m = { version = "0.7.7", features = ["inline-asm"] }
 cortex-m-rt = "0.7.3"
 heapless = "0.9"
 static_cell = "2"
-# Flash read/write traits implemented by embassy-nrf's NVMC driver.
-embedded-storage = "0.3"
 log = "0.4"
 
 [features]

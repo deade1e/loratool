@@ -24,7 +24,7 @@ static OUT_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
 
 fn write_line(args: core::fmt::Arguments) {
     // In RNode mode the port carries only binary KISS frames.
-    if rnode::active() {
+    if rnode::console_active() {
         return;
     }
     // Fixed-capacity string on the stack (no heap), big enough for a full
@@ -83,7 +83,7 @@ pub async fn uart_task(uart: Uart<'static, Async>) {
             // Text logs, or binary KISS frames when a host drives the
             // board as an RNode (logs are discarded then).
             let data = match select(OUT_PIPE.read(&mut buf), rnode::HOST_OUT.read(&mut kiss)).await {
-                Either::First(_) if rnode::active() => continue,
+                Either::First(_) if rnode::console_active() => continue,
                 Either::First(n) => &buf[..n],
                 Either::Second(n) => &kiss[..n],
             };

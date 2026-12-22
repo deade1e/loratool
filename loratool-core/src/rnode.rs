@@ -1,4 +1,4 @@
-//! RNode-compatible modem mode (USB serial only), so Reticulum (and other
+//! RNode-compatible modem mode (USB serial or Bluetooth LE), so Reticulum (and other
 //! software that speaks the RNode protocol) can use a loratool board as its
 //! radio. Protocol details: `docs/rnode-protocol-notes.md`, taken from the
 //! official RNode firmware and Reticulum's `RNodeInterface`.
@@ -7,6 +7,9 @@
 //! first KISS frame byte (`0xC0`) arrives; it then carries only binary KISS
 //! frames and logs are muted. It ends with the host's `LEAVE` command, when
 //! the host closes the port (boards that can tell), or a reboot.
+//!
+//! One host at a time: a Bluetooth host takes over from a USB one, and USB
+//! input is ignored until it disconnects.
 //!
 //! While active, the node stops repeating and beaconing: received frames go
 //! to the host, frames from the host go on air. Plain KISS programs get raw
@@ -18,6 +21,7 @@
 //! loratool's own commands (`HW_*`), used by `tools/loratool.py`. After
 //! DETECT, `0x06` is RNode's RADIO_STATE.
 
+use crate::ble::Command;
 use crate::rom::{ROM_LEN, Rom, TncConfig};
 use crate::settings::{self, Settings};
 use core::cell::RefCell;
@@ -62,6 +66,12 @@ const CMD_BOARD: u8 = 0x47;
 const CMD_PLATFORM: u8 = 0x48;
 const CMD_MCU: u8 = 0x49;
 const CMD_FW_VERSION: u8 = 0x50;
+/// 0 = Bluetooth off, 1 = on, 2 = pair (`rnodeconf -B`, `-b`, `-p`).
+const CMD_BT_CTRL: u8 = 0x46;
+/// Pairing PIN for the user, u32 BE.
+const CMD_BT_PIN: u8 = 0x62;
+/// 1 = forget all paired devices.
+const CMD_BT_UNPAIR: u8 = 0x70;
 const CMD_ROM_READ: u8 = 0x51;
 const CMD_CONF_SAVE: u8 = 0x53;
 const CMD_CONF_DELETE: u8 = 0x54;
@@ -101,9 +111,19 @@ impl Platform {
 
 // ---- Mode state ----
 
+/// What a host is connected through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Link {
+    /// The board's serial console (USB).
+    Console,
+    Ble,
+}
+
 #[derive(Clone, Copy)]
 struct State {
     active: bool,
+    /// Link of the host in charge, while active.
+    link: Link,
     radio_on: bool,
     platform: Platform,
     /// Host-provided radio settings (never saved).
@@ -122,6 +142,7 @@ struct State {
 
 static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State {
     active: false,
+    link: Link::Console,
     radio_on: false,
     platform: Platform::Nrf52,
     settings: Settings::UNCONFIGURED,
@@ -131,35 +152,74 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCel
     detected: false,
 }));
 
-/// Everything for the host in RNode mode (command replies, received
-/// packets). The board's console task sends it out.
+/// Everything for a host on the console in RNode mode (command replies,
+/// received packets). The board's console task sends it out.
 pub static HOST_OUT: Pipe<CriticalSectionRawMutex, 2048> = Pipe::new();
+/// Same for a Bluetooth host; sent out by `ble.rs`.
+pub(crate) static BLE_OUT: Pipe<CriticalSectionRawMutex, 2048> = Pipe::new();
 
 /// Board init: which platform/MCU bytes to report.
 pub fn set_platform(p: Platform) {
     STATE.lock(|s| s.borrow_mut().platform = p);
 }
 
-/// Is the console in RNode mode? Boards mute their logs while it is.
-pub fn active() -> bool {
+/// Does a host (on any link) drive the board?
+pub(crate) fn active() -> bool {
     STATE.lock(|s| s.borrow().active)
 }
 
-/// The host went away (e.g. closed the port): back to normal operation.
-pub fn host_disconnected() {
-    leave();
+/// Is the host on this link in charge?
+pub(crate) fn owned_by(link: Link) -> bool {
+    STATE.lock(|s| {
+        let s = s.borrow();
+        s.active && s.link == link
+    })
 }
 
-fn enter() {
+/// Is the console in RNode mode? Boards mute their logs while it is.
+pub fn console_active() -> bool {
+    owned_by(Link::Console)
+}
+
+/// The console's host went away (e.g. closed the port): back to normal operation.
+pub fn host_disconnected() {
+    if owned_by(Link::Console) {
+        leave();
+    }
+}
+
+/// Same for the Bluetooth host.
+pub(crate) fn ble_disconnected() {
+    if owned_by(Link::Ble) {
+        leave();
+    }
+    BLE_OUT.clear();
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Enter {
+    /// This link is now in charge (its decoder must start afresh).
+    New,
+    /// It already was.
+    Already,
+    /// A Bluetooth host is in charge.
+    Refused,
+}
+
+fn enter(link: Link) -> Enter {
     let base = settings::get();
     // Returns whether we just entered (the closure's `return` only leaves
     // the closure: without this flag every FEND restarted the radio).
     let entered = STATE.lock(|s| {
         let mut s = s.borrow_mut();
-        if s.active {
-            return false;
+        if s.active && s.link == link {
+            return Enter::Already;
+        }
+        if s.active && link == Link::Console {
+            return Enter::Refused;
         }
         s.active = true;
+        s.link = link;
         // Start with the saved radio settings and the radio on (if they
         // are complete), so plain KISS programs work as is; an RNode host
         // sets its own after DETECT.
@@ -170,11 +230,12 @@ fn enter() {
         s.st_alock = 0;
         s.lt_alock = 0;
         s.promisc = false;
-        true
+        Enter::New
     });
-    if entered {
+    if entered == Enter::New {
         settings::CHANGED.signal(());
     }
+    entered
 }
 
 /// The board's settings as KISS mode uses them. RNode framing: sync word
@@ -261,9 +322,17 @@ fn encode(cmd: u8, payload: &[u8]) -> heapless::Vec<u8, { 2 * MTU + 4 }> {
     buf
 }
 
+/// The output of the link in charge.
+fn out() -> &'static Pipe<CriticalSectionRawMutex, 2048> {
+    match STATE.lock(|s| s.borrow().link) {
+        Link::Console => &HOST_OUT,
+        Link::Ble => &BLE_OUT,
+    }
+}
+
 /// Write one frame to the host (waits for room: the host is reading).
 async fn send(cmd: u8, payload: &[u8]) {
-    HOST_OUT.write_all(&encode(cmd, payload)).await;
+    out().write_all(&encode(cmd, payload)).await;
 }
 
 /// Same, but never waits: used from the radio loop for received packets
@@ -275,11 +344,15 @@ fn try_send(cmd: u8, payload: &[u8]) {
     if cmd != CMD_DATA && !STATE.lock(|s| s.borrow().detected) {
         return;
     }
+    try_write(out(), cmd, payload);
+}
+
+fn try_write(pipe: &Pipe<CriticalSectionRawMutex, 2048>, cmd: u8, payload: &[u8]) {
     let buf = encode(cmd, payload);
     // `try_write_all`, not `try_write`: the latter stops at the ring buffer's
     // wrap-around point, which silently cut frames short.
-    if HOST_OUT.free_capacity() >= buf.len() {
-        let _ = HOST_OUT.try_write_all(&buf);
+    if pipe.free_capacity() >= buf.len() {
+        let _ = pipe.try_write_all(&buf);
     }
 }
 
@@ -294,6 +367,8 @@ pub(crate) enum HostAction {
     Bootloader,
     /// Apply and save these settings (CONF_SAVE, CONF_DELETE).
     Save(Settings),
+    /// Bluetooth command from the console; `hw`: reply as SetHardware.
+    Ble { cmd: Command, hw: bool },
     /// SetHardware INFO: ask the node for its status, then [`hw_reply_data`].
     HwInfo,
     /// SetHardware SAVE: save `settings::get()`, then [`hw_reply`].
@@ -303,22 +378,21 @@ pub(crate) enum HostAction {
 }
 
 /// KISS frame decoder for the console's input. One per console.
-pub struct Decoder {
+pub(crate) struct Decoder {
+    link: Link,
     in_frame: bool,
     escape: bool,
     cmd: Option<u8>,
     buf: heapless::Vec<u8, MTU>,
 }
 
-impl Default for Decoder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Decoder {
-    pub const fn new() -> Self {
-        Self { in_frame: false, escape: false, cmd: None, buf: heapless::Vec::new() }
+    pub(crate) const fn new(link: Link) -> Self {
+        Self { link, in_frame: false, escape: false, cmd: None, buf: heapless::Vec::new() }
+    }
+
+    pub(crate) fn link(&self) -> Link {
+        self.link
     }
 
     /// Feed one byte from the host. On the closing FEND of a complete frame,
@@ -360,13 +434,18 @@ impl Decoder {
     }
 
     /// Feed host bytes in RNode mode (enters it on the first FEND). Replies go
-    /// to [`HOST_OUT`]; packets and resets are returned for the node.
+    /// to the link's output; packets and resets are returned for the node.
     pub(crate) async fn feed(&mut self, b: u8) -> HostAction {
         if b == FEND {
-            enter();
+            match enter(self.link) {
+                // Whatever was left from before another host took over.
+                Enter::New => *self = Self::new(self.link),
+                Enter::Already => {}
+                Enter::Refused => return HostAction::None,
+            }
         }
         match self.push(b) {
-            Some((cmd, payload)) => handle(cmd, &payload).await,
+            Some((cmd, payload)) => handle(self.link, cmd, &payload).await,
             None => HostAction::None,
         }
     }
@@ -409,7 +488,7 @@ fn normalize(s: &mut State) {
     }
 }
 
-async fn handle(cmd: u8, p: &[u8]) -> HostAction {
+async fn handle(link: Link, cmd: u8, p: &[u8]) -> HostAction {
     let arg = p.first().copied();
     match cmd {
         CMD_DATA => {
@@ -426,7 +505,7 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
         }
         // Plain KISS (no DETECT): 0x06 is KISS SetHardware, loratool's
         // configuration commands.
-        CMD_RADIO_STATE if !STATE.lock(|s| s.borrow().detected) => return hw(p).await,
+        CMD_RADIO_STATE if !STATE.lock(|s| s.borrow().detected) => return hw(link, p).await,
         // Plain KISS program (no DETECT): these bytes are its KISS
         // parameters, not radio settings. Ignored, no reply (like a TNC).
         CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_IMPLICIT
@@ -553,8 +632,18 @@ async fn handle(cmd: u8, p: &[u8]) -> HostAction {
             }
         }
         CMD_LEAVE => leave(),
+        CMD_BT_CTRL | CMD_BT_UNPAIR if link == Link::Console && STATE.lock(|s| s.borrow().detected) => {
+            let cmd = match (cmd, arg) {
+                (CMD_BT_CTRL, Some(0x00)) => Command::Off,
+                (CMD_BT_CTRL, Some(0x01)) => Command::On,
+                (CMD_BT_CTRL, Some(0x02)) => Command::Pair,
+                (CMD_BT_UNPAIR, Some(0x01)) => Command::Unpair,
+                _ => return HostAction::None,
+            };
+            return HostAction::Ble { cmd, hw: false };
+        }
         CMD_RESET if arg == Some(RESET_BYTE) => return HostAction::Reboot,
-        // Stats, display, Bluetooth, ROM, firmware update...: not supported.
+        // Stats, display, ROM writes, firmware update...: not supported.
         _ => {}
     }
     HostAction::None
@@ -589,7 +678,38 @@ pub(crate) const HW_SEND: u8 = 0x05;
 const HW_REBOOT: u8 = 0x06;
 const HW_BOOTLOADER: u8 = 0x07;
 
-async fn hw(p: &[u8]) -> HostAction {
+/// <- 0 off, 1 on, 2 pair, 3 forget all devices, nothing = query. Console only.
+/// -> on/off (u8), paired devices (u8).
+pub(crate) const HW_BLUETOOTH: u8 = 0x08;
+/// Sent unasked while pairing: PIN (u32 BE), then nothing = paired, or an error.
+const HW_PAIRING: u8 = 0x09;
+
+/// Pairing progress, for the console's user.
+pub(crate) enum Pairing {
+    Pin(u32),
+    Done,
+    Failed,
+}
+
+/// Always to the console, never over Bluetooth. An RNode host only knows the PIN.
+pub(crate) fn pairing(p: Pairing) {
+    if !console_active() {
+        return;
+    }
+    let rnode = STATE.lock(|s| s.borrow().detected);
+    match p {
+        Pairing::Pin(pin) if rnode => try_write(&HOST_OUT, CMD_BT_PIN, &pin.to_be_bytes()),
+        _ if rnode => {}
+        Pairing::Pin(pin) => {
+            let [a, b, c, d] = pin.to_be_bytes();
+            try_write(&HOST_OUT, CMD_RADIO_STATE, &[HW_PAIRING, 0, a, b, c, d]);
+        }
+        Pairing::Done => try_write(&HOST_OUT, CMD_RADIO_STATE, &[HW_PAIRING, 0]),
+        Pairing::Failed => try_write(&HOST_OUT, CMD_RADIO_STATE, b"\x09\x01pairing failed"),
+    }
+}
+
+async fn hw(link: Link, p: &[u8]) -> HostAction {
     let Some((&op, data)) = p.split_first() else {
         return HostAction::None;
     };
@@ -614,6 +734,21 @@ async fn hw(p: &[u8]) -> HostAction {
             hw_reply(op, r).await;
         }
         HW_SAVE => return HostAction::HwSave,
+        HW_BLUETOOTH if link == Link::Ble => hw_reply(op, Err("only over USB")).await,
+        HW_BLUETOOTH => {
+            let cmd = match data.first() {
+                None => Command::Status,
+                Some(0) => Command::Off,
+                Some(1) => Command::On,
+                Some(2) => Command::Pair,
+                Some(3) => Command::Unpair,
+                Some(_) => {
+                    hw_reply(op, Err("unknown Bluetooth command")).await;
+                    return HostAction::None;
+                }
+            };
+            return HostAction::Ble { cmd, hw: true };
+        }
         HW_SEND => match core::str::from_utf8(data).ok().and_then(|t| crate::host::Text::try_from(t).ok()) {
             Some(t) if !t.is_empty() => return HostAction::HwSend(t),
             _ => hw_reply(op, Err("text empty, too long or not UTF-8")).await,
@@ -868,7 +1003,7 @@ mod tests {
 
     #[test]
     fn kiss_decoding() {
-        let mut d = Decoder::new();
+        let mut d = Decoder::new(Link::Console);
         // Reticulum's detect bundle.
         let f = feed_all(&mut d, &[0xC0, 0x08, 0x73, 0xC0, 0x50, 0x00, 0xC0, 0x48, 0x00, 0xC0, 0x49, 0x00, 0xC0]);
         assert_eq!(f.len(), 4);
@@ -911,12 +1046,29 @@ mod tests {
             n += HOST_OUT.try_read(&mut sink[..1900 - n]).unwrap();
         }
         let packet: heapless::Vec<u8, MTU> = (0..400u16).map(|i| (i * 7) as u8).collect();
-        try_send(CMD_DATA, &packet);
+        try_write(&HOST_OUT, CMD_DATA, &packet);
         let mut got: heapless::Vec<u8, 1024> = heapless::Vec::new();
         while let Ok(k) = HOST_OUT.try_read(&mut sink) {
             let _ = got.extend_from_slice(&sink[..k]);
         }
         assert_eq!(got.as_slice(), encode(CMD_DATA, &packet).as_slice());
+    }
+
+    /// Bluetooth takes over from USB; USB is refused until it's gone.
+    #[test]
+    fn one_host_at_a_time() {
+        assert_eq!(enter(Link::Console), Enter::New);
+        assert_eq!(enter(Link::Console), Enter::Already);
+        assert_eq!(enter(Link::Ble), Enter::New);
+        assert!(!console_active());
+        assert_eq!(enter(Link::Console), Enter::Refused);
+        host_disconnected(); // the USB port closing changes nothing
+        assert!(owned_by(Link::Ble));
+        ble_disconnected();
+        assert!(!active());
+        assert_eq!(enter(Link::Console), Enter::New);
+        host_disconnected();
+        assert!(!active());
     }
 
     #[test]

@@ -32,7 +32,9 @@ use log::error;
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use loratool_core::settings;
+use loratool_core::{ble, settings};
+use esp_radio::ble::controller::BleConnector;
+use trouble_host::prelude::ExternalController;
 
 // App descriptor the ESP-IDF second-stage bootloader (written by espflash)
 // checks before starting the firmware.
@@ -48,9 +50,23 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     esp_hal::system::software_reset()
 }
 
+/// Bluetooth. The controller is started only once it's enabled, since it
+/// draws power from then on, even when turned off again (until a reboot).
+#[embassy_executor::task]
+async fn ble_task(bt: esp_hal::peripherals::BT<'static>) {
+    ble::wait_enabled().await;
+    match BleConnector::new(bt, Default::default()) {
+        Ok(c) => ble::run(ExternalController::<_, 20>::new(c), node_id()).await,
+        Err(e) => error!("bluetooth init failed: {:?}", e),
+    }
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
     let p = esp_hal::init(esp_hal::Config::default());
+
+    // Heap, used only by the Bluetooth controller.
+    esp_alloc::heap_allocator!(size: 72 * 1024);
 
     // Embassy runtime: esp-rtos drives the executor and timers from TIMG0.
     let timg0 = TimerGroup::new(p.TIMG0);
@@ -82,6 +98,10 @@ async fn main(spawner: Spawner) {
     if let Some(s) = saved {
         let _ = settings::init(s);
     }
+    if let Some(b) = load_ble(&mut flash) {
+        ble::init(&b);
+    }
+    spawner.spawn(ble_task(p.BT).unwrap());
 
     // Random seed for the back-off delays.
     let seed = esp_hal::rng::Rng::new().random();
