@@ -50,6 +50,7 @@ pub mod host;
 mod node;
 mod repeater;
 pub mod rnode;
+pub mod rns;
 mod rom;
 pub mod settings;
 pub mod text;

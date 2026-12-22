@@ -18,6 +18,10 @@ log = "0.4"
 trouble-host = { version = "0.8", default-features = false, features = ["peripheral", "gatt", "derive", "security", "default-packet-pool"] }
 # MD5 for the RNode device-info checksum rnodeconf checks (rom.rs).
 md-5 = { version = "0.10", default-features = false }
+# Reticulum identities and hashes (rns/). `hazmat`: X25519 public key without
+# a separate X25519 crate.
+ed25519-dalek = { version = "2.1", default-features = false, features = ["hazmat"] }
+sha2 = { version = "0.10", default-features = false }
 
 # Used by the code trouble-host's GATT macros generate.
 static_cell = "2"
