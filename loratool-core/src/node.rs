@@ -215,7 +215,13 @@ impl Node {
             && let Some(packet) = self.rnode_rx.push(buf)
         {
             let random = self.rng.next();
-            self.transport.on_packet(&packet, now, random);
+            let airtime = |len| rnode::airtime_ms(s, len);
+            if let Some(out) = self.transport.on_packet(&packet, now, random, airtime) {
+                if QUEUE_LEN - self.queue.len() < 2 {
+                    self.stats.queue_full += 1;
+                }
+                self.queue_packet(&out, false);
+            }
         }
         match self.repeater.on_frame(h, now, s.repeat, self.queue.is_full()) {
             Verdict::Duplicate => self.stats.dup += 1,
@@ -330,6 +336,8 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
                 let mut t = [0u8; host::TRANSPORT_INFO_LEN];
                 t[1..17].copy_from_slice(n.transport.id().unwrap_or(&[0; 16]));
                 t[17] = n.transport.path_count() as u8;
+                t[18] = n.transport.link_count() as u8;
+                t[19..].copy_from_slice(&n.transport.forwarded().to_le_bytes());
                 t
             });
             host::INFO_REPLY.signal((b, transport));

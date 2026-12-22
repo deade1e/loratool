@@ -80,10 +80,20 @@ pub fn hash_of(public: &[u8; PUBLIC_LEN]) -> Hash {
 
 /// Is `signature` over `message` by the identity with this public key?
 pub fn verify(public: &[u8; PUBLIC_LEN], message: &[u8], signature: &[u8; SIGNATURE_LEN]) -> bool {
+    verify_with(&signing_key(public), message, signature)
+}
+
+/// The Ed25519 half of a public key.
+pub fn signing_key(public: &[u8; PUBLIC_LEN]) -> [u8; 32] {
     let mut key = [0; 32];
     key.copy_from_slice(&public[32..]);
+    key
+}
+
+/// Like [`verify`], with only the Ed25519 key.
+pub fn verify_with(key: &[u8; 32], message: &[u8], signature: &[u8; SIGNATURE_LEN]) -> bool {
     // `verify_strict` also refuses the few weak keys anyone could sign for.
-    VerifyingKey::from_bytes(&key).is_ok_and(|k| k.verify_strict(message, &Signature::from_bytes(signature)).is_ok())
+    VerifyingKey::from_bytes(key).is_ok_and(|k| k.verify_strict(message, &Signature::from_bytes(signature)).is_ok())
 }
 
 #[cfg(test)]

@@ -46,9 +46,10 @@ pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str
 /// radio state (0 on, 1 off, 2 low battery), radio errors since boot (u32
 /// LE) and airtime used in the last hour, ms (u32 LE, what the duty-cycle
 /// limit counts); the version string goes here when replying; then, only in
-/// transport mode, a 0 byte, the transport id and the number of paths (u8).
+/// transport mode, a 0 byte, the transport id, the number of paths and
+/// links (u8 each) and packets forwarded (u32 LE).
 pub(crate) const INFO_LEN: usize = crate::beacon::LEN + 1 + 4 + 4;
-pub(crate) const TRANSPORT_INFO_LEN: usize = 1 + crate::rns::HASH_LEN + 1;
+pub(crate) const TRANSPORT_INFO_LEN: usize = 1 + crate::rns::HASH_LEN + 1 + 1 + 4;
 pub(crate) type TransportInfo = [u8; TRANSPORT_INFO_LEN];
 pub(crate) static INFO_REPLY: Signal<CriticalSectionRawMutex, ([u8; INFO_LEN], Option<TransportInfo>)> =
     Signal::new();

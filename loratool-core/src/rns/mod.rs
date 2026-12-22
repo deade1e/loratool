@@ -1,5 +1,6 @@
 //! Reticulum transport mode (`set transport on`): a node that learns paths
-//! from announces, instead of blindly repeating everything.
+//! from announces and forwards packets along them, instead of blindly
+//! repeating everything.
 //!
 //! Written from the behaviour of the reference implementation (Reticulum's
 //! `Packet.py`, `Identity.py`, `Stamps.py`, `Transport.py`).

@@ -1,6 +1,7 @@
-//! Transport node logic: the path table, announce rebroadcasts and answers
-//! to path requests. No radio and no clock here: the node feeds it received
-//! packets and asks it for packets to send.
+//! Transport node logic: the path table, announce rebroadcasts, answers to
+//! path requests, and forwarding of packets, links and proofs. No radio and
+//! no clock here: the node feeds it received packets and asks it for packets
+//! to send.
 //!
 //! Follows Reticulum's `Transport.py`, for its default interface mode and a
 //! single LoRa interface:
@@ -12,15 +13,17 @@
 //!   One for an unknown destination is ignored: Reticulum only passes them
 //!   on to *other* interfaces.
 //! - Announces and path requests without a valid stamp are ignored.
+//! - A packet with our transport id goes to the next hop of its path. A link
+//!   request also creates a link entry, confirmed by the destination's signed
+//!   proof; then the link's packets are passed on in both directions. The
+//!   proof of any other packet finds its way back by the packet's hash.
 //!
-//! **Not done yet: forwarding packets along the paths.** Nodes that hear our
-//! rebroadcasts will route through us, so until then this only suits tests.
-//!
-//! Different from Reticulum: a small fixed table (the path heard longest ago
-//! makes room for a new one), nothing survives a reboot, and paths last 7
-//! days whether used or not.
+//! Different from Reticulum: a small fixed table (the path heard or used
+//! longest ago makes room for a new one), nothing survives a reboot, and paths last 7 days whether used or not. New links are refused while the
+//! link table is full of working ones.
 
 use super::announce::{self, Announce};
+use super::identity::{self, SIGNATURE_LEN};
 use super::packet::{DestinationType, Packet, PacketType};
 use super::stamp::{self, STAMP_LEN};
 use super::{HASH_LEN, Hash, truncated_hash};
@@ -33,13 +36,36 @@ pub const PATHS: usize = 32;
 /// Path requests remembered, to answer each only once.
 const REQUESTS: usize = 32;
 
-/// Largest packet of a Reticulum network, except on links.
+/// Links passing through us.
+pub const LINKS: usize = 32;
+/// Forwarded packets that may still get a proof.
+const PROOFS: usize = 64;
+/// Packets remembered, to handle each only once.
+const SEEN: usize = 256;
+
+/// Largest packet of a Reticulum network (LoRa has no larger links).
 const RNS_MTU: usize = 500;
 const HEADER_1_LEN: usize = 2 + HASH_LEN + 1;
 const HEADER_2_LEN: usize = HEADER_1_LEN + HASH_LEN;
 
 const CONTEXT_NONE: u8 = 0x00;
 const CONTEXT_PATH_RESPONSE: u8 = 0x0B;
+/// The destination's answer to a link request.
+const CONTEXT_LINK_PROOF: u8 = 0xFF;
+/// Contexts whose packets may legitimately repeat: resource (part, request,
+/// proof), cache request, channel, keepalive.
+const CONTEXTS_REPEATING: [u8; 6] = [0x01, 0x03, 0x05, 0x08, 0x0E, 0xFA];
+
+/// Link request: two 32-byte keys, optionally the link size negotiation.
+const LINK_KEYS_LEN: usize = 64;
+const LINK_MTU_LEN: usize = 3;
+/// Link proof: signature, 32-byte key, optionally the negotiated size.
+const LINK_PROOF_LEN: usize = SIGNATURE_LEN + 32;
+/// Time for a link's proof to come back, per hop still to go.
+const LINK_PROOF_PER_HOP: Duration = Duration::from_secs(6);
+/// Idle links are forgotten (nodes send keepalives more often).
+const LINK_LIFETIME: Duration = Duration::from_secs(900);
+const PROOF_LIFETIME: Duration = Duration::from_secs(180);
 
 /// Destination hash of path requests: "rnstransport.path.request".
 const PATH_REQUEST: Hash =
@@ -79,6 +105,8 @@ struct Path {
     next_hop: Hash,
     hops: u8,
     updated: Instant,
+    /// Last updated or forwarded along.
+    used: Instant,
     /// Emission time of the announce, by the destination's clock.
     emitted: u64,
     pending: Option<Pending>,
@@ -87,6 +115,20 @@ struct Path {
     /// The announce's data and context flag, to send it on.
     context_flag: bool,
     announce: Vec<u8, { RNS_MTU - HEADER_2_LEN }>,
+}
+
+/// A link passing through us, or one being set up.
+struct Link {
+    id: Hash,
+    destination: Hash,
+    /// The destination's Ed25519 key, to check its proof.
+    key: [u8; 32],
+    /// Hops to the destination, and to the node that opened the link.
+    hops_ahead: u8,
+    hops_back: u8,
+    /// The proof was seen: the link works.
+    confirmed: bool,
+    expires: Instant,
 }
 
 pub struct Transport {
@@ -98,6 +140,14 @@ pub struct Transport {
     next_request: usize,
     /// No rebroadcast before this (airtime cap).
     rebroadcast_from: Instant,
+    links: Vec<Link, LINKS>,
+    /// Ring of forwarded packets (hash, when to forget it).
+    proofs: [(Hash, Instant); PROOFS],
+    next_proof: usize,
+    /// Ring of packets seen (start of their hash).
+    seen: [u64; SEEN],
+    next_seen: usize,
+    forwarded: u32,
 }
 
 impl Default for Transport {
@@ -114,6 +164,12 @@ impl Transport {
             requests: [[0; HASH_LEN]; REQUESTS],
             next_request: 0,
             rebroadcast_from: Instant::from_ticks(0),
+            links: Vec::new(),
+            proofs: [([0; HASH_LEN], Instant::from_ticks(0)); PROOFS],
+            next_proof: 0,
+            seen: [0; SEEN],
+            next_seen: 0,
+            forwarded: 0,
         }
     }
 
@@ -130,15 +186,28 @@ impl Transport {
         self.paths.len()
     }
 
-    /// Forget everything learned.
-    pub fn clear(&mut self) {
-        self.paths.clear();
+    /// Links passing through us, including those being set up.
+    pub fn link_count(&self) -> usize {
+        self.links.len()
     }
 
-    /// Handle a received packet (without the RNode frame header).
-    pub fn on_packet(&mut self, raw: &[u8], now: Instant, random: u32) {
-        let Some(id) = self.id else { return };
-        let Ok(p) = Packet::parse(raw) else { return };
+    /// Packets forwarded since boot (not counting announces).
+    pub fn forwarded(&self) -> u32 {
+        self.forwarded
+    }
+
+    /// Handle a received packet (without the RNode frame header). Returns
+    /// the packet to forward, if any. `airtime_ms`: time on air of a packet
+    /// of this length.
+    pub fn on_packet(
+        &mut self,
+        raw: &[u8],
+        now: Instant,
+        random: u32,
+        airtime_ms: impl Fn(usize) -> u64,
+    ) -> Option<Vec<u8, MTU>> {
+        let id = self.id?;
+        let p = Packet::parse(raw).ok()?;
         self.paths.retain(|x| now < x.updated + PATH_LIFETIME);
         if p.packet_type == PacketType::Announce {
             // It must still fit once we add our transport id.
@@ -153,7 +222,174 @@ impl Transport {
             && *p.destination == PATH_REQUEST
         {
             self.on_path_request(p.data, now);
+        } else {
+            let out = self.forward(&p, &id, now, airtime_ms);
+            self.forwarded += out.is_some() as u32;
+            return out;
         }
+        None
+    }
+
+    /// Everything but announces and path requests.
+    fn forward(
+        &mut self,
+        p: &Packet,
+        id: &Hash,
+        now: Instant,
+        airtime_ms: impl Fn(usize) -> u64,
+    ) -> Option<Vec<u8, MTU>> {
+        // Only single destinations and links are routed.
+        if matches!(p.destination_type, DestinationType::Plain | DestinationType::Group) {
+            return None;
+        }
+        if p.transport_id.is_some_and(|t| t != id) {
+            return None; // another transport node's job
+        }
+        self.links.retain(|l| now < l.expires);
+
+        let packet_hash = p.hash();
+        let short = packet_hash[..8].iter().fold(0u64, |v, b| v << 8 | *b as u64);
+        if self.seen.contains(&short) && !CONTEXTS_REPEATING.contains(&p.context) {
+            return None;
+        }
+        // Link packets are remembered only once it's our turn to pass them
+        // on: we may hear them earlier, from a node further away.
+        let link = self.links.iter().position(|l| l.id == *p.destination);
+        let link_proof = p.packet_type == PacketType::Proof && p.context == CONTEXT_LINK_PROOF;
+        if link.is_none() && !link_proof {
+            self.remember(short);
+        }
+
+        let hops = p.hops + 1;
+        if p.transport_id.is_some() {
+            return self.forward_on_path(p, &packet_hash, now, airtime_ms);
+        }
+        if p.packet_type == PacketType::LinkRequest {
+            return None; // for a node in reach of the sender
+        }
+        if link_proof {
+            return self.confirm_link(link?, p, now);
+        }
+        if let Some(i) = link {
+            let l = &mut self.links[i];
+            // Same interface both ways: the hop count tells whether the
+            // packet comes from a neighbour on the link's route.
+            if !l.confirmed || (hops != l.hops_ahead && hops != l.hops_back) {
+                return None;
+            }
+            l.expires = now + LINK_LIFETIME;
+            let destination = l.destination;
+            self.remember(short);
+            if let Some(path) = self.paths.iter_mut().find(|x| x.destination == destination) {
+                path.used = now;
+            }
+            return Some(with_hops(p.raw(), hops));
+        }
+        // The proof of a packet we forwarded: addressed to its hash.
+        if p.packet_type == PacketType::Proof
+            && let Some(x) = self.proofs.iter_mut().find(|x| x.0 == *p.destination && now < x.1)
+        {
+            x.1 = now; // only one
+            return Some(with_hops(p.raw(), hops));
+        }
+        None
+    }
+
+    fn remember(&mut self, packet: u64) {
+        self.seen[self.next_seen] = packet;
+        self.next_seen = (self.next_seen + 1) % SEEN;
+    }
+
+    /// A packet with our transport id: send it to the next hop.
+    fn forward_on_path(
+        &mut self,
+        p: &Packet,
+        packet_hash: &[u8; 32],
+        now: Instant,
+        airtime_ms: impl Fn(usize) -> u64,
+    ) -> Option<Vec<u8, MTU>> {
+        let path = self.paths.iter_mut().find(|x| x.destination == *p.destination)?;
+        let hops = p.hops + 1;
+        let rest = &p.raw()[2 + HASH_LEN..];
+        let mut out = Vec::new();
+        if path.hops > 1 {
+            out.extend_from_slice(&[p.raw()[0], hops]).ok()?;
+            out.extend_from_slice(&path.next_hop).ok()?;
+        } else {
+            // Last hop: the destination gets it without transport header.
+            out.extend_from_slice(&[p.raw()[0] & 0x0F, hops]).ok()?;
+        }
+        out.extend_from_slice(rest).ok()?;
+
+        if p.packet_type == PacketType::LinkRequest {
+            // Larger links than the standard size don't fit in LoRa packets:
+            // take the negotiation out, like Reticulum on RNode interfaces.
+            if p.data.len() == LINK_KEYS_LEN + LINK_MTU_LEN {
+                out.truncate(out.len() - LINK_MTU_LEN);
+            }
+            let link = Link {
+                id: p.link_id(),
+                destination: path.destination,
+                key: path.signing_key()?,
+                hops_ahead: path.hops,
+                hops_back: hops,
+                confirmed: false,
+                expires: now
+                    + LINK_PROOF_PER_HOP * path.hops.max(1) as u32
+                    + Duration::from_millis(airtime_ms(RNS_MTU)),
+            };
+            path.used = now;
+            self.add_link(link)?;
+        } else {
+            path.used = now;
+            let mut hash = [0; HASH_LEN];
+            hash.copy_from_slice(&packet_hash[..HASH_LEN]);
+            self.proofs[self.next_proof] = (hash, now + PROOF_LIFETIME);
+            self.next_proof = (self.next_proof + 1) % PROOFS;
+        }
+        Some(out)
+    }
+
+    /// `None`: known already, or no room.
+    fn add_link(&mut self, link: Link) -> Option<()> {
+        if self.links.iter().any(|l| l.id == link.id) {
+            return None;
+        }
+        if self.links.is_full() {
+            let i = (0..self.links.len())
+                .filter(|&i| !self.links[i].confirmed)
+                .min_by_key(|&i| self.links[i].expires)?;
+            self.links.swap_remove(i);
+        }
+        self.links.push(link).ok()
+    }
+
+    /// The destination's proof for link `i`: if it's genuine the link works.
+    fn confirm_link(&mut self, i: usize, p: &Packet, now: Instant) -> Option<Vec<u8, MTU>> {
+        let l = &mut self.links[i];
+        if l.confirmed || (p.data.len() != LINK_PROOF_LEN && p.data.len() != LINK_PROOF_LEN + LINK_MTU_LEN) {
+            return None;
+        }
+        let (signature, rest) = p.data.split_first_chunk::<SIGNATURE_LEN>()?;
+        let (key, size) = rest.split_at(32);
+        let mut signed: Vec<u8, { HASH_LEN + 32 + 32 + LINK_MTU_LEN }> = Vec::new();
+        for part in [&l.id[..], key, &l.key, size] {
+            signed.extend_from_slice(part).ok()?;
+        }
+        if !identity::verify_with(&l.key, &signed, signature) {
+            return None;
+        }
+        let hops = p.hops + 1;
+        // It came another way than expected: that's the way now.
+        if hops != l.hops_ahead {
+            l.hops_ahead = hops;
+            if let Some(path) = self.paths.iter_mut().find(|x| x.destination == l.destination) {
+                path.hops = hops;
+            }
+        }
+        l.confirmed = true;
+        l.expires = now + LINK_LIFETIME;
+        Some(with_hops(p.raw(), hops))
     }
 
     fn on_announce(&mut self, p: &Packet, now: Instant, random: u32) {
@@ -188,6 +424,7 @@ impl Transport {
             next_hop: *p.transport_id.unwrap_or(p.destination),
             hops,
             updated: now,
+            used: now,
             emitted: a.emitted(),
             // An answer to somebody's path request isn't passed on.
             pending: (p.context != CONTEXT_PATH_RESPONSE).then(|| Pending {
@@ -205,7 +442,7 @@ impl Transport {
             return;
         }
         if self.paths.is_full()
-            && let Some(i) = (0..self.paths.len()).min_by_key(|&i| self.paths[i].updated)
+            && let Some(i) = (0..self.paths.len()).min_by_key(|&i| self.paths[i].used)
         {
             self.paths.swap_remove(i);
         }
@@ -279,7 +516,21 @@ impl Transport {
     }
 }
 
+/// The same packet with another hop count.
+fn with_hops(raw: &[u8], hops: u8) -> Vec<u8, MTU> {
+    let mut out = Vec::new();
+    let _ = out.extend_from_slice(raw); // received packets always fit
+    if let Some(h) = out.get_mut(1) {
+        *h = hops;
+    }
+    out
+}
+
 impl Path {
+    fn signing_key(&self) -> Option<[u8; 32]> {
+        self.announce.first_chunk().map(identity::signing_key)
+    }
+
     /// Another transport node sent this destination's announce, with `hops`
     /// in the packet: drop ours if it has become pointless.
     fn heard_rebroadcast(&mut self, hops: u8, now: Instant) {
@@ -408,7 +659,7 @@ mod tests {
     fn rebroadcast_twice_with_our_id() {
         let (mut t, d) = (node(), dest(0));
         let raw = d.announce(100, true);
-        t.on_packet(&raw, at(1000), 200);
+        t.on_packet(&raw, at(1000), 200, air);
         assert_eq!((t.path_count(), t.paths[0].hops, t.paths[0].next_hop), (1, 1, d.hash));
         assert_eq!(t.next(), Some(at(1200)));
         assert!(t.poll(at(1199), air).is_none());
@@ -428,48 +679,48 @@ mod tests {
         let raw = d.announce(100, true);
         // Passed on by a node behind us.
         let mut t = node();
-        t.on_packet(&raw, at(0), 0);
+        t.on_packet(&raw, at(0), 0, air);
         t.poll(at(0), air).unwrap();
-        t.on_packet(&relayed(&raw, &OTHER, 2), at(3000), 0);
+        t.on_packet(&relayed(&raw, &OTHER, 2), at(3000), 0, air);
         assert_eq!(t.next(), None);
         assert_eq!((t.paths[0].hops, t.paths[0].next_hop), (1, d.hash)); // path unchanged
         // Two neighbours sent it too.
         let mut t = node();
-        t.on_packet(&raw, at(0), 0);
+        t.on_packet(&raw, at(0), 0, air);
         t.poll(at(0), air).unwrap();
-        t.on_packet(&relayed(&raw, &OTHER, 1), at(1000), 0);
+        t.on_packet(&relayed(&raw, &OTHER, 1), at(1000), 0, air);
         assert!(t.next().is_some());
-        t.on_packet(&relayed(&raw, &REQUESTER, 1), at(2000), 0);
+        t.on_packet(&relayed(&raw, &REQUESTER, 1), at(2000), 0, air);
         assert_eq!(t.next(), None);
     }
 
     #[test]
     fn only_newer_announces_change_a_path() {
         let (mut t, d) = (node(), dest(0));
-        t.on_packet(&relayed(&d.announce(100, true), &OTHER, 3), at(0), 0);
+        t.on_packet(&relayed(&d.announce(100, true), &OTHER, 3), at(0), 0, air);
         assert_eq!((t.paths[0].hops, t.paths[0].next_hop), (4, OTHER));
         // Replayed and older ones, even with fewer hops, change nothing.
-        t.on_packet(&d.announce(100, true), at(10), 0);
-        t.on_packet(&d.announce(99, true), at(20), 0);
+        t.on_packet(&d.announce(100, true), at(10), 0, air);
+        t.on_packet(&d.announce(99, true), at(20), 0, air);
         assert_eq!(t.paths[0].hops, 4);
         // A newer one does, also over a longer way.
-        t.on_packet(&d.announce(101, true), at(30), 0);
+        t.on_packet(&d.announce(101, true), at(30), 0, air);
         assert_eq!((t.paths[0].hops, t.paths[0].next_hop), (1, d.hash));
-        t.on_packet(&relayed(&d.announce(102, true), &OTHER, 5), at(40), 0);
+        t.on_packet(&relayed(&d.announce(102, true), &OTHER, 5), at(40), 0, air);
         assert_eq!((t.path_count(), t.paths[0].hops), (1, 6));
     }
 
     #[test]
     fn ignored_announces() {
         let (mut t, d) = (node(), dest(0));
-        t.on_packet(&d.announce(100, false), at(0), 0); // no stamp
+        t.on_packet(&d.announce(100, false), at(0), 0, air); // no stamp
         let mut forged = d.announce(100, true);
         forged[100] ^= 1;
-        t.on_packet(&forged, at(0), 0);
-        t.on_packet(&relayed(&d.announce(100, true), &ME, 1), at(0), 0); // our own
+        t.on_packet(&forged, at(0), 0, air);
+        t.on_packet(&relayed(&d.announce(100, true), &ME, 1), at(0), 0, air); // our own
         assert_eq!((t.path_count(), t.next()), (0, None));
         let mut no_id = Transport::new();
-        no_id.on_packet(&d.announce(100, true), at(0), 0);
+        no_id.on_packet(&d.announce(100, true), at(0), 0, air);
         assert_eq!(no_id.path_count(), 0);
     }
 
@@ -477,34 +728,34 @@ mod tests {
     fn answers_path_requests_once() {
         let (mut t, d) = (node(), dest(0));
         let raw = d.announce(100, true);
-        t.on_packet(&request(&d.hash, &REQUESTER, 1, true), at(0), 0); // not known yet
-        t.on_packet(&relayed(&raw, &OTHER, 1), at(0), 0);
+        t.on_packet(&request(&d.hash, &REQUESTER, 1, true), at(0), 0, air); // not known yet
+        t.on_packet(&relayed(&raw, &OTHER, 1), at(0), 0, air);
         t.poll(at(0), air).unwrap();
         t.poll(at(5500), air).unwrap();
         assert_eq!(t.next(), None);
 
-        t.on_packet(&request(&d.hash, &REQUESTER, 2, false), at(10_000), 0); // no stamp
-        t.on_packet(&request(&d.hash, &OTHER, 3, true), at(10_000), 0); // it's our next hop
-        t.on_packet(&request(&[1; 16], &REQUESTER, 2, true), at(10_000), 0); // unknown
+        t.on_packet(&request(&d.hash, &REQUESTER, 2, false), at(10_000), 0, air); // no stamp
+        t.on_packet(&request(&d.hash, &OTHER, 3, true), at(10_000), 0, air); // it's our next hop
+        t.on_packet(&request(&[1; 16], &REQUESTER, 2, true), at(10_000), 0, air); // unknown
         assert_eq!(t.next(), None);
 
         let r = request(&d.hash, &REQUESTER, 2, true);
-        t.on_packet(&r, at(10_000), 0);
+        t.on_packet(&r, at(10_000), 0, air);
         assert_eq!(t.next(), Some(at(10_400)));
         let out = t.poll(at(10_400), air).unwrap();
         let mut expected = relayed(&raw, &ME, 2);
         expected[34] = CONTEXT_PATH_RESPONSE;
         assert_eq!(out, expected);
         assert_eq!(t.next(), None);
-        t.on_packet(&r, at(11_000), 0); // repeated request
+        t.on_packet(&r, at(11_000), 0, air); // repeated request
         assert_eq!(t.next(), None);
     }
 
     #[test]
     fn answer_doesnt_cancel_the_rebroadcast() {
         let (mut t, d) = (node(), dest(0));
-        t.on_packet(&d.announce(100, true), at(0), 499);
-        t.on_packet(&request(&d.hash, &REQUESTER, 1, true), at(10), 0);
+        t.on_packet(&d.announce(100, true), at(0), 499, air);
+        t.on_packet(&request(&d.hash, &REQUESTER, 1, true), at(10), 0, air);
         assert_eq!(t.poll(at(410), air).unwrap()[34], CONTEXT_PATH_RESPONSE);
         assert_eq!(t.poll(at(499), air).unwrap()[34], CONTEXT_NONE);
     }
@@ -514,28 +765,28 @@ mod tests {
         let (mut t, d) = (node(), dest(0));
         let mut raw = relayed(&d.announce(100, true), &OTHER, 1);
         raw[34] = CONTEXT_PATH_RESPONSE;
-        t.on_packet(&raw, at(0), 0);
+        t.on_packet(&raw, at(0), 0, air);
         assert_eq!((t.path_count(), t.next()), (1, None));
     }
 
     #[test]
     fn airtime_cap_and_nearest_first() {
         let (mut t, a, b) = (node(), dest(0), dest(1));
-        t.on_packet(&relayed(&a.announce(100, true), &OTHER, 4), at(0), 0);
-        t.on_packet(&b.announce(100, true), at(0), 0);
+        t.on_packet(&relayed(&a.announce(100, true), &OTHER, 4), at(0), 0, air);
+        t.on_packet(&b.announce(100, true), at(0), 0, air);
         assert_eq!(Packet::parse(&t.poll(at(0), air).unwrap()).unwrap().destination, &b.hash);
         // 100 ms on air: nothing for 5 s, except answers.
         assert!(t.poll(at(4999), air).is_none());
         assert_eq!(t.next(), Some(at(5000)));
         assert_eq!(Packet::parse(&t.poll(at(5000), air).unwrap()).unwrap().destination, &a.hash);
-        t.on_packet(&request(&b.hash, &REQUESTER, 1, true), at(5000), 0);
+        t.on_packet(&request(&b.hash, &REQUESTER, 1, true), at(5000), 0, air);
         assert!(t.poll(at(5400), air).is_some());
     }
 
     #[test]
     fn full_table_drops_the_oldest_and_paths_expire() {
         let (mut t, a, b) = (node(), dest(0), dest(1));
-        t.on_packet(&a.announce(100, true), at(0), 0);
+        t.on_packet(&a.announce(100, true), at(0), 0, air);
         // Fill up with copies under other (fake) addresses.
         while !t.paths.is_full() {
             let n = t.paths.len();
@@ -544,6 +795,7 @@ mod tests {
                 next_hop: OTHER,
                 hops: 1,
                 updated: at(n as u64),
+                used: at(n as u64),
                 emitted: 0,
                 pending: None,
                 held: None,
@@ -552,12 +804,186 @@ mod tests {
             };
             let _ = t.paths.push(x);
         }
-        t.on_packet(&b.announce(100, true), at(1000), 0);
+        t.on_packet(&b.announce(100, true), at(1000), 0, air);
         assert_eq!(t.path_count(), PATHS);
         assert!(!t.paths.iter().any(|x| x.destination == a.hash));
         // Everything but b is a week old: gone at the next packet.
-        t.on_packet(&b.announce(99, true), at(500) + PATH_LIFETIME, 0);
+        t.on_packet(&b.announce(99, true), at(500) + PATH_LIFETIME, 0, air);
         assert_eq!((t.path_count(), t.paths[0].destination), (1, b.hash));
+    }
+
+    /// `raw` sent through transport node `via`.
+    fn via(raw: &[u8], via: &Hash) -> Vec<u8, MTU> {
+        relayed(raw, via, 0)
+    }
+
+    fn packet(flags: u8, destination: &Hash, context: u8, data: &[u8]) -> Vec<u8, MTU> {
+        let mut raw = Vec::new();
+        for part in [&[flags, 0][..], destination, &[context], data] {
+            raw.extend_from_slice(part).unwrap();
+        }
+        raw
+    }
+
+    /// Two transport nodes in a row, knowing `d` behind the second one:
+    /// sender - a - b - d.
+    fn chain(d: &Dest) -> (Transport, Transport) {
+        let (mut a, mut b) = (node(), node());
+        b.set_id(OTHER);
+        b.on_packet(&d.announce(100, true), at(0), 0, air);
+        let on = b.poll(at(0), air).unwrap();
+        a.on_packet(&on, at(0), 0, air);
+        assert_eq!((a.paths[0].hops, a.paths[0].next_hop), (2, OTHER));
+        (a, b)
+    }
+
+    #[test]
+    fn packet_and_proof_over_two_nodes() {
+        let d = dest(0);
+        let (mut a, mut b) = chain(&d);
+        let plain = packet(0x00, &d.hash, 0, b"secret");
+        let sent = via(&plain, &ME);
+        let one = a.on_packet(&sent, at(10), 0, air).unwrap();
+        assert_eq!(one, relayed(&plain, &OTHER, 1));
+        assert!(b.on_packet(&sent, at(10), 0, air).is_none()); // not for b
+        let two = b.on_packet(&one, at(20), 0, air).unwrap();
+        assert_eq!(two, with_hops(&plain, 2)); // no transport header left
+        assert!(a.on_packet(&one, at(20), 0, air).is_none());
+        assert!(a.on_packet(&sent, at(30), 0, air).is_none()); // once only
+
+        let mut hash = [0; HASH_LEN];
+        hash.copy_from_slice(&Packet::parse(&two).unwrap().hash()[..HASH_LEN]);
+        let proof = packet(0x03, &hash, 0, &[9; 64]);
+        let one = b.on_packet(&proof, at(40), 0, air).unwrap();
+        let two = a.on_packet(&one, at(50), 0, air).unwrap();
+        assert_eq!(two, with_hops(&proof, 2));
+        assert!(a.on_packet(&packet(0x03, &hash, 0, &[8; 64]), at(60), 0, air).is_none());
+        assert_eq!((a.forwarded(), b.forwarded()), (2, 2));
+    }
+
+    #[test]
+    fn not_forwarded() {
+        let d = dest(0);
+        let (mut a, _) = chain(&d);
+        // Broadcast to a neighbour, unknown destination, unknown proof.
+        assert!(a.on_packet(&packet(0x00, &d.hash, 0, b"x"), at(10), 0, air).is_none());
+        assert!(a.on_packet(&via(&packet(0x00, &[1; 16], 0, b"x"), &ME), at(10), 0, air).is_none());
+        assert!(a.on_packet(&packet(0x03, &[2; 16], 0, &[9; 64]), at(10), 0, air).is_none());
+        // Plain packets are never routed.
+        assert!(a.on_packet(&via(&packet(0x08, &d.hash, 0, b"x"), &ME), at(10), 0, air).is_none());
+        // Proofs that come too late.
+        let p = via(&packet(0x00, &d.hash, 0, b"y"), &ME);
+        a.on_packet(&p, at(20), 0, air).unwrap();
+        let mut hash = [0; HASH_LEN];
+        hash.copy_from_slice(&Packet::parse(&p).unwrap().hash()[..HASH_LEN]);
+        let late = at(20) + PROOF_LIFETIME;
+        assert!(a.on_packet(&packet(0x03, &hash, 0, &[9; 64]), late, 0, air).is_none());
+    }
+
+    /// A link request with size negotiation, and the matching proof.
+    fn link_request(d: &Dest, key: u8) -> (Vec<u8, MTU>, Hash) {
+        let raw = packet(0x02, &d.hash, 0, &[&[key; 64][..], &[0x20, 1, 0xF4]].concat_array());
+        let id = Packet::parse(&raw).unwrap().link_id();
+        (raw, id)
+    }
+
+    trait ConcatArray {
+        fn concat_array(&self) -> [u8; 67];
+    }
+    impl ConcatArray for [&[u8]; 2] {
+        fn concat_array(&self) -> [u8; 67] {
+            let mut out = [0; 67];
+            out[..64].copy_from_slice(self[0]);
+            out[64..].copy_from_slice(self[1]);
+            out
+        }
+    }
+
+    fn link_proof(d: &Dest, id: &Hash) -> Vec<u8, MTU> {
+        let key = [0x33; 32];
+        let mut signed: Vec<u8, 80> = Vec::new();
+        for part in [&id[..], &key, &d.identity.public()[32..]] {
+            signed.extend_from_slice(part).unwrap();
+        }
+        let mut data: Vec<u8, 96> = Vec::new();
+        data.extend_from_slice(&d.identity.sign(&signed)).unwrap();
+        data.extend_from_slice(&key).unwrap();
+        packet(0x0F, id, CONTEXT_LINK_PROOF, &data)
+    }
+
+    #[test]
+    fn link_over_two_nodes() {
+        let d = dest(0);
+        let (mut a, mut b) = chain(&d);
+        let (request, id) = link_request(&d, 1);
+        let one = a.on_packet(&via(&request, &ME), at(10), 0, air).unwrap();
+        let two = b.on_packet(&one, at(20), 0, air).unwrap();
+        // The size negotiation is gone, the link id is the same.
+        assert_eq!(two, with_hops(&request[..request.len() - 3], 2));
+        assert_eq!(Packet::parse(&two).unwrap().link_id(), id);
+        assert_eq!((a.link_count(), b.link_count()), (1, 1));
+
+        // Nothing passes before the proof, nor with a forged one.
+        let hello = packet(0x0C, &id, 0, b"hello");
+        assert!(a.on_packet(&hello, at(30), 0, air).is_none());
+        let proof = link_proof(&d, &id);
+        let mut forged = proof.clone();
+        forged[30] ^= 1;
+        assert!(b.on_packet(&forged, at(30), 0, air).is_none());
+        let one = b.on_packet(&proof, at(40), 0, air).unwrap();
+        assert!(b.on_packet(&proof, at(41), 0, air).is_none());
+        assert_eq!(a.on_packet(&one, at(50), 0, air).unwrap(), with_hops(&proof, 2));
+
+        // Both ways; each node passes a packet on once.
+        let one = a.on_packet(&hello, at(60), 0, air).unwrap();
+        assert!(a.on_packet(&hello, at(61), 0, air).is_none());
+        let two = b.on_packet(&one, at(70), 0, air).unwrap();
+        assert_eq!(two, with_hops(&hello, 2));
+        assert!(a.on_packet(&two, at(80), 0, air).is_none()); // b's copy, heard again
+        let reply = packet(0x0C, &id, 0, b"reply");
+        let one = b.on_packet(&reply, at(90), 0, air).unwrap();
+        assert_eq!(a.on_packet(&one, at(100), 0, air).unwrap(), with_hops(&reply, 2));
+
+        // Keepalives are identical each time, and keep the link alive.
+        let alive = packet(0x0C, &id, 0xFA, &[0xFF]);
+        let later = at(100) + LINK_LIFETIME - Duration::from_secs(1);
+        assert!(a.on_packet(&alive, at(110), 0, air).is_some());
+        assert!(a.on_packet(&alive, later, 0, air).is_some());
+        let after = later + LINK_LIFETIME;
+        assert!(a.on_packet(&alive, after, 0, air).is_none());
+        assert_eq!(a.link_count(), 0);
+    }
+
+    #[test]
+    fn link_table_limits() {
+        let d = dest(0);
+        let (mut a, _) = chain(&d);
+        let request = |key| via(&link_request(&d, key).0, &ME);
+        // Unanswered requests time out: 6 s per hop + airtime.
+        a.on_packet(&request(0), at(0), 0, air).unwrap();
+        a.on_packet(&request(1), at(12_100), 0, air).unwrap();
+        assert_eq!(a.link_count(), 1);
+        // The oldest unanswered one makes room...
+        for key in 2..=LINKS as u8 + 1 {
+            a.on_packet(&request(key), at(12_100 + key as u64), 0, air).unwrap();
+        }
+        assert_eq!(a.link_count(), LINKS);
+        // ...but not working links.
+        for l in &mut a.links {
+            l.confirmed = true;
+        }
+        assert!(a.on_packet(&request(200), at(12_500), 0, air).is_none());
+    }
+
+    #[test]
+    fn link_proof_by_a_shorter_way() {
+        let d = dest(0);
+        let (mut a, _) = chain(&d);
+        let (request, id) = link_request(&d, 1);
+        a.on_packet(&via(&request, &ME), at(10), 0, air).unwrap();
+        // Expected over 2 hops, heard directly.
+        assert!(a.on_packet(&link_proof(&d, &id), at(20), 0, air).is_some());
+        assert_eq!((a.links[0].hops_ahead, a.paths[0].hops), (1, 1));
     }
 
     /// Prints the nonces for [`dest`]: `cargo test --release find_nonces -- --ignored --nocapture`.

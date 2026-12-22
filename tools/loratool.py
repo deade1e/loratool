@@ -131,7 +131,7 @@ def fmt(s):
 
 
 # ---- INFO: status record (beacon.rs layout) + radio state + radio errors
-# + airtime used in the last hour + version (+ 0, transport id, paths) ----
+# + airtime used in the last hour + version (+ 0, transport id, paths, links, forwarded) ----
 
 RESET = ["unknown", "power-on", "reset pin", "watchdog", "software", "lockup"]
 RADIO = ["on", "off (not configured)", "off (low battery)"]
@@ -160,7 +160,8 @@ def fmt_info(r, settings):
         f"sent        {txc} (incl. beacons), {cad} CAD busy back-offs",
         f"dropped     {qfull} queue full, {duty_drops} duty-cycle limit",
         f"airtime     {air_ms / 1000:.1f} s in the last hour, {budget}",
-    ] + ([f"transport   id {transport[:16].hex()}, {transport[16]} paths known"] if len(transport) == 17 else []))
+    ] + ([f"transport   id {transport[:16].hex()}, {transport[16]} paths, {transport[17]} links, "
+          f"{int.from_bytes(transport[18:22], 'little')} packets forwarded"] if len(transport) == 22 else []))
 
 
 def missing(s):
@@ -233,9 +234,7 @@ SET_HELP = """keys:
   power <dBm>          -9..22
   beacon <s|off>       seconds between status beacons (>= 60)
   repeat <on|off>      retransmit received frames (blind repeater)
-  transport <on|off>   Reticulum transport node, instead of repeat. UNFINISHED:
-                       learns and announces paths but doesn't forward packets,
-                       so it breaks routes on a network that's in use
+  transport <on|off>   Reticulum transport node, instead of repeat
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
   access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA"""

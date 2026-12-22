@@ -12,7 +12,7 @@
 //! Flags, from the top bit: access code present, header type 2, context
 //! flag, in transport, destination type (2 bits), packet type (2 bits).
 
-use super::{HASH_LEN, Hash, sha256};
+use super::{HASH_LEN, Hash, sha256, truncated_hash};
 
 /// Packets that already travelled this many hops are invalid.
 pub const MAX_HOPS: u8 = 128;
@@ -112,11 +112,28 @@ impl<'a> Packet<'a> {
         })
     }
 
+    /// The whole packet.
+    pub fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    /// The link a link request creates: like the packet hash, without what
+    /// follows the two 32-byte keys (link size negotiation, which transport
+    /// nodes may change).
+    pub fn link_id(&self) -> Hash {
+        let extra = self.data.len().saturating_sub(64);
+        truncated_hash(&[&[self.raw[0] & 0x0F], &self.raw[self.hash_skip()..self.raw.len() - extra]])
+    }
+
+    /// Bytes at the start that transport nodes change.
+    fn hash_skip(&self) -> usize {
+        if self.transport_id.is_some() { 2 + HASH_LEN } else { 2 }
+    }
+
     /// Identifies the packet along its whole route: leaves out what
     /// transport nodes change (hops, transport id, upper flags).
     pub fn hash(&self) -> [u8; 32] {
-        let skip = if self.transport_id.is_some() { 2 + HASH_LEN } else { 2 };
-        sha256(&[&[self.raw[0] & 0x0F], &self.raw[skip..]])
+        sha256(&[&[self.raw[0] & 0x0F], &self.raw[self.hash_skip()..]])
     }
 }
 
