@@ -109,7 +109,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | | |
 |---|---|
 | **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Decoding it is the client's job. |
-| **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it, nor does any reading while on USB power (nRF52 boards only: the Heltec can't tell). |
+| **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it, nor does any reading while on USB power (nRF52 boards only: the Heltec can't tell). A Faketec without the divider resistors reports the battery as unknown and has no cutoff. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is in `loratool.py info` and the status beacon. |

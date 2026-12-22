@@ -36,6 +36,7 @@ pub const RX_BOOST: bool = true;
 pub const WATCHDOG_TIMEOUT_S: u32 = 300;
 
 use embassy_nrf::pac;
+use embassy_nrf::pac::saadc::vals::Resp;
 use embassy_nrf::saadc::Saadc;
 use embassy_nrf::wdt::WatchdogHandle;
 
@@ -45,6 +46,11 @@ pub const VBAT_DIVIDER: u32 = 2;
 /// ADC full scale: internal 0.6 V reference with gain 1/6 = 3.6 V over 12 bits.
 const ADC_FULL_SCALE_MV: u32 = 3600;
 const ADC_MAX: u32 = 4096;
+/// Is the divider there? With the ADC's pull-down (160 kOhm) on, a missing one
+/// reads 0; the divider (500 kOhm source) still holds the pin at about a
+/// quarter of its voltage, ~0.4 V at the cutoff. Below this (mV at the pin):
+/// not there.
+const DIVIDER_MIN_MV: u32 = 50;
 
 /// What `loratool-core` needs from this board besides the radio. The node
 /// owns it and is the only one calling it.
@@ -128,11 +134,23 @@ impl loratool_core::Board for Faketec {
     }
 
     async fn battery_mv(&mut self) -> Option<u16> {
+        // Without the divider resistors the pin floats and reads anything.
+        if self.pin_mv(Resp::Pulldown).await < DIVIDER_MIN_MV {
+            return None;
+        }
+        Some((self.pin_mv(Resp::Bypass).await * VBAT_DIVIDER) as u16)
+    }
+}
+
+impl Faketec {
+    /// Voltage at the battery pin, with the given ADC input resistor.
+    async fn pin_mv(&mut self, resistor: Resp) -> u32 {
+        // embassy-nrf sets it only at init. No conversion is running here.
+        pac::SAADC.ch(0).config().modify(|w| w.set_resp(resistor));
         let mut buf = [0i16; 1];
         self.adc.sample(&mut buf).await;
         // Can read slightly negative near 0 V due to offset error.
-        let raw = buf[0].max(0) as u32;
-        Some((raw * ADC_FULL_SCALE_MV * VBAT_DIVIDER / ADC_MAX) as u16)
+        buf[0].max(0) as u32 * ADC_FULL_SCALE_MV / ADC_MAX
     }
 }
 
