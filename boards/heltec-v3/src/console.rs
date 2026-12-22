@@ -10,7 +10,7 @@
 //! configuration with tools/loratool.py, KISS / RNode modem).
 
 use core::fmt::Write as _;
-use embassy_futures::join::join;
+use embassy_futures::join::join3;
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::pipe::Pipe;
@@ -21,6 +21,11 @@ use loratool_core::host::Input;
 
 // `CriticalSectionRawMutex` = safe to touch from any task or interrupt.
 static OUT_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
+
+/// Bytes received and not processed yet. `Input::feed` waits while the node
+/// transmits, and the UART itself holds only 128 bytes (11 ms) without flow
+/// control: room for a burst of packets from the host.
+static IN_PIPE: Pipe<CriticalSectionRawMutex, 8192> = Pipe::new();
 
 fn write_line(args: core::fmt::Arguments) {
     // In RNode mode the port carries only binary KISS frames.
@@ -97,16 +102,21 @@ pub async fn uart_task(uart: Uart<'static, Async>) {
             }
         }
     };
+    let receive = async {
+        let mut buf = [0u8; 64];
+        loop {
+            if let Ok(n) = rx.read_async(&mut buf).await {
+                IN_PIPE.write_all(&buf[..n]).await;
+            }
+        }
+    };
     let input = async {
         let mut buf = [0u8; 64];
         let mut input = Input::new();
         loop {
-            if let Ok(n) = rx.read_async(&mut buf).await
-                && n > 0
-            {
-                input.feed(&buf[..n]).await;
-            }
+            let n = IN_PIPE.read(&mut buf).await;
+            input.feed(&buf[..n]).await;
         }
     };
-    join(out, input).await;
+    join3(out, receive, input).await;
 }
