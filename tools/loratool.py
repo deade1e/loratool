@@ -16,6 +16,7 @@ Changes are applied and saved unless --no-save is given.
 """
 
 import argparse
+import math
 import struct
 import sys
 import time
@@ -323,6 +324,34 @@ class Board:
         self.s.close()
 
 
+def rnode_preamble(s):
+    """Preamble symbols RNodes send with these settings (rnode.rs)."""
+    symbol_ms = (1 << s["sf"]) / s["bw"] * 1000
+    bitrate = s["sf"] * 4 / s["cr"] / symbol_ms * 1000
+    return max(18, math.ceil((6 if bitrate > 30_000 else 24) / symbol_ms))
+
+
+def warn(text):
+    print("WARNING: " + text, file=sys.stderr)
+
+
+def warn_cad(s, mode):
+    if not s["csma"]:
+        warn(f"access=cad can lose packets that arrive just before sending; RNodes use CSMA. "
+             f"For {mode}: set access csma (uses more power)")
+
+
+def warn_transport(s):
+    """Settings that work badly with the RNodes a transport node talks to."""
+    if s["forward"] != TRANSPORT or missing(s):
+        return
+    n = rnode_preamble(s)
+    if s["rxpre"] < n:
+        warn(f"rxpre={s['rxpre']}, but RNodes send {n} preamble symbols with these settings: "
+             f"some packets will be missed. Fix: set rxpre {n}")
+    warn_cad(s, "transport mode")
+
+
 def apply(b, s, save):
     b.hw(HW_SET, encode(s))
     m = missing(s)
@@ -335,11 +364,14 @@ def apply(b, s, save):
             print("(incomplete settings: the stored ones were erased)")
     else:
         print(f"{state}: {fmt(s)}")
+    warn_transport(s)
 
 
 def bluetooth(b, action):
     on, bonds = b.hw(HW_BLUETOOTH, BLUETOOTH[action])
     print(f"bluetooth {'on' if on else 'off'}, {bonds} paired")
+    if action in ("on", "pair"):
+        warn_cad(decode(b.hw(HW_GET)), "RNode mode")
     if action != "pair":
         return
     print("now pair with \"RNode XXXX\" from the phone or PC (Ctrl-C to cancel)")
