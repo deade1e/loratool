@@ -135,7 +135,7 @@ see [Configuration](#configuration)). These are the settings it was tested with:
 | Preamble | 32 symbols TX, 32 RX (default 16; RNode sends 18) |
 | TX power | 22 dBm (default) |
 
-Every node on a network must share frequency, bandwidth, SF, CR, sync word and IQ. Preamble length and TX power don't need to match. One build repeats one
+Every node on a network must share frequency, bandwidth, SF, CR, sync word and IQ. TX power doesn't need to match; `rxpre` must be at least the senders' preamble length. One build repeats one
 set of settings.
 
 ## Hardware
@@ -287,7 +287,7 @@ saved: ... rxpre=18 ... repeat=on ...
 | `bw <kHz>` | 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 |
 | `sf <7..12>` / `cr <5..8>` | spreading factor / coding rate 4/5..4/8 |
 | `sync <byte>` | legacy sync word, e.g. `0x12` |
-| `txpre <n>` / `rxpre <n>` | preamble symbols |
+| `txpre <n>` / `rxpre <n>` | preamble symbols sent / expected. `rxpre` must not be shorter than what the senders use, or some frames are missed. With `transport on` it is raised to the RNode value automatically |
 | `power <dBm>` | -9..22 |
 | `beacon <s\|off>` | seconds between status beacons |
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |

@@ -290,7 +290,7 @@ pub(crate) fn airtime_limits() -> (u16, u16) {
 
 /// RNode's preamble: enough symbols for ~24 ms (6 ms above 30 kbps), at
 /// least 18 (RNode_Firmware `Utilities.h`).
-fn rnode_preamble(s: &Settings) -> u16 {
+pub(crate) fn rnode_preamble(s: &Settings) -> u16 {
     let bw = s.bandwidth_hz as f32;
     let sym_ms = (1u32 << s.sf) as f32 / bw * 1000.0;
     let bitrate = s.sf as f32 * ((4.0 / s.cr as f32) / ((1u32 << s.sf) as f32 / (bw / 1000.0))) * 1000.0;

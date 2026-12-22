@@ -341,15 +341,17 @@ def warn_cad(s, mode):
              f"For {mode}: set access csma (uses more power)")
 
 
-def warn_transport(s):
-    """Settings that work badly with the RNodes a transport node talks to."""
-    if s["forward"] != TRANSPORT or missing(s):
+def warn_forward(s):
+    """Settings that lose RNode packets. In transport mode the board raises
+    rxpre by itself; a blind repeater can't know who is sending."""
+    if missing(s):
         return
     n = rnode_preamble(s)
-    if s["rxpre"] < n:
+    if s["forward"] == REPEAT and s["rxpre"] < n:
         warn(f"rxpre={s['rxpre']}, but RNodes send {n} preamble symbols with these settings: "
-             f"some packets will be missed. Fix: set rxpre {n}")
-    warn_cad(s, "transport mode")
+             f"some of their packets will be missed. To repeat RNodes: set rxpre {n}")
+    if s["forward"] == TRANSPORT:
+        warn_cad(s, "transport mode")
 
 
 def apply(b, s, save):
@@ -364,7 +366,7 @@ def apply(b, s, save):
             print("(incomplete settings: the stored ones were erased)")
     else:
         print(f"{state}: {fmt(s)}")
-    warn_transport(s)
+    warn_forward(s)
 
 
 def bluetooth(b, action):

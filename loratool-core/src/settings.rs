@@ -33,6 +33,7 @@ pub struct Settings {
     /// Legacy one-byte sync word (0x12 private, 0x34 LoRaWAN public, ...).
     pub sync_word: u8,
     pub tx_preamble: u16,
+    /// Symbols the receiver expects; see [`Self::rx_preamble_used`].
     pub rx_preamble: u16,
     /// SX1262 output power, -9..=22 dBm.
     pub tx_power_dbm: i8,
@@ -160,6 +161,13 @@ impl Settings {
         ((s & 0xF0) << 8) | 0x0400 | ((s & 0x0F) << 4) | 0x0004
     }
 
+    /// Preamble length the receiver is set to. It must not be shorter than the
+    /// senders', or some of their frames are missed. A transport node talks to
+    /// RNodes, so there it's at least theirs; otherwise the setting decides.
+    pub fn rx_preamble_used(&self) -> u16 {
+        if self.transport { self.rx_preamble.max(crate::rnode::rnode_preamble(self)) } else { self.rx_preamble }
+    }
+
     // ---- Airtime ----
 
     pub fn symbol_us(&self) -> u64 {
@@ -186,7 +194,7 @@ impl Settings {
     /// long: the longest possible frame plus margin. After that we assume a
     /// false detection.
     pub fn rx_guard_ms(&self) -> u64 {
-        self.airtime_us(255, self.rx_preamble) / 1000 + 200
+        self.airtime_us(255, self.rx_preamble_used()) / 1000 + 200
     }
 
     // ---- Flash storage ----
@@ -339,6 +347,18 @@ mod tests {
     /// The settings the boards were tested with.
     const EU_NARROW: Settings =
         Settings { frequency_hz: 869_618_000, bandwidth_hz: 62_500, sf: 8, cr: 5, ..Settings::UNCONFIGURED };
+
+    #[test]
+    fn rx_preamble_automatic_in_transport_mode() {
+        let s = Settings { bandwidth_hz: 250_000, ..EU_NARROW };
+        assert_eq!(s.rx_preamble_used(), 16);
+        assert_eq!(Settings { repeat: true, ..s }.rx_preamble_used(), 16);
+        let t = Settings { transport: true, ..s };
+        assert_eq!(t.rx_preamble_used(), 24);
+        assert_eq!(Settings { bandwidth_hz: 62_500, ..t }.rx_preamble_used(), 18);
+        // A longer setting is kept.
+        assert_eq!(Settings { rx_preamble: 32, ..t }.rx_preamble_used(), 32);
+    }
 
     /// `tools/loratool.py` builds the same bytes (its `encode`); if this
     /// changes, update the tool (and bump LAYOUT).
