@@ -743,8 +743,8 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
             board.feed_watchdog();
         }
         let mv = board.battery_mv().await;
-        if battery::recovered(mv) {
-            info!("battery recovered ({:?} mV), resuming", mv);
+        if battery::recovered(mv, board.usb_powered()) {
+            info!("battery recovered ({:?} mV) or on USB, resuming", mv);
             break;
         }
         info!("still low: {:?} mV", mv);

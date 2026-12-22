@@ -36,7 +36,7 @@ impl Battery {
     /// armed (after `BATT_CUTOFF_READINGS` low readings in a row).
     pub(crate) async fn check<B: Board>(&mut self, board: &mut B) -> bool {
         self.next_check = Some(Instant::now() + Duration::from_secs(BATT_CHECK_S));
-        let Some(mv) = plausible_mv(board.battery_mv().await) else {
+        let Some(mv) = cutoff_mv(board.battery_mv().await, board.usb_powered()) else {
             self.low_readings = 0;
             return false;
         };
@@ -54,17 +54,25 @@ impl Battery {
     }
 }
 
-/// Battery reading usable for the cutoff decision, or `None` if unknown or
-/// implausibly low (see `BATT_MIN_PLAUSIBLE_MV`).
+/// Reading for the cutoff decision, or `None` if it doesn't matter: on USB
+/// power the board can't run out, and without a battery the input floats
+/// (any voltage, even a plausible one).
+fn cutoff_mv(mv: Option<u16>, usb: Option<bool>) -> Option<u16> {
+    if usb == Some(true) { None } else { plausible_mv(mv) }
+}
+
+/// Battery reading, or `None` if unknown or implausibly low (see
+/// `BATT_MIN_PLAUSIBLE_MV`).
 pub(crate) fn plausible_mv(mv: Option<u16>) -> Option<u16> {
     mv.filter(|&v| v >= BATT_MIN_PLAUSIBLE_MV)
 }
 
-/// While shut down: has the battery recovered? An implausible reading also
+/// While shut down: has the battery recovered, or USB power come back? An
+/// implausible reading also
 /// counts as "resume": better to run than to stay asleep forever on a broken
 /// measurement.
-pub(crate) fn recovered(mv: Option<u16>) -> bool {
-    plausible_mv(mv).is_none_or(|v| v >= BATT_RESUME_MV)
+pub(crate) fn recovered(mv: Option<u16>, usb: Option<bool>) -> bool {
+    cutoff_mv(mv, usb).is_none_or(|v| v >= BATT_RESUME_MV)
 }
 
 /// Battery charge state, as far as we can infer it.
@@ -95,6 +103,54 @@ pub(crate) fn charge_state(mv: u16, usb: Option<bool>) -> ChargeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestBoard {
+        mv: u16,
+        usb: Option<bool>,
+    }
+
+    impl Board for TestBoard {
+        fn node_id(&self) -> u32 {
+            0
+        }
+        async fn battery_mv(&mut self) -> Option<u16> {
+            Some(self.mv)
+        }
+        fn usb_powered(&self) -> Option<bool> {
+            self.usb
+        }
+        fn feed_watchdog(&mut self) {}
+        async fn save_settings(&mut self, _: &crate::settings::Settings) -> Result<(), ()> {
+            Ok(())
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!()
+        }
+        fn enter_bootloader(&mut self) -> ! {
+            unreachable!()
+        }
+    }
+
+    /// Does the cutoff trigger within `n` checks?
+    fn cuts_off(mv: u16, usb: Option<bool>, n: u8) -> bool {
+        let mut b = Battery::new();
+        let mut board = TestBoard { mv, usb };
+        (0..n).any(|_| embassy_futures::block_on(b.check(&mut board)))
+    }
+
+    #[test]
+    fn cutoff_only_on_battery_power() {
+        for usb in [Some(false), None] {
+            assert!(!cuts_off(2218, usb, BATT_CUTOFF_READINGS - 1));
+            assert!(cuts_off(2218, usb, BATT_CUTOFF_READINGS));
+            assert!(!cuts_off(BATT_CUTOFF_MV, usb, 10));
+            assert!(!recovered(Some(3500), usb));
+            assert!(recovered(Some(BATT_RESUME_MV), usb));
+        }
+        // On USB, maybe without a battery (floating input).
+        assert!(!cuts_off(2218, Some(true), 10));
+        assert!(recovered(Some(2218), Some(true)));
+    }
 
     #[test]
     fn charge_state_from_usb_and_voltage() {
