@@ -469,7 +469,10 @@ impl Decoder {
         } else {
             b
         };
-        let _ = self.buf.push(b);
+        if self.buf.push(b).is_err() {
+            // Too long: drop it all, but a host may be waiting for "ready".
+            self.cmd = Some(CMD_READY);
+        }
         None
     }
 
@@ -1069,6 +1072,18 @@ mod tests {
         // Escaped data.
         let f = feed_all(&mut d, &[0xC0, 0x00, 0x01, 0xDB, 0xDC, 0xDB, 0xDD, 0x02, 0xC0]);
         assert_eq!(f[0].1.as_slice(), &[0x01, 0xC0, 0xDB, 0x02]);
+    }
+
+    #[test]
+    fn oversize_packet_is_dropped() {
+        let mut d = Decoder::new(Link::Console);
+        for (len, cmd) in [(MTU, CMD_DATA), (MTU + 1, CMD_READY), (MTU + 300, CMD_READY), (3, CMD_DATA)] {
+            assert!(feed_all(&mut d, &[FEND, CMD_DATA]).is_empty());
+            for _ in 0..len {
+                assert!(d.push(b'x').is_none());
+            }
+            assert_eq!(d.push(FEND).map(|f| f.0), Some(cmd), "{len}");
+        }
     }
 
     #[test]
