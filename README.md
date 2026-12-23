@@ -296,6 +296,11 @@ saved: ... beacon=3600s repeat=on ...
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
 
+**Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS
+mode. Repeating, transport and beacons pause, frames arriving in that moment can be missed,
+and the beacon timer starts over. Now and then is fine; don't poll a working repeater in a
+loop.
+
 ## Logs
 
 ```sh
