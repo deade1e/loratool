@@ -319,9 +319,12 @@ class Board:
 
     def close(self, leave=True):
         if leave:
-            self.frame(CMD_LEAVE, b"\xff")  # back to text logs
-            self.s.flush()
-            time.sleep(0.1)
+            self.s.write_timeout = 1  # don't get stuck on a frozen board
+            try:
+                self.frame(CMD_LEAVE, b"\xff")  # back to text logs
+                time.sleep(0.1)
+            except serial.SerialTimeoutException:
+                self.s.reset_output_buffer()  # else closing waits for it
         self.s.close()
 
 
@@ -443,6 +446,9 @@ def main():
                     if field == "forward" and not new and s[field] != parse("on"):
                         continue
                     s[field] = new
+                    encode(s)
+                except (struct.error, OverflowError):
+                    sys.exit(f"{k}: {v} is out of range")
                 except ValueError as e:
                     sys.exit(f"{k}: {e}" if str(e) and "literal" not in str(e) else f"{k}: bad value '{v}'")
             apply(b, s, not a.no_save)
@@ -478,11 +484,14 @@ def main():
             b.hw(HW_REBOOT if a.cmd == "reboot" else HW_BOOTLOADER)
             leave = False
             print("rebooting" + (" into the bootloader" if a.cmd == "dfu" else ""))
-    except KeyboardInterrupt:
-        sys.exit("cancelled")
     finally:
         b.close(leave)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("cancelled")
+    except OSError as e:  # includes pyserial's errors: no such port, unplugged...
+        sys.exit(f"serial port error: {e}")
