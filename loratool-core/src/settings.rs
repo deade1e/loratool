@@ -82,8 +82,10 @@ impl Settings {
     /// endless error / re-init loop. Unset (0) network fields are allowed
     /// here; see [`Settings::is_complete`].
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.frequency_hz != 0 && !(150_000_000..=960_000_000).contains(&self.frequency_hz) {
-            return Err("freq must be 150..960 MHz (SX1262 range)");
+        // The SX1262 is specified from 150 MHz, but on our boards it hangs
+        // (BUSY stays high, forever) at 350 MHz and below.
+        if self.frequency_hz != 0 && !(400_000_000..=960_000_000).contains(&self.frequency_hz) {
+            return Err("freq must be 400..960 MHz");
         }
         if self.bandwidth_hz != 0 && !BANDWIDTHS_HZ.contains(&self.bandwidth_hz) {
             return Err("bw must be one of 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 kHz");
@@ -349,8 +351,15 @@ mod tests {
         Settings { frequency_hz: 869_618_000, bandwidth_hz: 62_500, sf: 8, cr: 5, ..Settings::UNCONFIGURED };
 
     #[test]
+    fn frequencies_that_hang_the_radio_are_refused() {
+        let at = |mhz: u32| Settings { frequency_hz: mhz * 1_000_000, ..EU_NARROW }.validate().is_ok();
+        assert!(!at(150) && !at(350) && !at(399) && !at(961));
+        assert!(at(400) && at(433) && at(869) && at(960));
+    }
+
+    #[test]
     fn rx_preamble_automatic_in_transport_mode() {
-        let s = Settings { bandwidth_hz: 250_000, ..EU_NARROW };
+        let s = Settings { bandwidth_hz: 250_000, rx_preamble: 16, ..EU_NARROW };
         assert_eq!(s.rx_preamble_used(), 16);
         assert_eq!(Settings { repeat: true, ..s }.rx_preamble_used(), 16);
         let t = Settings { transport: true, ..s };
@@ -365,7 +374,7 @@ mod tests {
     #[test]
     fn layout_matches_host_tool() {
         let hex: std::string::String = EU_NARROW.to_bytes().iter().map(|b| std::format!("{:02x}", b)).collect();
-        assert_eq!(hex, "4c5253045051d53324f40000080512161000100008070000000a0000ff62bb54");
+        assert_eq!(hex, "4c5253045051d53324f40000080512161000200008070000000a00006f7a3fcc");
     }
 
     /// The host tool's path: incomplete settings decode (but don't load

@@ -1,7 +1,7 @@
 //! Console input from the host, transport-independent. The board's console
 //! code (USB serial, UART, ...) feeds every received byte to
 //! [`Input::feed`]. There is no text shell: the console only accepts KISS
-//! frames (see `rnode.rs`), and the first one switches it from text logs to
+//! frames (see `rnode.rs`), and the first complete one switches it from text logs to
 //! KISS. Settings are changed with `tools/loratool.py`, which uses KISS
 //! SetHardware commands.
 //!
@@ -10,7 +10,7 @@
 //! changes go through `settings::set`, which the node also watches.
 
 use crate::ble;
-use crate::rnode::{self, FEND, HostAction, Link};
+use crate::rnode::{self, HostAction, Link};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -76,13 +76,9 @@ impl Input {
         Self { kiss: rnode::Decoder::new(Link::Ble) }
     }
 
-    /// Process received bytes. Anything before the first KISS frame byte is
-    /// ignored; from then on bytes go to the KISS decoder.
+    /// Process received bytes. Anything outside KISS frames is ignored.
     pub async fn feed(&mut self, bytes: &[u8]) {
         for &c in bytes {
-            if c != FEND && !rnode::owned_by(self.kiss.link()) {
-                continue;
-            }
             match self.kiss.feed(c).await {
                 HostAction::None => {}
                 HostAction::Data(v) => REQUESTS.send(Request::HostData(v)).await,

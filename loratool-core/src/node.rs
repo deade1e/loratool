@@ -192,7 +192,7 @@ impl Node {
     /// The chip reports both in quarter units, hence the `/ 4.0`.
     fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, s: &Settings) {
         self.stats.rx_ok += 1;
-        let air_ms = s.airtime_us(buf.len() as u32, s.rx_preamble_used()).div_ceil(1000);
+        let air_ms = s.airtime_us(buf.len() as u32, s.tx_preamble).div_ceil(1000);
         self.rx_air.record(Instant::now(), air_ms);
         if rnode::active() {
             rnode::count_rx();
@@ -405,6 +405,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // Every wake-up of this loop (frame, timer, battery check at least
         // every BATT_CHECK_S) proves the main loop is alive.
         board.feed_watchdog();
+        check_host(board);
         node.run_transport(s);
 
         // Something queued (received, beacon, `send`): start the back-off.
@@ -705,6 +706,7 @@ async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(
 ) {
     let _ = lora.enter_standby().await;
     loop {
+        check_host(board);
         if effective().is_some() {
             return;
         }
@@ -740,6 +742,7 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
             if let Either::Second(req) = select(Timer::after_secs(WATCHDOG_FEED_S), host::REQUESTS.receive()).await {
                 serve(req, board, node, Radio::LowBattery).await;
             }
+            check_host(board);
             board.feed_watchdog();
         }
         let mv = board.battery_mv().await;
@@ -758,6 +761,16 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     // Announce we're back soon, like after a boot.
     node.beacons.soon(effective().map_or(0, |s| s.beacon_interval_s), now);
     Ok(())
+}
+
+/// Is the console's host gone without telling? Then back to normal operation
+/// (repeating, transport, beacons). Called at least every minute.
+fn check_host<B: Board>(board: &B) {
+    // Without USB power there's nobody on the console.
+    if board.usb_powered() == Some(false) {
+        rnode::host_disconnected();
+    }
+    rnode::leave_if_idle(Instant::now());
 }
 
 /// The radio settings in force: the host's in RNode mode, otherwise the

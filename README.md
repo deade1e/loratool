@@ -132,7 +132,7 @@ see [Configuration](#configuration)). These are the settings it was tested with:
 | Bandwidth / SF / CR | 62.5 kHz / SF8 / 4/5 |
 | Sync word | `0x12` (`0x1424` on SX126x) |
 | Header / CRC / IQ | explicit / on / normal |
-| Preamble | 32 symbols TX, 32 RX (default 16; RNode sends 18) |
+| Preamble | 32 symbols TX, 32 RX (default 16 TX, 32 RX; RNode sends 18) |
 | TX power | 22 dBm (default) |
 
 Every node on a network must share frequency, bandwidth, SF, CR, sync word and IQ. TX power doesn't need to match; `rxpre` must be at least the senders' preamble length. One build repeats one
@@ -263,9 +263,9 @@ so they survive reboots and firmware updates; `--no-save` (before the command) o
 
 ```
 $ tools/loratool.py /dev/ttyACM0 show
-freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 txpre=16 rxpre=16 power=22 dBm ...
-$ tools/loratool.py /dev/ttyACM0 set rxpre 18 repeat on
-saved: ... rxpre=18 ... repeat=on ...
+freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 txpre=16 rxpre=32 power=22 dBm ...
+$ tools/loratool.py /dev/ttyACM0 set beacon 3600 repeat on
+saved: ... beacon=3600s repeat=on ...
 ```
 
 | Command | |
@@ -287,7 +287,7 @@ saved: ... rxpre=18 ... repeat=on ...
 | `bw <kHz>` | 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 |
 | `sf <7..12>` / `cr <5..8>` | spreading factor / coding rate 4/5..4/8 |
 | `sync <byte>` | legacy sync word, e.g. `0x12` |
-| `txpre <n>` / `rxpre <n>` | preamble symbols sent / expected. `rxpre` must not be shorter than what the senders use, or some frames are missed. With `transport on` it is raised to the RNode value automatically |
+| `txpre <n>` / `rxpre <n>` | preamble symbols sent / expected. `rxpre` must not be shorter than what the senders use, or most of their frames can be missed (worst when it's 3 to 7 symbols short); longer is fine. Default **16** / **32**. With `transport on` it is raised to the RNode value automatically |
 | `power <dBm>` | -9..22 |
 | `beacon <s\|off>` | seconds between status beacons |
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |

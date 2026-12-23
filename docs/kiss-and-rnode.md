@@ -3,7 +3,7 @@
 The USB console has three states:
 
 1. **Logs**: text logs out; input is ignored until a KISS frame arrives (there is no shell).
-2. **KISS**: entered on the first KISS frame (`0xC0`). Frames go on air exactly as the
+2. **KISS**: entered on the first complete KISS frame. Frames go on air exactly as the
    program sends them, no extra bytes (up to 255), and received frames reach it unchanged,
    like any KISS modem, and only data frames are sent to the program (no RNode status
    frames). The radio uses the saved settings. KISS SetHardware (`0x06`)
@@ -14,7 +14,8 @@ The USB console has three states:
    and `0x06` is RNode's RADIO_STATE, not SetHardware.
 
 Once in RNode mode, frames keep the header until the program sends `LEAVE`, the port is
-closed (Faketec) or the board reboots. The console then goes back to logs, and the next
+closed or USB unplugged (Faketec), or the board reboots. A session that only used SetHardware
+also ends after 3 minutes without frames, since the Heltec can't tell when a program is gone. The console then goes back to logs, and the next
 program starts again in KISS mode.
 
 ## "TNC mode"

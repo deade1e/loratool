@@ -4,9 +4,11 @@
 //! official RNode firmware and Reticulum's `RNodeInterface`.
 //!
 //! Entering and leaving: the console switches to KISS by itself when the
-//! first KISS frame byte (`0xC0`) arrives; it then carries only binary KISS
+//! first complete KISS frame arrives; it then carries only binary KISS
 //! frames and logs are muted. It ends with the host's `LEAVE` command, when
-//! the host closes the port (boards that can tell), or a reboot.
+//! the host closes the port or USB is unplugged (boards that can tell), or a
+//! reboot; and after `CONFIG_IDLE` without frames if the host only used
+//! loratool's configuration commands.
 //!
 //! One host at a time: a Bluetooth host takes over from a USB one, and USB
 //! input is ignored until it disconnects.
@@ -29,6 +31,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::pipe::Pipe;
+use embassy_time::{Duration, Instant};
 
 // ---- KISS framing ----
 
@@ -138,7 +141,16 @@ struct State {
     /// parameters (TXDELAY, SLOTTIME, TXTAIL...) reuse the same command
     /// bytes as frequency / power / SF and are ignored.
     detected: bool,
+    /// The host uses the board as a modem, not just for configuration.
+    modem: bool,
+    /// Last frame from the host.
+    last_frame: Instant,
 }
+
+/// A configuration session (`tools/loratool.py`) left open this long is over:
+/// not every board can tell that the program is gone. Longer than the
+/// pairing window, during which the host only listens.
+const CONFIG_IDLE: Duration = Duration::from_secs(180);
 
 static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State {
     active: false,
@@ -150,6 +162,8 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCel
     lt_alock: 0,
     promisc: false,
     detected: false,
+    modem: false,
+    last_frame: Instant::from_ticks(0),
 }));
 
 /// Everything for a host on the console in RNode mode (command replies,
@@ -226,6 +240,8 @@ fn enter(link: Link) -> Enter {
         s.settings = from_base(&base);
         s.radio_on = s.settings.is_complete();
         s.detected = false;
+        s.modem = false;
+        s.last_frame = Instant::now();
         normalize(&mut *s);
         s.st_alock = 0;
         s.lt_alock = 0;
@@ -250,6 +266,17 @@ fn from_base(base: &Settings) -> Settings {
         duty_percent: base.duty_percent,
         csma: base.csma,
         ..Settings::UNCONFIGURED
+    }
+}
+
+/// End a configuration session whose program is gone (see `CONFIG_IDLE`).
+/// Modem hosts may listen forever without sending anything, so they stay.
+pub(crate) fn leave_if_idle(now: Instant) {
+    if STATE.lock(|s| {
+        let s = s.borrow();
+        s.active && !s.modem && now >= s.last_frame + CONFIG_IDLE
+    }) {
+        leave();
     }
 }
 
@@ -391,10 +418,6 @@ impl Decoder {
         Self { link, in_frame: false, escape: false, cmd: None, buf: heapless::Vec::new() }
     }
 
-    pub(crate) fn link(&self) -> Link {
-        self.link
-    }
-
     /// Feed one byte from the host. On the closing FEND of a complete frame,
     /// returns `(command, payload)`.
     fn push(&mut self, b: u8) -> Option<(u8, heapless::Vec<u8, MTU>)> {
@@ -433,21 +456,24 @@ impl Decoder {
         None
     }
 
-    /// Feed host bytes in RNode mode (enters it on the first FEND). Replies go
-    /// to the link's output; packets and resets are returned for the node.
+    /// Feed host bytes. The first complete frame enters KISS mode (not the
+    /// first FEND: a stray byte must not stop the repeater). Replies go to the
+    /// link's output; packets and resets are returned for the node.
     pub(crate) async fn feed(&mut self, b: u8) -> HostAction {
-        if b == FEND {
-            match enter(self.link) {
-                // Whatever was left from before another host took over.
-                Enter::New => *self = Self::new(self.link),
-                Enter::Already => {}
-                Enter::Refused => return HostAction::None,
-            }
+        let Some((cmd, payload)) = self.push(b) else { return HostAction::None };
+        if cmd == CMD_LEAVE && !owned_by(self.link) {
+            return HostAction::None;
         }
-        match self.push(b) {
-            Some((cmd, payload)) => handle(self.link, cmd, &payload).await,
-            None => HostAction::None,
+        if enter(self.link) == Enter::Refused {
+            return HostAction::None;
         }
+        STATE.lock(|s| {
+            let mut s = s.borrow_mut();
+            s.last_frame = Instant::now();
+            // Packets, KISS parameters or radio settings, DETECT, promiscuous.
+            s.modem |= matches!(cmd, CMD_DATA..=CMD_CR | CMD_DETECT | CMD_PROMISC);
+        });
+        handle(self.link, cmd, &payload).await
     }
 }
 
@@ -484,7 +510,8 @@ fn normalize(s: &mut State) {
     if s.settings.is_complete() {
         let pre = rnode_preamble(&s.settings);
         s.settings.tx_preamble = pre;
-        s.settings.rx_preamble = pre;
+        // At least the default: other senders may not use RNode's length.
+        s.settings.rx_preamble = pre.max(crate::config::DEFAULT_RX_PREAMBLE);
     }
 }
 
@@ -508,7 +535,10 @@ async fn handle(link: Link, cmd: u8, p: &[u8]) -> HostAction {
         CMD_RADIO_STATE if !STATE.lock(|s| s.borrow().detected) => return hw(link, p).await,
         // Plain KISS program (no DETECT): these bytes are its KISS
         // parameters, not radio settings. Ignored, no reply (like a TNC).
-        CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_IMPLICIT
+        // Likewise those that erase or save settings, restart the board or
+        // hold back packets: here they're parameters of other KISS ports.
+        CMD_FREQUENCY | CMD_BANDWIDTH | CMD_TXPOWER | CMD_SF | CMD_CR | CMD_IMPLICIT | CMD_ST_ALOCK | CMD_LT_ALOCK
+        | CMD_CONF_SAVE | CMD_CONF_DELETE | CMD_RESET
             if !STATE.lock(|s| s.borrow().detected) => {}
         CMD_FW_VERSION => send(CMD_FW_VERSION, &FW_VERSION).await,
         CMD_PLATFORM | CMD_MCU => {
@@ -1076,6 +1106,34 @@ mod tests {
         assert_eq!(enter(Link::Console), Enter::New);
         host_disconnected();
         assert!(!active());
+
+        // The rest is here because the mode is global and tests run in parallel.
+        let feed = |d: &mut Decoder, bytes: &[u8]| {
+            bytes.iter().map(|&b| embassy_futures::block_on(d.feed(b))).filter(|a| !matches!(a, HostAction::None)).count()
+        };
+        // A stray FEND or LEAVE changes nothing; a complete frame enters.
+        let mut d = Decoder::new(Link::Console);
+        assert_eq!(feed(&mut d, &[FEND, FEND, b'x', CMD_LEAVE]), 0);
+        assert!(!active());
+        assert_eq!(feed(&mut d, &[FEND, CMD_LEAVE, FEND]), 0);
+        // (the first FEND above ended a frame of noise, which LEAVE undid)
+        assert!(!active());
+        // Without DETECT these belong to other KISS ports.
+        for cmd in [CMD_CONF_SAVE, CMD_CONF_DELETE, CMD_RESET] {
+            assert_eq!(feed(&mut d, &[FEND, cmd, RESET_BYTE, FEND]), 0);
+        }
+        assert!(console_active());
+        // Only configuration so far: over after a while...
+        let now = Instant::now();
+        leave_if_idle(now);
+        assert!(console_active());
+        leave_if_idle(now + CONFIG_IDLE);
+        assert!(!active());
+        // ...but a KISS program (here setting TXDELAY) may just listen.
+        assert_eq!(feed(&mut d, &[FEND, CMD_FREQUENCY, 30, FEND]), 0);
+        leave_if_idle(now + CONFIG_IDLE * 10);
+        assert!(console_active());
+        host_disconnected();
     }
 
     #[test]

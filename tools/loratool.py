@@ -30,6 +30,7 @@ BLUETOOTH = {"off": b"\0", "on": b"\1", "pair": b"\2", "unpair": b"\3", "status"
 PAIR_WINDOW_S = 120  # ble.rs
 
 BANDWIDTHS_HZ = [7_810, 10_420, 15_630, 20_830, 31_250, 41_670, 62_500, 125_000, 250_000, 500_000]
+RXPRE = 32  # config.rs: DEFAULT_RX_PREAMBLE
 TEXT_MAX = 255 - 7  # text.rs: MAX_LEN = 255 - HEADER
 
 # Named presets: (name, label, freq Hz, bw Hz, sf, cr, sync word, preamble,
@@ -349,7 +350,7 @@ def warn_forward(s):
     n = rnode_preamble(s)
     if s["forward"] == REPEAT and s["rxpre"] < n:
         warn(f"rxpre={s['rxpre']}, but RNodes send {n} preamble symbols with these settings: "
-             f"some of their packets will be missed. To repeat RNodes: set rxpre {n}")
+             f"some of their packets will be missed. To repeat RNodes: set rxpre {max(n, RXPRE)}")
     if s["forward"] == TRANSPORT:
         warn_cad(s, "transport mode")
 
@@ -451,14 +452,14 @@ def main():
                 sys.exit(f"unknown preset '{a.name}' (list them with: preset)")
             s = decode(b.hw(HW_GET))
             _, label, s["freq"], s["bw"], s["sf"], s["cr"], s["sync"], pre, duty = pr
-            s["txpre"] = s["rxpre"] = pre
+            s["txpre"], s["rxpre"] = pre, max(pre, RXPRE)
             if not s["presetduty_off"] and duty is not None:
                 s["duty"] = duty
             print(label)
             apply(b, s, not a.no_save)
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
-            s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, txpre=16, rxpre=16, power=22,
+            s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, txpre=16, rxpre=RXPRE, power=22,
                      beacon=1800, forward=0, duty=10, presetduty_off=0, csma=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":

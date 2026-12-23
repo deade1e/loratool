@@ -157,7 +157,12 @@ pub async fn usb_task(driver: UsbDriver) {
                     }
                     Either3::Third(()) => continue,
                 };
-                if tx.write_packet(n).await.is_err() {
+                // The host's driver holds back a full packet until a shorter
+                // one follows: end those with an empty one.
+                let full = n.len() == 64;
+                if tx.write_packet(n).await.is_err() || (full && tx.write_packet(&[]).await.is_err()) {
+                    // USB is gone (unplugged, or the bus was reset).
+                    rnode::host_disconnected();
                     break;
                 }
             }
