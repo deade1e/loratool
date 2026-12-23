@@ -878,6 +878,8 @@ pub(crate) fn airtime_ms(s: &Settings, len: usize) -> u64 {
 /// Reassembles received LoRa frames into host packets (RNode receive logic),
 /// with one addition: a repeated copy of the first half (e.g. echoed by a
 /// repeater) is ignored instead of being glued on as the second half.
+/// Known limit: a packet with two equal halves is lost (see
+/// `docs/rnode-protocol-notes.md`).
 pub(crate) struct Reassembler {
     seq: Option<u8>,
     first_hash: u32,

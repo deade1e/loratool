@@ -63,6 +63,11 @@ Packets with size > 254 are split: frame 1 = header + first 254 bytes, frame 2 =
 header (same) + rest. Receiver: split flag + new seq -> start buffer; same seq -> append,
 deliver; non-split -> deliver directly (discarding any half split). Header is stripped
 before delivering to the host. Explicit header, CRC on, sync 0x1424 (0x12).
+loratool: a same-seq frame with the same data as frame 1 is ignored: it's a copy from a
+repeater, or the packet sent again after frame 2 was lost. The two halves aren't numbered, so
+a 508-byte packet with two equal halves looks the same and is lost. Kept on purpose: rare
+(Reticulum packets are max 500 bytes and mostly encrypted). A blind repeater also drops the
+second frame of such a packet, as a duplicate.
 
 ## Airtime locks
 Airtime in 7.5 s bins over 1 h (480 bins). Short-term = (current + previous bin) / 15 s,
