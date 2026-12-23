@@ -46,6 +46,9 @@ const AIRTIME_RECHECK_MS: u64 = 500;
 /// One frame waiting to be transmitted. LoRa payloads are at most 255
 /// bytes, so a fixed array avoids any allocation.
 struct Frame {
+    /// The RNode host session it belongs to; `None` = ours, or from a plain
+    /// KISS program.
+    session: Option<u32>,
     len: u8,
     data: [u8; 255],
 }
@@ -165,13 +168,26 @@ impl Node {
         while self.transport_ready(s) {
             let airtime = |len| rnode::airtime_ms(s, len);
             let Some(p) = self.transport.poll(Instant::now(), airtime) else { return };
-            self.queue_packet(&p, false);
+            self.queue_packet(&p, false, None);
+        }
+    }
+
+    /// Drop queued frames meant for other radio settings: an RNode host's once
+    /// it left or turned the radio off, and ours once an RNode host has set its own.
+    /// `session`: the current one.
+    fn drop_stale(&mut self, session: Option<u32>) {
+        for _ in 0..self.queue.len() {
+            if let Some(f) = self.queue.pop_front()
+                && f.session == session
+            {
+                let _ = self.queue.push_back(f);
+            }
         }
     }
 
     /// Queue a packet as one or two RNode frames (both, or none, so a half
     /// never goes out alone).
-    fn queue_packet(&mut self, packet: &[u8], raw: bool) {
+    fn queue_packet(&mut self, packet: &[u8], raw: bool, session: Option<u32>) {
         let frames = rnode::frames(packet, self.rng.next() as u8, raw);
         if QUEUE_LEN - self.queue.len() < frames.len() {
             return;
@@ -179,7 +195,7 @@ impl Node {
         for f in frames {
             let mut data = [0u8; 255];
             data[..f.len()].copy_from_slice(&f);
-            let _ = self.queue.push_back(Frame { len: f.len() as u8, data });
+            let _ = self.queue.push_back(Frame { session, len: f.len() as u8, data });
         }
     }
 
@@ -220,7 +236,7 @@ impl Node {
                 if QUEUE_LEN - self.queue.len() < 2 {
                     self.stats.queue_full += 1;
                 }
-                self.queue_packet(&out, false);
+                self.queue_packet(&out, false, None);
             }
         }
         match self.repeater.on_frame(h, now, s.repeat, self.queue.is_full()) {
@@ -228,7 +244,7 @@ impl Node {
             Verdict::Heard => {}
             Verdict::QueueFull => self.stats.queue_full += 1,
             Verdict::Forward => {
-                let mut f = Frame { len: buf.len() as u8, data: [0; 255] };
+                let mut f = Frame { session: None, len: buf.len() as u8, data: [0; 255] };
                 f.data[..buf.len()].copy_from_slice(buf);
                 let _ = self.queue.push_back(f);
             }
@@ -263,7 +279,7 @@ impl Node {
         }
         let bytes = st.encode();
         let h = hash(&bytes);
-        let mut f = Frame { len: beacon::LEN as u8, data: [0; 255] };
+        let mut f = Frame { session: None, len: beacon::LEN as u8, data: [0; 255] };
         f.data[..beacon::LEN].copy_from_slice(&bytes);
         let _ = self.queue.push_back(f);
         self.repeater.remember(h, now);
@@ -281,7 +297,7 @@ impl Node {
         }
         let (bytes, len) = text::encode(board.node_id(), msg).ok_or("message empty or too long")?;
         let h = hash(&bytes[..len]);
-        let _ = self.queue.push_back(Frame { len: len as u8, data: bytes });
+        let _ = self.queue.push_back(Frame { session: None, len: len as u8, data: bytes });
         self.repeater.remember(h, Instant::now());
         Ok(())
     }
@@ -343,13 +359,13 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
             host::INFO_REPLY.signal((b, transport));
         }
         // RNode mode. Dropped while the radio is off.
-        Request::HostData(p) => {
-            if on {
+        Request::HostData { packet, raw, session } => {
+            if on && session == rnode::session() {
                 // Queue full: the packet is dropped. Deliberately no RNode
                 // `CMD_ERROR` "queue full" frame: the official firmware never
                 // sends it, and Reticulum treats unknown errors as a hardware
                 // failure and drops the interface.
-                n.queue_packet(&p, rnode::raw());
+                n.queue_packet(&packet, raw, session);
             }
         }
         // Nobody to tell: the host doesn't wait for an answer, and logs are
@@ -526,6 +542,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
 ) -> Result<(), RadioError> {
     // Snapshot of the settings for this session; a change ends it.
     let Some(s) = effective() else { return Ok(()) };
+    node.drop_stale(rnode::session());
     lora.set_lora_sync_word(s.sync_word_sx126x()).await?;
     // "Modulation params" = how bits become chirps (SF, BW, CR, frequency).
     // "Packet params" = frame layout (preamble, header mode, CRC, IQ).
@@ -707,6 +724,7 @@ async fn wait_for_settings<RK: RadioKind, DLY: DelayNs, B: Board>(
     let _ = lora.enter_standby().await;
     loop {
         check_host(board);
+        node.drop_stale(rnode::session());
         if effective().is_some() {
             return;
         }
@@ -818,5 +836,23 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
                 warn!("re-init failed: {:?}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_frames_are_dropped() {
+        static T: ConstStaticCell<Transport> = ConstStaticCell::new(Transport::new());
+        let mut n = Node::new(1, T.take());
+        for (byte, session) in [(1, None), (2, Some(7)), (3, None), (4, Some(8))] {
+            n.queue_packet(&[byte], true, session);
+        }
+        // No RNode host here: only our own frames stay, in order.
+        n.drop_stale(None);
+        let left: heapless::Vec<u8, 4> = n.queue.iter().map(|f| f.data[0]).collect();
+        assert_eq!(left.as_slice(), &[1, 3]);
     }
 }

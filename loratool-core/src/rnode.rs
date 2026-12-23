@@ -145,6 +145,9 @@ struct State {
     modem: bool,
     /// Last frame from the host.
     last_frame: Instant,
+    /// Changes whenever packets still queued for the host become stale: a
+    /// host arrives, or turns the radio off.
+    session: u32,
 }
 
 /// A configuration session (`tools/loratool.py`) left open this long is over:
@@ -164,6 +167,7 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<State>> = Mutex::new(RefCel
     detected: false,
     modem: false,
     last_frame: Instant::from_ticks(0),
+    session: 0,
 }));
 
 /// Everything for a host on the console in RNode mode (command replies,
@@ -241,6 +245,7 @@ fn enter(link: Link) -> Enter {
         s.radio_on = s.settings.is_complete();
         s.detected = false;
         s.modem = false;
+        s.session = s.session.wrapping_add(1);
         s.last_frame = Instant::now();
         normalize(&mut *s);
         s.st_alock = 0;
@@ -303,6 +308,16 @@ pub(crate) fn raw() -> bool {
     STATE.lock(|s| {
         let s = s.borrow();
         s.active && (s.promisc || !s.detected)
+    })
+}
+
+/// The RNode host's session, `None` without one. Its packets are only for its
+/// own radio settings, so they must not outlive it. (Plain KISS programs use
+/// the board's settings: what they sent may still go out after they leave.)
+pub(crate) fn session() -> Option<u32> {
+    STATE.lock(|s| {
+        let s = s.borrow();
+        (s.active && s.detected).then_some(s.session)
     })
 }
 
@@ -597,7 +612,10 @@ async fn handle(link: Link, cmd: u8, p: &[u8]) -> HostAction {
         }
         CMD_RADIO_STATE => {
             let s = match arg {
-                Some(0x00) => update(|s| s.radio_on = false),
+                Some(0x00) => update(|s| {
+                    s.radio_on = false;
+                    s.session = s.session.wrapping_add(1);
+                }),
                 Some(0x01) => update(|s| s.radio_on = true),
                 _ => STATE.lock(|s| *s.borrow()),
             };
@@ -1133,6 +1151,20 @@ mod tests {
         assert_eq!(feed(&mut d, &[FEND, CMD_FREQUENCY, 30, FEND]), 0);
         leave_if_idle(now + CONFIG_IDLE * 10);
         assert!(console_active());
+        host_disconnected();
+
+        // Every RNode host has its own session; others have none.
+        let detected = || {
+            enter(Link::Console);
+            assert_eq!(session(), None);
+            STATE.lock(|s| s.borrow_mut().detected = true);
+            session()
+        };
+        let first = detected();
+        assert!(first.is_some());
+        host_disconnected();
+        assert_eq!(session(), None);
+        assert_ne!(detected(), first);
         host_disconnected();
     }
 
