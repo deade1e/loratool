@@ -441,6 +441,9 @@ def main():
                 field, parse = SETTERS[k]
                 try:
                     new = parse(v)
+                    # 0 = unset, and saving that erases the stored settings.
+                    if not new and field in ("freq", "bw", "sf", "cr"):
+                        sys.exit(f"{k} can't be {v} (to unset everything: clear)")
                     # Repeat and transport exclude each other: turning one
                     # off must not turn off the other.
                     if field == "forward" and not new and s[field] != parse("on"):
