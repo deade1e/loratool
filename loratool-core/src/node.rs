@@ -626,6 +626,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             node.airtime.record(now, airtime_ms);
             // Load payload into the chip's buffer, set power, then transmit
             // and wait for the "TX done" interrupt. The bytes are unchanged.
+            board.feed_watchdog(); // full time for a slow frame (`MAX_FRAME_S`)
             lora.prepare_for_tx(&mdl, &mut tx_params, s.tx_power_dbm as i32, data).await?;
             lora.tx().await?;
             board.feed_watchdog();

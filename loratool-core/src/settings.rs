@@ -111,6 +111,9 @@ impl Settings {
         if self.beacon_interval_s != 0 && self.beacon_interval_s < 60 {
             return Err("beacon interval must be 0 (off) or >= 60 s");
         }
+        if self.is_complete() && self.airtime_us(255, self.tx_preamble) > MAX_FRAME_S * 1_000_000 {
+            return Err("a frame could take over 280 s: lower txpre or sf, or raise bw");
+        }
         Ok(())
     }
 
@@ -355,6 +358,17 @@ mod tests {
         let at = |mhz: u32| Settings { frequency_hz: mhz * 1_000_000, ..EU_NARROW }.validate().is_ok();
         assert!(!at(150) && !at(350) && !at(399) && !at(961));
         assert!(at(400) && at(433) && at(869) && at(960));
+    }
+
+    /// Longer than the watchdog's timeout: the board would reboot mid-frame.
+    #[test]
+    fn endless_frames_are_refused() {
+        let slowest = Settings { bandwidth_hz: 7_810, sf: 12, cr: 8, tx_preamble: 32, ..EU_NARROW };
+        assert_eq!(slowest.validate(), Ok(()));
+        assert!(Settings { tx_preamble: 1000, ..slowest }.validate().is_err());
+        assert_eq!(Settings { tx_preamble: 1000, bandwidth_hz: 62_500, ..slowest }.validate(), Ok(()));
+        // Incomplete: can't be computed yet.
+        assert_eq!(Settings { tx_preamble: 1000, bandwidth_hz: 0, ..slowest }.validate(), Ok(()));
     }
 
     #[test]

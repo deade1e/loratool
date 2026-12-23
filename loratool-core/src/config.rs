@@ -127,3 +127,7 @@ pub const BATT_MIN_PLAUSIBLE_MV: u16 = 2000;
 /// must be comfortably longer (the Faketec uses 300 s). In normal operation
 /// the loop also wakes for every battery check (`BATT_CHECK_S`).
 pub const WATCHDOG_FEED_S: u64 = 60;
+
+/// Longest time one frame may take to send. The watchdog (300 s) can't be fed
+/// meanwhile, so settings that need longer are refused.
+pub const MAX_FRAME_S: u64 = 280;
