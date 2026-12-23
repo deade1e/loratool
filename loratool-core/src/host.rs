@@ -29,6 +29,8 @@ pub(crate) enum Request {
     /// Transmit a packet from the host. `raw` and `session` (see `rnode`) as
     /// they were when it came: the host may be gone by now.
     HostData { packet: heapless::Vec<u8, { rnode::MTU }>, raw: bool, session: Option<u32> },
+    /// The host asks if it can send a packet.
+    Ready,
     /// Apply and save these settings (RNode host's CONF_SAVE / CONF_DELETE);
     /// nobody waits for a reply.
     HostSave(crate::settings::Settings),
@@ -86,6 +88,7 @@ impl Input {
                     let (raw, session) = (rnode::raw(), rnode::session());
                     REQUESTS.send(Request::HostData { packet, raw, session }).await
                 }
+                HostAction::Ready => REQUESTS.send(Request::Ready).await,
                 HostAction::Save(s) => REQUESTS.send(Request::HostSave(s)).await,
                 HostAction::Reboot => restart(Request::Reboot).await,
                 HostAction::Bootloader => restart(Request::Bootloader).await,

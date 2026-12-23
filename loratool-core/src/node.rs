@@ -185,6 +185,14 @@ impl Node {
         }
     }
 
+    /// Tell the RNode host it can send, if a packet (up to two frames) fits.
+    /// If not, this runs again after each frame sent.
+    fn say_ready(&self) {
+        if QUEUE_LEN - self.queue.len() >= 2 {
+            rnode::tx_ready();
+        }
+    }
+
     /// Queue a packet as one or two RNode frames (both, or none, so a half
     /// never goes out alone).
     fn queue_packet(&mut self, packet: &[u8], raw: bool, session: Option<u32>) {
@@ -368,6 +376,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
                 n.queue_packet(&packet, raw, session);
             }
         }
+        Request::Ready => n.say_ready(),
         // Nobody to tell: the host doesn't wait for an answer, and logs are
         // muted in RNode mode.
         Request::HostSave(s) => {
@@ -609,7 +618,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             if !node.duty.allows(now, airtime_ms, s.duty_percent) {
                 node.stats.duty_drops += 1;
                 if rnode::active() {
-                    rnode::tx_ready();
+                    node.say_ready();
                 }
                 continue;
             }
@@ -623,7 +632,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             node.stats.tx += 1;
             if rnode::active() {
                 rnode::count_tx();
-                rnode::tx_ready();
+                node.say_ready();
             }
         }
     }

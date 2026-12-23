@@ -405,6 +405,8 @@ pub(crate) enum HostAction {
     None,
     /// Transmit this packet.
     Data(heapless::Vec<u8, MTU>),
+    /// Say "ready" once there's room for a packet.
+    Ready,
     Reboot,
     Bootloader,
     /// Apply and save these settings (CONF_SAVE, CONF_DELETE).
@@ -649,7 +651,7 @@ async fn handle(link: Link, cmd: u8, p: &[u8]) -> HostAction {
         }
         CMD_STAT_RX => send(CMD_STAT_RX, &RX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
         CMD_STAT_TX => send(CMD_STAT_TX, &TX_PACKETS.load(Ordering::Relaxed).to_be_bytes()).await,
-        CMD_READY => send(CMD_READY, &[0x01]).await,
+        CMD_READY => return HostAction::Ready,
         // Homebrew board (rnodeconf `BOARD_HMBRW`).
         CMD_BOARD => send(CMD_BOARD, &[0x32]).await,
         // Device info + TNC config for rnodeconf, built from the node id and
