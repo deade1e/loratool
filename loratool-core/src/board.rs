@@ -3,6 +3,7 @@
 //! are MCU-specific); the node owns the board and is the only caller.
 
 use crate::beacon;
+use crate::rns::own::Config;
 use crate::settings::Settings;
 use core::future::Future;
 
@@ -69,6 +70,16 @@ pub trait Board {
     /// non-volatile memory. Default: none, so no transport mode.
     fn identity_secret(&mut self) -> Option<[u8; crate::rns::identity::SECRET_LEN]> {
         None
+    }
+
+    /// The contacts our own announces take the time from (`rns::own`).
+    /// Default: none, so no announces.
+    fn load_contacts(&mut self) -> Option<Config> {
+        None
+    }
+
+    fn save_contacts(&mut self, _c: &Config) -> impl Future<Output = Result<(), ()>> {
+        async { Err(()) }
     }
 
     /// Restart the board.

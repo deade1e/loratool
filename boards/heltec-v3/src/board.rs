@@ -17,6 +17,7 @@ use esp_storage::FlashStorage;
 use loratool_core::ble;
 use loratool_core::beacon::{ResetInfo, ResetReason};
 use loratool_core::rns::identity;
+use loratool_core::rns::own;
 use loratool_core::settings::Settings;
 
 
@@ -32,6 +33,9 @@ const BLE_ADDR: u32 = 0xA000;
 
 /// The secret of our Reticulum identity: the sector after that.
 const IDENTITY_ADDR: u32 = 0xB000;
+
+/// The contacts our own address takes the time from: the next one.
+const CONTACTS_ADDR: u32 = 0xC000;
 
 /// Saved settings: first 4 KB sector of the `nvs` partition (0x9000) in the
 /// default partition table espflash writes. Nothing else uses it: this
@@ -133,6 +137,19 @@ impl loratool_core::Board for Heltec {
     async fn save_ble(&mut self, b: &[u8; ble::STORED_LEN]) -> Result<(), ()> {
         self.flash.write(BLE_ADDR, b).map_err(|_| ())?;
         if load_ble(&mut self.flash).as_ref() == Some(b) { Ok(()) } else { Err(()) }
+    }
+
+    fn load_contacts(&mut self) -> Option<own::Config> {
+        let mut b = [0u8; own::STORED_LEN];
+        self.flash.read(CONTACTS_ADDR, &mut b).ok()?;
+        own::Config::from_stored(&b)
+    }
+
+    async fn save_contacts(&mut self, c: &own::Config) -> Result<(), ()> {
+        if self.load_contacts().as_ref() != Some(c) {
+            self.flash.write(CONTACTS_ADDR, &c.to_stored()).map_err(|_| ())?;
+        }
+        if self.load_contacts().as_ref() == Some(c) { Ok(()) } else { Err(()) }
     }
 
     fn reboot(&mut self) -> ! {

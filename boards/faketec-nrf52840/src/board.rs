@@ -87,6 +87,20 @@ impl loratool_core::Board for Faketec {
         if load_ble(&mut self.flash).as_ref() == Some(b) { Ok(()) } else { Err(()) }
     }
 
+    fn load_contacts(&mut self) -> Option<own::Config> {
+        let mut b = [0u8; own::STORED_LEN];
+        self.flash.read(CONTACTS_ADDR, &mut b).ok()?;
+        own::Config::from_stored(&b)
+    }
+
+    async fn save_contacts(&mut self, c: &own::Config) -> Result<(), ()> {
+        if self.load_contacts().as_ref() == Some(c) {
+            return Ok(()); // spare the flash
+        }
+        write_page(&mut self.flash, CONTACTS_ADDR, &c.to_stored()).await?;
+        if self.load_contacts().as_ref() == Some(c) { Ok(()) } else { Err(()) }
+    }
+
     fn reboot(&mut self) -> ! {
         reboot()
     }
@@ -233,6 +247,7 @@ pub fn reset_info_at_boot(resetreas: u32) -> ResetInfo {
 use embassy_nrf::rng::Rng;
 use loratool_core::ble;
 use loratool_core::rns::identity;
+use loratool_core::rns::own;
 use nrf_mpsl::{Flash, Hfclk, MultiprotocolServiceLayer};
 use loratool_core::settings::Settings;
 
@@ -244,6 +259,8 @@ const SETTINGS_ADDR: u32 = 0xF3000;
 const BLE_ADDR: u32 = 0xF2000;
 /// And below that: the secret of our Reticulum identity.
 const IDENTITY_ADDR: u32 = 0xF1000;
+/// And the contacts our own address takes the time from.
+const CONTACTS_ADDR: u32 = 0xF0000;
 const PAGE_SIZE: u32 = 4096;
 
 /// Settings saved with `loratool.py`, or `None` (erased page,

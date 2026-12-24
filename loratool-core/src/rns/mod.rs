@@ -7,6 +7,7 @@
 
 pub mod announce;
 pub mod identity;
+pub mod own;
 pub mod packet;
 mod stamp;
 pub mod transport;

@@ -24,6 +24,7 @@
 //! DETECT, `0x06` is RNode's RADIO_STATE.
 
 use crate::ble::Command;
+use crate::rns::own;
 use crate::rom::{ROM_LEN, Rom, TncConfig};
 use crate::settings::{self, Settings};
 use core::cell::RefCell;
@@ -415,6 +416,8 @@ pub(crate) enum HostAction {
     Ble { cmd: Command, hw: bool },
     /// SetHardware INFO: ask the node for its status, then [`hw_reply_data`].
     HwInfo,
+    /// SetHardware ALLOW: set (if given) and report our own address' contacts.
+    HwAllow(Option<own::Config>),
     /// SetHardware SAVE: save `settings::get()`, then [`hw_reply`].
     HwSave,
     /// SetHardware SEND: queue a text message, then [`hw_reply`].
@@ -736,6 +739,9 @@ const HW_BOOTLOADER: u8 = 0x07;
 pub(crate) const HW_BLUETOOTH: u8 = 0x08;
 /// Sent unasked while pairing: PIN (u32 BE), then nothing = paired, or an error.
 const HW_PAIRING: u8 = 0x09;
+/// Our own Reticulum address and its contacts (`rns::own`): no data = report
+/// them, stamp + confirm + contacts = set and save them first. Only over USB.
+pub(crate) const HW_ALLOW: u8 = 0x0A;
 
 /// Pairing progress, for the console's user.
 pub(crate) enum Pairing {
@@ -787,7 +793,7 @@ async fn hw(link: Link, p: &[u8]) -> HostAction {
             hw_reply(op, r).await;
         }
         HW_SAVE => return HostAction::HwSave,
-        HW_BLUETOOTH if link == Link::Ble => hw_reply(op, Err("only over USB")).await,
+        HW_BLUETOOTH | HW_ALLOW if link == Link::Ble => hw_reply(op, Err("only over USB")).await,
         HW_BLUETOOTH => {
             let cmd = match data.first() {
                 None => Command::Status,
@@ -802,6 +808,11 @@ async fn hw(link: Link, p: &[u8]) -> HostAction {
             };
             return HostAction::Ble { cmd, hw: true };
         }
+        HW_ALLOW if data.is_empty() => return HostAction::HwAllow(None),
+        HW_ALLOW => match own::Config::from_host(data) {
+            Some(c) => return HostAction::HwAllow(Some(c)),
+            None => hw_reply(op, Err("bad contact list")).await,
+        },
         HW_SEND => match core::str::from_utf8(data).ok().and_then(|t| crate::host::Text::try_from(t).ok()) {
             Some(t) if !t.is_empty() => return HostAction::HwSend(t),
             _ => hw_reply(op, Err("text empty, too long or not UTF-8")).await,
@@ -821,7 +832,7 @@ async fn hw(link: Link, p: &[u8]) -> HostAction {
 
 /// Successful reply to a SetHardware command, with data.
 pub(crate) async fn hw_reply_data(op: u8, data: &[u8]) {
-    let mut out: heapless::Vec<u8, 128> = heapless::Vec::new();
+    let mut out: heapless::Vec<u8, { 2 + own::REPORT_LEN }> = heapless::Vec::new();
     let _ = out.extend_from_slice(&[op, 0]);
     let _ = out.extend_from_slice(data);
     send(CMD_RADIO_STATE, &out).await;

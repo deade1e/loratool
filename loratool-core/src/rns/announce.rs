@@ -23,7 +23,7 @@ pub const NAME_HASH_LEN: usize = 10;
 pub const RANDOM_LEN: usize = 10;
 const RATCHET_LEN: usize = 32;
 
-const STAMP_EXT_LEN: usize = 18;
+pub(super) const STAMP_EXT_LEN: usize = 18;
 /// Highest link request cost Reticulum accepts, in 1/256 bits.
 const COST_CAP: u16 = 100 * 256;
 

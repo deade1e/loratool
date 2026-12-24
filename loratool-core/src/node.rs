@@ -27,10 +27,12 @@ use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
 use crate::rns::identity::Identity;
+use crate::rns::own::{NAME_MAX, Own};
 use crate::rns::transport::Transport;
 use crate::settings::{self, Settings};
 use crate::host::{self, Request};
 use crate::text;
+use core::fmt::Write;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Deque;
@@ -164,7 +166,14 @@ impl Node {
     }
 
     /// Queue what transport mode wants to send by now.
-    fn run_transport(&mut self, s: &Settings) {
+    async fn run_transport<B: Board>(&mut self, board: &mut B, s: &Settings) {
+        if self.transport_ready(s) && self.transport.next_own().is_some_and(|t| Instant::now() >= t) {
+            let name = own_name(board.node_id(), battery::plausible_mv(board.battery_mv().await), Instant::now());
+            let random = self.rng.next();
+            if let Some(p) = self.transport.announce_self(Instant::now(), random, &name) {
+                self.queue_packet(&p, false, None);
+            }
+        }
         while self.transport_ready(s) {
             let airtime = |len| rnode::airtime_ms(s, len);
             let Some(p) = self.transport.poll(Instant::now(), airtime) else { return };
@@ -321,6 +330,18 @@ impl Node {
     }
 }
 
+/// The name our own address announces: node id, battery, days up.
+fn own_name(id: u32, battery_mv: Option<u16>, now: Instant) -> heapless::String<NAME_MAX> {
+    let mut name = heapless::String::new();
+    // Can't fail: NAME_MAX fits the longest one.
+    let _ = write!(name, "loratool {id:08x}");
+    if let Some(mv) = battery_mv {
+        let _ = write!(name, " {}.{:02}V", mv / 1000, mv % 1000 / 10);
+    }
+    let _ = write!(name, " up {}d", now.as_secs() / 86400);
+    name
+}
+
 /// What the radio is doing, for [`serve`] and INFO.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Radio {
@@ -343,6 +364,20 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
             if reply {
                 host::REPLY.signal(r);
             }
+        }
+        Request::Allow(config) => {
+            let r = match (config, n.transport.own()) {
+                (_, None) => Err("no Reticulum identity"),
+                (Some(c), Some(own)) if !c.contacts.is_empty() && !own.stamp_valid(&c.stamp) => Err("bad stamp"),
+                (Some(c), _) if board.save_contacts(&c).await.is_err() => Err("saving failed"),
+                (Some(c), _) => {
+                    n.transport.set_contacts(c);
+                    Ok(())
+                }
+                (None, _) => Ok(()),
+            };
+            let now = Instant::now();
+            host::ALLOW_REPLY.signal(r.map(|()| n.transport.own().map(|o| o.report(now)).unwrap_or_default()));
         }
         Request::Send(t) => host::REPLY.signal(match on {
             true => n.queue_text(board, &t),
@@ -431,7 +466,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // every BATT_CHECK_S) proves the main loop is alive.
         board.feed_watchdog();
         check_host(board);
-        node.run_transport(s);
+        node.run_transport(board, s).await;
 
         // Something queued (received, beacon, `send`): start the back-off.
         if !s.csma && deadline.is_none() && !node.queue.is_empty() {
@@ -447,7 +482,8 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // ...or the next beacon, battery check or transport packet,
         // whichever comes first.
         let transport = if node.transport_ready(s) { node.transport.next() } else { None };
-        let wake = [tx_wake, node.beacons.next(), node.battery.next_check(), node.next_stats, node.next_sample, transport]
+        let own = if node.transport_ready(s) { node.transport.next_own() } else { None };
+        let wake = [own, tx_wake, node.beacons.next(), node.battery.next_check(), node.next_stats, node.next_sample, transport]
             .into_iter()
             .flatten()
             .min();
@@ -826,7 +862,9 @@ fn effective() -> Option<Settings> {
 pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, seed: u32) -> ! {
     let transport = TRANSPORT.take();
     if let Some(secret) = board.identity_secret() {
-        transport.set_id(*Identity::from_secret(&secret).hash());
+        let identity = Identity::from_secret(&secret);
+        transport.set_id(*identity.hash());
+        transport.set_own(Own::new(identity, board.load_contacts().unwrap_or_default()));
     }
     let mut node = Node::new(seed, transport);
     // rnodeconf shows the node id as the device serial number.
@@ -852,6 +890,13 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn longest_own_name_fits() {
+        let day = Instant::from_secs(9999 * 86400);
+        assert_eq!(own_name(0x12ab, Some(3909), day).as_str(), "loratool 000012ab 3.90V up 9999d");
+        assert_eq!(own_name(1, None, Instant::from_secs(0)).as_str(), "loratool 00000001 up 0d");
+    }
 
     #[test]
     fn stale_frames_are_dropped() {

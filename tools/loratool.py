@@ -10,13 +10,16 @@ Talks KISS to the board: loratool's commands travel in KISS SetHardware
   loratool.py PORT preset mc-eu-uk-narrow
   loratool.py PORT send hello
   loratool.py PORT bluetooth on | off | pair | unpair | status
+  loratool.py PORT allow list | add ADDRESS | remove ADDRESS
   loratool.py PORT clear | save | reboot | dfu | info
 
 Changes are applied and saved unless --no-save is given.
 """
 
 import argparse
+import hashlib
 import math
+import multiprocessing
 import struct
 import sys
 import time
@@ -25,7 +28,7 @@ import serial
 
 FEND, FESC, TFEND, TFESC = 0xC0, 0xDB, 0xDC, 0xDD
 CMD_HW, CMD_LEAVE = 0x06, 0x0A
-HW_INFO, HW_GET, HW_SET, HW_SAVE, HW_SEND, HW_REBOOT, HW_BOOTLOADER, HW_BLUETOOTH, HW_PAIRING = range(1, 10)
+HW_INFO, HW_GET, HW_SET, HW_SAVE, HW_SEND, HW_REBOOT, HW_BOOTLOADER, HW_BLUETOOTH, HW_PAIRING, HW_ALLOW = range(1, 11)
 BLUETOOTH = {"off": b"\0", "on": b"\1", "pair": b"\2", "unpair": b"\3", "status": b""}
 PAIR_WINDOW_S = 120  # ble.rs
 
@@ -239,7 +242,9 @@ SET_HELP = """keys:
   transport <on|off>   Reticulum transport node, instead of repeat
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
-  access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA"""
+  access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA
+  confirm <on|off>     transport node: confirm ("delivered") packets sent to
+                       its own address, from anyone, without reading them"""
 
 
 # ---- KISS link to the board ----
@@ -389,6 +394,91 @@ def bluetooth(b, action):
         print(f"PIN: {int.from_bytes(r, 'big'):06}")
 
 
+# ---- The node's own Reticulum address (rns/own.rs) ----
+
+CONTACTS_MAX = 8
+STAMP_LEN = 14
+STAMP_TARGET = (0x2D413CCCF << 199).to_bytes(32, "big")  # stamp.rs: ANNOUNCE
+STAMP_CHUNK = 200_000
+
+
+def stamp_hash(material, stamp):
+    return hashlib.sha256(material + stamp).digest()
+
+
+def search_stamp(job):
+    material, start = job
+    base = hashlib.sha256(material)
+    for n in range(start, start + STAMP_CHUNK):
+        stamp = n.to_bytes(STAMP_LEN, "little")
+        h = base.copy()
+        h.update(stamp)
+        if h.digest() <= STAMP_TARGET:
+            return stamp
+    return None
+
+
+def make_stamp(material):
+    """The proof of work Reticulum wants on announces: about 12 million
+    hashes, needed once per board."""
+    print("calculating the proof of work for the node's address (only once)...")
+    jobs = ((material, n * STAMP_CHUNK) for n in range(1 << 20))
+    with multiprocessing.Pool() as pool:
+        return next(s for s in pool.imap_unordered(search_stamp, jobs) if s)
+
+
+def own_address(b, new=None):
+    """The node's own address; `new` = (stamp, confirm, contacts) to set."""
+    r = b.hw(HW_ALLOW, b"" if new is None else new[0] + bytes([new[1]]) + b"".join(new[2]))
+    n = 64 + 16 + STAMP_LEN
+    contacts = [r[i:i + 16] for i in range(n + 5, len(r), 16)]
+    return r[:64], r[64:80], r[80:n], int.from_bytes(r[n:n + 4], "little"), r[n + 4], contacts
+
+
+def set_confirm(b, on):
+    _, _, stamp, _, _, contacts = own_address(b)
+    own_address(b, (stamp, on, contacts))
+    print(f"saved: confirm={'on' if on else 'off'}")
+
+
+def allow(b, action, address):
+    public, own, stamp, clock, confirm, contacts = own_address(b)
+    if action != "list":
+        try:
+            address = bytes.fromhex((address or "").strip("<>"))
+        except ValueError:
+            address = b""
+        if len(address) != 16:
+            sys.exit(f"allow {action} needs an address: 32 hex digits")
+        if action == "add":
+            if address == own:
+                sys.exit("that's the node's own address")
+            if address not in contacts:
+                contacts.append(address)
+            if len(contacts) > CONTACTS_MAX:
+                sys.exit(f"at most {CONTACTS_MAX} contacts")
+            material = own + public + hashlib.sha256(b"lxmf.delivery").digest()[:10]
+            if stamp_hash(material, stamp) > STAMP_TARGET:
+                stamp = make_stamp(material)
+        elif address in contacts:
+            contacts.remove(address)
+        else:
+            sys.exit("not in the list")
+        _, _, _, clock, confirm, contacts = own_address(b, (stamp, confirm, contacts))
+    print(f"node address  {own.hex()}")
+    print("confirm       " + ("on" if confirm else "off"))
+    for c in contacts:
+        print(f"allowed       {c.hex()}")
+    if not contacts:
+        print("nobody allowed: the node doesn't announce itself")
+    elif decode(b.hw(HW_GET))["forward"] != TRANSPORT:
+        print("the node announces itself only with: set transport on")
+    elif clock:
+        print("time          " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock)))
+    else:
+        print("time          unknown: no announce until it hears one from an allowed contact")
+
+
 def main():
     p = argparse.ArgumentParser(description="Configure a loratool board over USB serial.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -405,6 +495,9 @@ def main():
     pp.add_argument("name", nargs="?")
     bt = sub.add_parser("bluetooth", help="Bluetooth on/off, pair a device, forget all devices")
     bt.add_argument("action", choices=BLUETOOTH)
+    al = sub.add_parser("allow", help="contacts the node trusts for the time, so it can announce itself")
+    al.add_argument("action", choices=["list", "add", "remove"])
+    al.add_argument("address", nargs="?", help="LXMF address, 32 hex digits")
     sub.add_parser("clear", help="unset everything (radio off)")
     sub.add_parser("save", help="save the current settings")
     tp = sub.add_parser("send", help="transmit a text message")
@@ -434,8 +527,22 @@ def main():
             if missing(s):
                 print("radio OFF, missing: " + " ".join(missing(s)))
         elif a.cmd == "set":
+            # Kept with the node's own address, not with the radio settings.
+            pairs = list(zip(a.pairs[::2], a.pairs[1::2]))
+            confirm = [v for k, v in pairs if k == "confirm"]
+            pairs = [(k, v) for k, v in pairs if k != "confirm"]
+            if confirm:
+                if a.no_save:
+                    sys.exit("confirm is always saved: leave out --no-save")
+                try:
+                    confirm = on_off(confirm[-1])
+                except ValueError as e:
+                    sys.exit(f"confirm: {e}")
+                set_confirm(b, confirm)
+                if not pairs:
+                    return
             s = decode(b.hw(HW_GET))
-            for k, v in zip(a.pairs[::2], a.pairs[1::2]):
+            for k, v in pairs:
                 if k not in SETTERS:
                     sys.exit(f"unknown key '{k}' (see: set --help)")
                 field, parse = SETTERS[k]
@@ -477,6 +584,8 @@ def main():
             print("saved" if not missing(s) else "stored settings erased: the board will boot unconfigured")
         elif a.cmd == "bluetooth":
             bluetooth(b, a.action)
+        elif a.cmd == "allow":
+            allow(b, a.action, a.address)
         elif a.cmd == "send":
             t = " ".join(a.text).encode()
             if len(t) > TEXT_MAX:

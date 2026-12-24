@@ -11,6 +11,7 @@
 
 use crate::ble;
 use crate::rnode::{self, HostAction, Link};
+use crate::rns::own;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -22,6 +23,9 @@ pub(crate) enum Request {
     Save,
     /// Save the Bluetooth state; the result comes back on [`REPLY`] if `reply`.
     SaveBle { reply: bool },
+    /// Set the contacts of our own address if given; the state comes back on
+    /// [`ALLOW_REPLY`].
+    Allow(Option<own::Config>),
     /// Queue a text message; the result comes back on [`REPLY`].
     Send(Text),
     /// Status for the host; the answer comes back on [`INFO_REPLY`].
@@ -44,6 +48,8 @@ pub(crate) type Text = heapless::String<{ crate::text::MAX_LEN }>;
 pub(crate) static REQUESTS: Channel<CriticalSectionRawMutex, Request, 1> = Channel::new();
 /// The node's answer to `Save` / `Send`: `Err` carries the reason.
 pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str>> = Signal::new();
+
+pub(crate) static ALLOW_REPLY: Signal<CriticalSectionRawMutex, Result<own::Report, &'static str>> = Signal::new();
 
 /// INFO data from the node: the status record (`beacon.rs` layout), the
 /// radio state (0 on, 1 off, 2 low battery), radio errors since boot (u32
@@ -108,6 +114,14 @@ impl Input {
                         _ if !hw => {} // RNode's command has no reply
                         Ok(()) => rnode::hw_reply_data(rnode::HW_BLUETOOTH, &ble::status()).await,
                         Err(_) => rnode::hw_reply(rnode::HW_BLUETOOTH, r).await,
+                    }
+                }
+                HostAction::HwAllow(config) => {
+                    ALLOW_REPLY.reset();
+                    REQUESTS.send(Request::Allow(config)).await;
+                    match ALLOW_REPLY.wait().await {
+                        Ok(report) => rnode::hw_reply_data(rnode::HW_ALLOW, &report).await,
+                        Err(e) => rnode::hw_reply(rnode::HW_ALLOW, Err(e)).await,
                     }
                 }
                 HostAction::HwInfo => {

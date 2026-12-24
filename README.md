@@ -276,6 +276,7 @@ saved: ... beacon=3600s repeat=on ...
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` |
 | `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to 248 bytes); a client on the receiving side shows the text |
+| `allow add <address>` / `remove <address>` / `list` | contacts (LXMF addresses) a transport node trusts for the time. With at least one, it announces its own address every 2 hours, with node id, battery and days up as its name, so apps list it. The board has no clock: after a boot it waits for an announce from one of them. Announces are public. It can't receive messages yet |
 | `clear` | unset everything, radio off (and erase the stored settings) |
 | `save` | store the current settings in flash (page `0xF3000` on the Faketec) |
 | `reboot` | restart |
@@ -295,6 +296,7 @@ saved: ... beacon=3600s repeat=on ...
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
+| `confirm <on\|off>` | a transport node confirms packets sent to its own address (see `allow`): apps show "delivered", so any message works as a ping. From anyone and without reading them, at most one every 5 s. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS
 mode. Repeating, transport and beacons pause, frames arriving in that moment can be missed,

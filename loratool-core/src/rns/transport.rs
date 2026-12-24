@@ -24,6 +24,7 @@
 
 use super::announce::{self, Announce};
 use super::identity::{self, SIGNATURE_LEN};
+use super::own::{Config, Own};
 use super::packet::{DestinationType, Packet, PacketType};
 use super::stamp::{self, STAMP_LEN};
 use super::{HASH_LEN, Hash, truncated_hash};
@@ -49,7 +50,7 @@ const HEADER_1_LEN: usize = 2 + HASH_LEN + 1;
 const HEADER_2_LEN: usize = HEADER_1_LEN + HASH_LEN;
 
 const CONTEXT_NONE: u8 = 0x00;
-const CONTEXT_PATH_RESPONSE: u8 = 0x0B;
+pub(super) const CONTEXT_PATH_RESPONSE: u8 = 0x0B;
 /// The destination's answer to a link request.
 const CONTEXT_LINK_PROOF: u8 = 0xFF;
 /// Contexts whose packets may legitimately repeat: resource (part, request,
@@ -134,6 +135,8 @@ struct Link {
 pub struct Transport {
     /// Our identity hash; `None` = no identity, so nothing works.
     id: Option<Hash>,
+    /// Our own address.
+    own: Option<Own>,
     paths: Vec<Path, PATHS>,
     /// Ring of (hashed) path requests seen.
     requests: [Hash; REQUESTS],
@@ -160,6 +163,7 @@ impl Transport {
     pub const fn new() -> Self {
         Self {
             id: None,
+            own: None,
             paths: Vec::new(),
             requests: [[0; HASH_LEN]; REQUESTS],
             next_request: 0,
@@ -175,6 +179,23 @@ impl Transport {
 
     pub fn set_id(&mut self, id: Hash) {
         self.id = Some(id);
+    }
+
+    pub fn set_own(&mut self, own: Own) {
+        self.own = Some(own);
+    }
+
+    pub fn own(&self) -> Option<&Own> {
+        self.own.as_ref()
+    }
+
+    /// Other contacts to take the time from; we may have heard them already.
+    pub fn set_contacts(&mut self, config: Config) {
+        let Some(own) = &mut self.own else { return };
+        own.set_config(config);
+        for x in &self.paths {
+            own.heard(&x.destination, x.emitted, x.updated);
+        }
     }
 
     pub fn id(&self) -> Option<&Hash> {
@@ -222,6 +243,13 @@ impl Transport {
             && *p.destination == PATH_REQUEST
         {
             self.on_path_request(p.data, now);
+        } else if p.packet_type == PacketType::Data
+            && p.destination_type == DestinationType::Single
+            && p.transport_id.is_none_or(|t| *t == id)
+            && let Some(own) = &mut self.own
+            && own.destination() == p.destination
+        {
+            return own.confirm(&p, now);
         } else {
             let out = self.forward(&p, &id, now, airtime_ms);
             self.forwarded += out.is_some() as u32;
@@ -393,6 +421,9 @@ impl Transport {
     }
 
     fn on_announce(&mut self, p: &Packet, now: Instant, random: u32) {
+        if self.own.as_ref().is_some_and(|o| o.destination() == p.destination) {
+            return; // ours, sent on by another node
+        }
         let known = self.paths.iter().position(|x| x.destination == *p.destination);
         // Old news: don't even verify it, unless we're waiting to see other
         // nodes send the same announce.
@@ -404,6 +435,9 @@ impl Transport {
         }
         let Ok(a) = Announce::verify(p, true) else { return };
         let hops = p.hops + 1;
+        if let Some(own) = &mut self.own {
+            own.heard(a.destination, a.emitted(), now);
+        }
 
         if let Some(i) = known {
             let x = &mut self.paths[i];
@@ -456,7 +490,11 @@ impl Transport {
         let (wanted, rest) = data.split_at(HASH_LEN);
         let (requester, rest) = rest.split_at(HASH_LEN);
         let (tag, ext) = rest.split_at(HASH_LEN);
-        let Some(path) = self.paths.iter_mut().find(|x| x.destination == wanted) else { return };
+        let ours = self.own.as_ref().is_some_and(|o| o.destination() == wanted);
+        let path = self.paths.iter().position(|x| x.destination == wanted);
+        if !ours && path.is_none() {
+            return;
+        }
         let mut value = [0; STAMP_LEN];
         value.copy_from_slice(&ext[2..]);
         if ext[0] != stamp::MARKER || !stamp::valid(&[wanted, tag], &value, stamp::PATH_REQUEST) {
@@ -470,6 +508,10 @@ impl Transport {
         self.requests[self.next_request] = request;
         self.next_request = (self.next_request + 1) % REQUESTS;
 
+        if ours && let Some(own) = &mut self.own {
+            own.requested(now);
+        }
+        let Some(path) = path.map(|i| &mut self.paths[i]) else { return };
         // Our path goes through the node that asks: no use to it.
         if path.next_hop == requester {
             return;
@@ -478,6 +520,16 @@ impl Transport {
             path.held = Some(waiting);
         }
         path.pending = Some(Pending { due: now + ANSWER_GRACE, sent: 1, heard: 0, answer: true });
+    }
+
+    /// When [`Transport::announce_self`] has something to send next.
+    pub fn next_own(&self) -> Option<Instant> {
+        self.own.as_ref().and_then(Own::next)
+    }
+
+    /// The announce of our own address, if it's due. `name`: shown in apps.
+    pub fn announce_self(&mut self, now: Instant, random: u32, name: &str) -> Option<Vec<u8, MTU>> {
+        self.own.as_mut()?.poll(now, random, name)
     }
 
     /// When [`Transport::poll`] has something to send next.
@@ -647,6 +699,81 @@ mod tests {
 
     fn air(_: usize) -> u64 {
         100
+    }
+
+    #[test]
+    fn confirms_packets_sent_to_us() {
+        let mut t = node();
+        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
+        let us = *t.own().unwrap().destination();
+        let packet = |dest: &Hash, len: usize, fill: u8| {
+            let mut raw: Vec<u8, MTU> = Vec::new();
+            raw.extend_from_slice(&[0x00, 0]).unwrap();
+            raw.extend_from_slice(dest).unwrap();
+            raw.push(0).unwrap();
+            raw.extend_from_slice(&[fill; 200][..len]).unwrap();
+            raw
+        };
+        let raw = packet(&us, 96, 7);
+        assert!(t.on_packet(&raw, at(0), 0, air).is_none()); // off by default
+        t.set_contacts(Config { confirm: true, ..Config::default() });
+
+        let proof = t.on_packet(&raw, at(0), 0, air).unwrap();
+        let p = Packet::parse(&proof).unwrap();
+        let hash = Packet::parse(&raw).unwrap().hash();
+        assert_eq!((p.packet_type, p.hops, &p.destination[..]), (PacketType::Proof, 0, &hash[..HASH_LEN]));
+        let public = Identity::from_secret(&core::array::from_fn(|i| i as u8));
+        assert!(identity::verify(public.public(), &hash, p.data.try_into().unwrap()));
+
+        // Not too often; again later (the first one may have been lost).
+        assert!(t.on_packet(&packet(&us, 112, 8), at(4999), 0, air).is_none());
+        assert_eq!(t.on_packet(&raw, at(5000), 0, air).unwrap(), proof);
+        // Addressed to us through us, as another node may do.
+        assert_eq!(t.on_packet(&relayed(&raw, &ME, 1), at(20_000), 0, air).unwrap(), proof);
+        // Not encrypted data, or for somebody else.
+        for (dest, len) in [(&us, 95), (&us, 80), (&us, 10), (&OTHER, 96)] {
+            assert!(t.on_packet(&packet(dest, len, 7), at(40_000), 0, air).is_none());
+        }
+        assert!(t.on_packet(&relayed(&raw, &OTHER, 1), at(40_000), 0, air).is_none());
+        assert_eq!(t.forwarded(), 0);
+    }
+
+    /// Our own address: the time comes from contacts we route for.
+    #[test]
+    fn own_address() {
+        let (mut t, d) = (node(), dest(0));
+        let mut stamp = [0; STAMP_LEN];
+        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see own.rs
+        let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: false };
+        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
+        let us = *t.own().unwrap().destination();
+
+        // Heard before it became a contact.
+        t.on_packet(&d.announce(1000, true), at(2000), 0, air);
+        assert_eq!(t.next_own(), None);
+        t.set_contacts(config.clone());
+        assert_eq!(t.next_own(), Some(at(17_000)));
+        let raw = t.announce_self(at(17_000), 1, "n").unwrap();
+        assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), true).unwrap().emitted(), 1015);
+
+        // Our announce coming back isn't a path.
+        t.on_packet(&relayed(&raw, &OTHER, 1), at(18_000), 0, air);
+        assert_eq!(t.path_count(), 1);
+
+        // Unstamped requests are ignored, the same one is answered once.
+        t.on_packet(&request(&us, &REQUESTER, 1, false), at(60_000), 0, air);
+        assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
+        t.on_packet(&request(&us, &REQUESTER, 1, true), at(60_000), 0, air);
+        assert_eq!(t.next_own(), Some(at(60_000)));
+        assert_eq!(Packet::parse(&t.announce_self(at(60_000), 1, "n").unwrap()).unwrap().context, 0x0B);
+        t.on_packet(&request(&us, &REQUESTER, 1, true), at(120_000), 0, air);
+        assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
+
+        // From the announce itself, after a boot.
+        let mut t = node();
+        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
+        t.on_packet(&d.announce(2000, true), at(1000), 0, air);
+        assert_eq!(t.next_own(), Some(at(16_000)));
     }
 
     #[test]
