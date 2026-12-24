@@ -22,6 +22,11 @@ md-5 = { version = "0.10", default-features = false }
 # a separate X25519 crate.
 ed25519-dalek = { version = "2.1", default-features = false, features = ["hazmat"] }
 sha2 = { version = "0.10", default-features = false }
+# Decrypting packets sent to our own address. The same crates trouble-host
+# uses for Bluetooth pairing.
+aes = { version = "0.8", default-features = false }
+hmac = { version = "0.12", default-features = false }
+hkdf = { version = "0.12", default-features = false }
 
 # Used by the code trouble-host's GATT macros generate.
 static_cell = "2"

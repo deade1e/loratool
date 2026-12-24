@@ -243,8 +243,9 @@ SET_HELP = """keys:
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
   access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA
-  confirm <on|off>     transport node: confirm ("delivered") packets sent to
-                       its own address, from anyone, without reading them"""
+  confirm <off|contacts|on>
+                       transport node: confirm ("delivered") messages sent to
+                       its own address by allowed contacts, or by anyone"""
 
 
 # ---- KISS link to the board ----
@@ -435,10 +436,15 @@ def own_address(b, new=None):
     return r[:64], r[64:80], r[80:n], int.from_bytes(r[n:n + 4], "little"), r[n + 4], contacts
 
 
-def set_confirm(b, on):
+CONFIRM = {"off": 0, "on": 1, "contacts": 2}  # own.rs: Confirm
+
+
+def set_confirm(b, value):
     _, _, stamp, _, _, contacts = own_address(b)
-    own_address(b, (stamp, on, contacts))
-    print(f"saved: confirm={'on' if on else 'off'}")
+    own_address(b, (stamp, CONFIRM[value], contacts))
+    print(f"saved: confirm={value}")
+    if value == "contacts" and not contacts:
+        warn("nobody allowed yet: allow add ADDRESS")
 
 
 def allow(b, action, address):
@@ -466,7 +472,7 @@ def allow(b, action, address):
             sys.exit("not in the list")
         _, _, _, clock, confirm, contacts = own_address(b, (stamp, confirm, contacts))
     print(f"node address  {own.hex()}")
-    print("confirm       " + ("on" if confirm else "off"))
+    print("confirm       " + ["off", "on, from anyone", "only allowed contacts"][confirm])
     for c in contacts:
         print(f"allowed       {c.hex()}")
     if not contacts:
@@ -495,7 +501,7 @@ def main():
     pp.add_argument("name", nargs="?")
     bt = sub.add_parser("bluetooth", help="Bluetooth on/off, pair a device, forget all devices")
     bt.add_argument("action", choices=BLUETOOTH)
-    al = sub.add_parser("allow", help="contacts the node trusts for the time, so it can announce itself")
+    al = sub.add_parser("allow", help="contacts the node takes the time and messages from")
     al.add_argument("action", choices=["list", "add", "remove"])
     al.add_argument("address", nargs="?", help="LXMF address, 32 hex digits")
     sub.add_parser("clear", help="unset everything (radio off)")
@@ -534,11 +540,9 @@ def main():
             if confirm:
                 if a.no_save:
                     sys.exit("confirm is always saved: leave out --no-save")
-                try:
-                    confirm = on_off(confirm[-1])
-                except ValueError as e:
-                    sys.exit(f"confirm: {e}")
-                set_confirm(b, confirm)
+                if confirm[-1] not in CONFIRM:
+                    sys.exit("confirm must be off, on or contacts")
+                set_confirm(b, confirm[-1])
                 if not pairs:
                     return
             s = decode(b.hw(HW_GET))

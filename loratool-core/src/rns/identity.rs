@@ -2,8 +2,14 @@
 //! (signatures). The identity hash is also a transport node's transport id.
 
 use super::{Hash, truncated_hash};
+use aes::Aes256;
+use aes::cipher::{BlockDecrypt, KeyInit};
 use ed25519_dalek::hazmat::ExpandedSecretKey;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use heapless::Vec;
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 /// X25519 private key, then Ed25519 private key: the content of a Reticulum
 /// identity file.
@@ -11,6 +17,9 @@ pub const SECRET_LEN: usize = 64;
 /// X25519 public key, then Ed25519 public key.
 pub const PUBLIC_LEN: usize = 64;
 pub const SIGNATURE_LEN: usize = 64;
+
+const AES_BLOCK: usize = 16;
+const HMAC_LEN: usize = 32;
 
 /// A secret as kept in flash: magic, secret, checksum.
 pub const STORED_LEN: usize = 4 + SECRET_LEN + 4;
@@ -34,6 +43,8 @@ pub fn from_stored(b: &[u8; STORED_LEN]) -> Option<[u8; SECRET_LEN]> {
 
 /// Our own identity.
 pub struct Identity {
+    /// X25519 private key.
+    encryption: [u8; 32],
     signing: SigningKey,
     public: [u8; PUBLIC_LEN],
     hash: Hash,
@@ -48,16 +59,18 @@ impl Identity {
         // `expanded` (the scalar, clamped by `from_bytes`) is used.
         let mut expanded = [0; 64];
         expanded[..32].copy_from_slice(&secret[..32]);
-        let encryption = VerifyingKey::from(&ExpandedSecretKey::from_bytes(&expanded)).to_montgomery();
+        let encryption_public = VerifyingKey::from(&ExpandedSecretKey::from_bytes(&expanded)).to_montgomery();
 
         let mut seed = [0; 32];
         seed.copy_from_slice(&secret[32..]);
         let signing = SigningKey::from_bytes(&seed);
 
         let mut public = [0; PUBLIC_LEN];
-        public[..32].copy_from_slice(encryption.as_bytes());
+        public[..32].copy_from_slice(encryption_public.as_bytes());
         public[32..].copy_from_slice(signing.verifying_key().as_bytes());
-        Self { signing, public, hash: hash_of(&public) }
+        let mut encryption = [0; 32];
+        encryption.copy_from_slice(&secret[..32]);
+        Self { encryption, signing, public, hash: hash_of(&public) }
     }
 
     pub fn hash(&self) -> &Hash {
@@ -66,6 +79,49 @@ impl Identity {
 
     pub fn public(&self) -> &[u8; PUBLIC_LEN] {
         &self.public
+    }
+
+    /// Decrypt data sent to us: the sender's one-time X25519 key, then an IV,
+    /// AES-256-CBC data and an HMAC-SHA256 over both. `None` unless it was
+    /// encrypted for us and is unchanged.
+    pub(super) fn decrypt<const N: usize>(&self, data: &[u8]) -> Option<Vec<u8, N>> {
+        let (one_time, data) = data.split_first_chunk::<32>()?;
+        let (token, mac) = data.split_last_chunk::<HMAC_LEN>()?;
+        let (iv, encrypted) = token.split_first_chunk::<AES_BLOCK>()?;
+        if encrypted.is_empty() || !encrypted.len().is_multiple_of(AES_BLOCK) {
+            return None;
+        }
+        // X25519 with what ed25519-dalek has: any point, set to the key.
+        let mut point = self.signing.verifying_key().to_montgomery();
+        point.0 = *one_time;
+        let shared = point.mul_clamped(self.encryption);
+        let mut keys = [0; 64];
+        Hkdf::<Sha256>::new(Some(&self.hash), shared.as_bytes()).expand(&[], &mut keys).ok()?;
+        let (mac_key, aes_key) = keys.split_at(32);
+
+        let mut check = <Hmac<Sha256> as Mac>::new_from_slice(mac_key).ok()?;
+        check.update(token);
+        check.verify_slice(mac).ok()?;
+
+        let aes = Aes256::new_from_slice(aes_key).ok()?;
+        let mut out = Vec::<u8, N>::new();
+        let mut previous = iv;
+        for block in encrypted.as_chunks::<AES_BLOCK>().0 {
+            let mut plain = (*block).into();
+            aes.decrypt_block(&mut plain);
+            for (p, x) in plain.iter_mut().zip(previous) {
+                *p ^= x;
+            }
+            out.extend_from_slice(&plain).ok()?;
+            previous = block;
+        }
+        // PKCS7 padding.
+        let pad = *out.last()? as usize;
+        if pad == 0 || pad > AES_BLOCK || !out[out.len() - pad..].iter().all(|b| *b as usize == pad) {
+            return None;
+        }
+        out.truncate(out.len() - pad);
+        Some(out)
     }
 
     pub fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_LEN] {

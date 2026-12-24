@@ -1710,11 +1710,14 @@ dependencies = [
 name = "loratool-core"
 version = "0.4.0"
 dependencies = [
+ "aes",
  "ed25519-dalek",
  "embassy-futures",
  "embassy-sync 0.9.0",
  "embassy-time",
  "heapless",
+ "hkdf",
+ "hmac",
  "log",
  "lora-phy",
  "md-5",

@@ -194,7 +194,9 @@ impl Transport {
         let Some(own) = &mut self.own else { return };
         own.set_config(config);
         for x in &self.paths {
-            own.heard(&x.destination, x.emitted, x.updated);
+            if let Some(key) = x.signing_key() {
+                own.heard(&x.destination, key, x.emitted, x.updated);
+            }
         }
     }
 
@@ -249,7 +251,7 @@ impl Transport {
             && let Some(own) = &mut self.own
             && own.destination() == p.destination
         {
-            return own.confirm(&p, now);
+            return own.receive(&p, now);
         } else {
             let out = self.forward(&p, &id, now, airtime_ms);
             self.forwarded += out.is_some() as u32;
@@ -436,7 +438,7 @@ impl Transport {
         let Ok(a) = Announce::verify(p, true) else { return };
         let hops = p.hops + 1;
         if let Some(own) = &mut self.own {
-            own.heard(a.destination, a.emitted(), now);
+            own.heard(a.destination, identity::signing_key(a.public), a.emitted(), now);
         }
 
         if let Some(i) = known {
@@ -617,6 +619,7 @@ const _: () = assert!(RNS_MTU <= MTU);
 mod tests {
     use super::*;
     use crate::rns::identity::Identity;
+    use crate::rns::own::Confirm;
     use crate::rns::sha256;
 
     const ME: Hash = [0xAA; HASH_LEN];
@@ -716,7 +719,7 @@ mod tests {
         };
         let raw = packet(&us, 96, 7);
         assert!(t.on_packet(&raw, at(0), 0, air).is_none()); // off by default
-        t.set_contacts(Config { confirm: true, ..Config::default() });
+        t.set_contacts(Config { confirm: Confirm::All, ..Config::default() });
 
         let proof = t.on_packet(&raw, at(0), 0, air).unwrap();
         let p = Packet::parse(&proof).unwrap();
@@ -744,7 +747,7 @@ mod tests {
         let (mut t, d) = (node(), dest(0));
         let mut stamp = [0; STAMP_LEN];
         stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see own.rs
-        let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: false };
+        let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: Confirm::None };
         t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
         let us = *t.own().unwrap().destination();
 

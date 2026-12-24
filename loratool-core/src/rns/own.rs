@@ -7,18 +7,21 @@
 //! signed, so nobody else can set a wrong time. No contacts, or none heard
 //! since boot: no announce.
 //!
-//! Packets sent to it can be confirmed (`loratool.py set confirm on`): the
-//! "delivered" of messaging apps, or a ping. They are not decrypted, so
-//! anyone gets a confirmation. Not there yet: reading messages.
+//! Messages from the contacts are read (and logged, nothing else yet), others
+//! are ignored. Packets can be confirmed (`loratool.py set confirm`), the
+//! "delivered" of messaging apps: only the contacts' messages, or anything
+//! from anyone, which works as a ping.
 
 use super::announce::{self, NAME_HASH_LEN, RANDOM_LEN};
 use super::identity::{Identity, PUBLIC_LEN};
+use super::lxmf::Message;
 use super::packet::Packet;
 use super::stamp::{self, STAMP_LEN};
 use super::{HASH_LEN, Hash, sha256, truncated_hash};
 use crate::rnode::MTU;
 use embassy_time::{Duration, Instant};
 use heapless::Vec;
+use log::info;
 
 pub const CONTACTS: usize = 8;
 /// Time between announces, like Reticulum's own node announces.
@@ -30,18 +33,36 @@ const FIRST_DELAY: Duration = Duration::from_secs(15);
 const ANSWER_INTERVAL: Duration = Duration::from_secs(30);
 /// Packets are confirmed at most this often, so nobody can use up our airtime.
 const CONFIRM_INTERVAL: Duration = Duration::from_secs(5);
-/// Encrypted data: 32-byte key, 16-byte IV, AES blocks, 32-byte HMAC.
-const ENCRYPTED_OVERHEAD: usize = 32 + 16 + 32;
-const AES_BLOCK: usize = 16;
+/// Encrypted data is at least a 32-byte key, a 16-byte IV, a 16-byte AES
+/// block and a 32-byte HMAC, plus more blocks.
+const ENCRYPTED_MIN: usize = 32 + 16 + 16 + 32;
 
 pub const NAME_MAX: usize = 48;
 /// Link request cost in the stamp extension: Reticulum's default, 12.5 bits.
 const LINK_COST: [u8; 2] = [0x80, 12];
 
-/// Kept in flash: magic, stamp, number of contacts, confirm (0/1), contacts,
+/// Kept in flash: magic, stamp, number of contacts, confirm, contacts,
 /// checksum.
 pub const STORED_LEN: usize = 20 + CONTACTS * HASH_LEN + 4;
 const MAGIC: [u8; 4] = *b"LRC\x01";
+
+/// Which packets sent to us to confirm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum Confirm {
+    #[default]
+    None = 0,
+    /// All, without reading them.
+    All = 1,
+    /// Messages from the contacts.
+    Contacts = 2,
+}
+
+impl Confirm {
+    fn from_byte(b: u8) -> Option<Self> {
+        [Self::None, Self::All, Self::Contacts].into_iter().find(|c| *c as u8 == b)
+    }
+}
 
 /// What `loratool.py allow` and `set confirm` set.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -49,17 +70,16 @@ pub struct Config {
     /// Proof of work for our announces, too slow to find on the board.
     pub stamp: [u8; STAMP_LEN],
     pub contacts: Vec<Hash, CONTACTS>,
-    /// Confirm packets sent to us.
-    pub confirm: bool,
+    pub confirm: Confirm,
 }
 
 impl Config {
-    /// From the host: stamp, confirm (0/1), then the contacts.
+    /// From the host: stamp, confirm, then the contacts.
     pub(crate) fn from_host(b: &[u8]) -> Option<Self> {
         let (stamp, rest) = b.split_first_chunk()?;
         let (&confirm, rest) = rest.split_first()?;
         let (contacts, []) = rest.as_chunks::<HASH_LEN>() else { return None };
-        Some(Self { stamp: *stamp, contacts: Vec::from_slice(contacts).ok()?, confirm: confirm != 0 })
+        Some(Self { stamp: *stamp, contacts: Vec::from_slice(contacts).ok()?, confirm: Confirm::from_byte(confirm)? })
     }
 
     pub fn to_stored(&self) -> [u8; STORED_LEN] {
@@ -92,11 +112,24 @@ impl Config {
 pub(crate) const REPORT_LEN: usize = PUBLIC_LEN + HASH_LEN + STAMP_LEN + 4 + 1 + CONTACTS * HASH_LEN;
 pub(crate) type Report = Vec<u8, REPORT_LEN>;
 
+/// What we know about a contact since boot.
+#[derive(Clone, Copy)]
+struct Known {
+    /// Its Ed25519 key, from its announce.
+    key: Option<[u8; 32]>,
+    /// Time of its newest message.
+    newest: f64,
+}
+
+const UNKNOWN: Known = Known { key: None, newest: 0.0 };
+
 pub struct Own {
     identity: Identity,
     name_hash: [u8; NAME_HASH_LEN],
     destination: Hash,
     config: Config,
+    /// Same order as `config.contacts`.
+    known: [Known; CONTACTS],
     /// A known time (unix s) and when it was that time.
     clock: Option<(u64, Instant)>,
     /// Time in our last announce, and when it was sent.
@@ -113,7 +146,18 @@ impl Own {
         let mut name_hash = [0; NAME_HASH_LEN];
         name_hash.copy_from_slice(&sha256(&[b"lxmf.delivery"])[..NAME_HASH_LEN]);
         let destination = truncated_hash(&[&name_hash, identity.hash()]);
-        Self { identity, name_hash, destination, config, clock: None, last: None, next: None, answer: None, confirmed: None }
+        Self {
+            identity,
+            name_hash,
+            destination,
+            config,
+            known: [UNKNOWN; CONTACTS],
+            clock: None,
+            last: None,
+            next: None,
+            answer: None,
+            confirmed: None,
+        }
     }
 
     pub fn destination(&self) -> &Hash {
@@ -130,18 +174,21 @@ impl Own {
         stamp::valid(&material, stamp, stamp::ANNOUNCE)
     }
 
-    /// With other contacts, forget the time the old ones gave.
+    /// With other contacts, forget what we got from the old ones.
     pub(super) fn set_config(&mut self, config: Config) {
         if (config.stamp, &config.contacts) != (self.config.stamp, &self.config.contacts) {
             (self.clock, self.next, self.answer) = (None, None, None);
+            self.known = [UNKNOWN; CONTACTS];
         }
         self.config = config;
     }
 
-    /// A verified announce of `from`, sent at `emitted` by its clock and
+    /// A verified announce of `from`, whose Ed25519 key is `key`, sent at `emitted` by its clock and
     /// heard at `at`.
-    pub(super) fn heard(&mut self, from: &Hash, emitted: u64, at: Instant) {
-        if !self.config.contacts.contains(from) || !self.stamp_valid(&self.config.stamp) {
+    pub(super) fn heard(&mut self, from: &Hash, key: [u8; 32], emitted: u64, at: Instant) {
+        let Some(i) = self.config.contacts.iter().position(|c| c == from) else { return };
+        self.known[i].key = Some(key);
+        if !self.stamp_valid(&self.config.stamp) {
             return;
         }
         // The newest time wins, so replaying an old announce changes nothing.
@@ -151,12 +198,24 @@ impl Own {
         self.next.get_or_insert(at + FIRST_DELAY);
     }
 
-    /// A data packet sent to us: the confirmation to send back, if any. It's
-    /// addressed to the packet's hash, and finds its way back by it.
-    pub(super) fn confirm(&mut self, p: &Packet, now: Instant) -> Option<Vec<u8, MTU>> {
-        let blocks = p.data.len().checked_sub(ENCRYPTED_OVERHEAD)?;
+    /// A data packet sent to us: read it, and return the confirmation to send
+    /// back, if any. It's addressed to the packet's hash, and finds its way
+    /// back by it.
+    pub(super) fn receive(&mut self, p: &Packet, now: Instant) -> Option<Vec<u8, MTU>> {
+        if p.context != 0 || p.data.len() < ENCRYPTED_MIN || !p.data.len().is_multiple_of(16) {
+            return None;
+        }
+        let message = self.read(p.data);
+        let wanted = match self.config.confirm {
+            Confirm::None => false,
+            Confirm::All => true,
+            Confirm::Contacts => message.is_some(),
+        };
+        // The same message again may be the sender, who missed our
+        // confirmation, or somebody replaying it: only that is limited.
         let recent = self.confirmed.is_some_and(|t| now < t + CONFIRM_INTERVAL);
-        if !self.config.confirm || recent || p.context != 0 || blocks == 0 || !blocks.is_multiple_of(AES_BLOCK) {
+        let new = message == Some(true);
+        if !wanted || (recent && !new) {
             return None;
         }
         self.confirmed = Some(now);
@@ -167,6 +226,25 @@ impl Own {
             out.extend_from_slice(part).ok()?;
         }
         Some(out)
+    }
+
+    /// Read a message: `None` if it isn't one from a contact, otherwise
+    /// whether it's newer than all from there so far.
+    fn read(&mut self, data: &[u8]) -> Option<bool> {
+        let plain: Vec<u8, MTU> = self.identity.decrypt(data)?;
+        let m = Message::parse(&plain)?;
+        let i = self.config.contacts.iter().position(|c| c == m.sender)?;
+        let known = &mut self.known[i];
+        if !m.verify(&self.destination, &known.key?) {
+            return None;
+        }
+        let new = m.time > known.newest;
+        if new {
+            known.newest = m.time;
+            let from = u32::from_be_bytes([m.sender[0], m.sender[1], m.sender[2], m.sender[3]]);
+            info!("message from {from:08x}: {:?}", core::str::from_utf8(m.text).unwrap_or("(not UTF-8)"));
+        }
+        Some(new)
     }
 
     fn time(&self, now: Instant) -> Option<u64> {
@@ -270,7 +348,7 @@ mod tests {
     fn config() -> Config {
         let mut stamp = [0; STAMP_LEN];
         stamp[..8].copy_from_slice(&NONCE.to_le_bytes());
-        Config { stamp, contacts: Vec::from_slice(&[FRIEND]).unwrap(), confirm: false }
+        Config { stamp, contacts: Vec::from_slice(&[FRIEND]).unwrap(), confirm: Confirm::None }
     }
 
     fn own() -> Own {
@@ -293,9 +371,9 @@ mod tests {
     fn announces_with_a_contacts_time() {
         let mut o = own();
         assert_eq!(o.next(), None);
-        o.heard(&[2; HASH_LEN], 9_999_999_999, at(5)); // a stranger
+        o.heard(&[2; HASH_LEN], [0; 32], 9_999_999_999, at(5)); // a stranger
         assert_eq!((o.next(), o.time(at(5))), (None, None));
-        o.heard(&FRIEND, 1_700_000_000, at(10));
+        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(10));
         assert_eq!(o.next(), Some(at(25)));
         assert!(o.poll(at(24), 7, "n").is_none());
 
@@ -312,10 +390,10 @@ mod tests {
     #[test]
     fn old_announces_dont_turn_time_back() {
         let mut o = own();
-        o.heard(&FRIEND, 1_700_000_000, at(0));
-        o.heard(&FRIEND, 1_600_000_000, at(10));
+        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
+        o.heard(&FRIEND, [0; 32], 1_600_000_000, at(10));
         assert_eq!(o.time(at(10)), Some(1_700_000_010));
-        o.heard(&FRIEND, 1_700_000_500, at(20));
+        o.heard(&FRIEND, [0; 32], 1_700_000_500, at(20));
         assert_eq!(o.time(at(21)), Some(1_700_000_501));
     }
 
@@ -324,7 +402,7 @@ mod tests {
         let mut o = own();
         o.requested(at(0));
         assert_eq!(o.next(), None); // time unknown
-        o.heard(&FRIEND, 1_700_000_000, at(0));
+        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
         o.requested(at(1));
         let raw = o.poll(at(1), 7, "n").unwrap();
         assert_eq!(Packet::parse(&raw).unwrap().context, 0x0B);
@@ -344,12 +422,12 @@ mod tests {
         ] {
             let mut o = own();
             o.set_config(c);
-            o.heard(&FRIEND, 1_700_000_000, at(0));
+            o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
             assert_eq!(o.next(), None);
         }
         // Removing the contacts stops announces already planned.
         let mut o = own();
-        o.heard(&FRIEND, 1_700_000_000, at(0));
+        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
         o.set_config(Config::default());
         assert_eq!((o.next(), o.time(at(0))), (None, None));
     }
@@ -357,7 +435,7 @@ mod tests {
     #[test]
     fn longest_announce() {
         let mut o = own();
-        o.heard(&FRIEND, 1_700_000_000, at(0));
+        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
         let name = core::str::from_utf8(&[b'x'; NAME_MAX]).unwrap();
         let raw = o.poll(at(15), 7, name).unwrap();
         // Another node must be able to add its id.
@@ -366,10 +444,49 @@ mod tests {
     }
 
     #[test]
+    fn reads_messages_of_contacts() {
+        use crate::rns::lxmf::tests::{PLAIN, PLAIN_LEN, SENDER, STAMPED, STAMPED_LEN};
+        let mut plain = [0u8; 19 + PLAIN_LEN];
+        plain[19..].copy_from_slice(&unhex::<PLAIN_LEN>(PLAIN));
+        let mut stamped = [0u8; 19 + STAMPED_LEN];
+        stamped[19..].copy_from_slice(&unhex::<STAMPED_LEN>(STAMPED));
+        let (plain, stamped) = (Packet::parse(&plain).unwrap(), Packet::parse(&stamped).unwrap());
+        let sender = Identity::from_secret(&[9; 64]);
+        let key = crate::rns::identity::signing_key(sender.public());
+
+        let mut o = own();
+        let contacts = Vec::from_slice(&[FRIEND, unhex(SENDER)]).unwrap();
+        o.set_config(Config { contacts, confirm: Confirm::Contacts, ..config() });
+        assert!(o.receive(&plain, at(0)).is_none()); // its key isn't known yet
+        o.heard(&unhex(SENDER), key, 1_700_000_000, at(0));
+        assert!(o.receive(&plain, at(0)).is_some());
+        // The same one, or an older one, only every 5 s.
+        assert!(o.receive(&plain, at(4)).is_none());
+        assert!(o.receive(&stamped, at(4)).is_none());
+        assert!(o.receive(&plain, at(5)).is_some());
+        // A new one at once.
+        o.known[1].newest = 1.0;
+        assert!(o.receive(&stamped, at(6)).is_some());
+
+        // Changed on the way.
+        let mut bad = [0u8; 19 + PLAIN_LEN];
+        bad[..19 + PLAIN_LEN].copy_from_slice(plain.raw());
+        bad[60] ^= 1;
+        assert!(o.receive(&Packet::parse(&bad).unwrap(), at(100)).is_none());
+
+        // Not a contact: read by nobody, confirmed only with `All`.
+        o.set_config(Config { confirm: Confirm::Contacts, ..config() });
+        o.heard(&unhex(SENDER), key, 1_700_000_000, at(100));
+        assert!(o.receive(&plain, at(100)).is_none());
+        o.set_config(Config { confirm: Confirm::All, ..config() });
+        assert!(o.receive(&plain, at(100)).is_some());
+    }
+
+    #[test]
     fn changing_confirm_keeps_the_time() {
         let mut o = own();
-        o.heard(&FRIEND, 1_700_000_000, at(0));
-        o.set_config(Config { confirm: true, ..config() });
+        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
+        o.set_config(Config { confirm: Confirm::All, ..config() });
         assert_eq!((o.next(), o.time(at(1))), (Some(at(15)), Some(1_700_000_001)));
     }
 
@@ -381,7 +498,7 @@ mod tests {
             for i in 0..n {
                 c.contacts.push([i as u8; HASH_LEN]).unwrap();
             }
-            c.confirm = n % 2 == 1;
+            c.confirm = Confirm::from_byte(n as u8 % 3).unwrap();
             let b = c.to_stored();
             assert_eq!(Config::from_stored(&b), Some(c));
             for i in 0..STORED_LEN {
