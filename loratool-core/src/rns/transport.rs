@@ -22,7 +22,7 @@
 //! longest ago makes room for a new one), nothing survives a reboot, and paths last 7 days whether used or not. New links are refused while the
 //! link table is full of working ones.
 
-use super::announce::{self, Announce};
+use super::announce::{self, Announce, Keys};
 use super::identity::{self, SIGNATURE_LEN};
 use super::own::{Config, Own};
 use super::packet::{DestinationType, Packet, PacketType};
@@ -194,8 +194,8 @@ impl Transport {
         let Some(own) = &mut self.own else { return };
         own.set_config(config);
         for x in &self.paths {
-            if let Some(key) = x.signing_key() {
-                own.heard(&x.destination, key, x.emitted, x.updated);
+            if let Some(keys) = Keys::of(&x.announce, x.context_flag) {
+                own.heard(&x.destination, keys, x.emitted, x.updated);
             }
         }
     }
@@ -252,6 +252,11 @@ impl Transport {
             && own.destination() == p.destination
         {
             return own.receive(&p, now);
+        } else if p.packet_type == PacketType::Proof
+            && let Some(own) = &mut self.own
+            && own.is_reply_proof(&p)
+        {
+            return None;
         } else {
             let out = self.forward(&p, &id, now, airtime_ms);
             self.forwarded += out.is_some() as u32;
@@ -437,8 +442,10 @@ impl Transport {
         }
         let Ok(a) = Announce::verify(p, true) else { return };
         let hops = p.hops + 1;
-        if let Some(own) = &mut self.own {
-            own.heard(a.destination, identity::signing_key(a.public), a.emitted(), now);
+        if let Some(own) = &mut self.own
+            && let Some(keys) = Keys::of(p.data, p.context_flag)
+        {
+            own.heard(a.destination, keys, a.emitted(), now);
         }
 
         if let Some(i) = known {
@@ -524,14 +531,28 @@ impl Transport {
         path.pending = Some(Pending { due: now + ANSWER_GRACE, sent: 1, heard: 0, answer: true });
     }
 
-    /// When [`Transport::announce_self`] has something to send next.
+    /// When [`Transport::poll_own`] has something to send next.
     pub fn next_own(&self) -> Option<Instant> {
         self.own.as_ref().and_then(Own::next)
     }
 
-    /// The announce of our own address, if it's due. `name`: shown in apps.
-    pub fn announce_self(&mut self, now: Instant, random: u32, name: &str) -> Option<Vec<u8, MTU>> {
-        self.own.as_mut()?.poll(now, random, name)
+    /// The next packet of our own address, if one is due: its announce, or a
+    /// reply. `name`: shown in apps; `status`: the reply to "status".
+    pub fn poll_own(&mut self, now: Instant, random: u32, name: &str, status: &str) -> Option<Vec<u8, MTU>> {
+        let packet = self.own.as_mut()?.poll(now, random, name, status)?;
+        let p = Packet::parse(&packet).ok()?;
+        // A reply to somebody further away goes through the next node.
+        match self.paths.iter_mut().find(|x| x.destination == *p.destination) {
+            Some(x) if p.packet_type == PacketType::Data && x.hops > 1 => {
+                x.used = now;
+                let mut out = Vec::new();
+                for part in [&[packet[0] | 0x50, 0][..], &x.next_hop, &packet[2..]] {
+                    out.extend_from_slice(part).ok()?;
+                }
+                Some(out)
+            }
+            _ => Some(packet),
+        }
     }
 
     /// When [`Transport::poll`] has something to send next.
@@ -705,6 +726,45 @@ mod tests {
     }
 
     #[test]
+    fn replies_take_the_known_path() {
+        let us = Identity::from_secret(&core::array::from_fn(|i| i as u8));
+        let mut stamp = [0; STAMP_LEN];
+        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see own.rs
+        for hops in [0, 2] {
+            let (mut t, d) = (node(), dest(0));
+            let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: Confirm::Contacts };
+            t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
+            let to = *t.own().unwrap().destination();
+            let announce = d.announce(1000, true);
+            t.on_packet(&if hops == 0 { announce } else { relayed(&announce, &OTHER, hops) }, at(0), 0, air);
+            assert!(t.poll_own(at(15_000), 1, "n", "").is_some());
+
+            let m: Vec<u8, MTU> = crate::rns::lxmf::compose(&d.identity, &d.hash, &to, 1010, "status").unwrap();
+            let mut raw: Vec<u8, MTU> = Vec::from_slice(&[0, hops]).unwrap();
+            raw.extend_from_slice(&to).unwrap();
+            raw.push(0).unwrap();
+            let once = d.identity.one_time(&[&m]);
+            let public = us.public().first_chunk().unwrap();
+            raw.extend_from_slice(&identity::encrypt::<MTU>(&m, public, us.hash(), once).unwrap()).unwrap();
+            assert!(t.on_packet(&raw, at(20_000), 0, air).is_some()); // confirmed
+
+            let reply = t.poll_own(at(21_500), 1, "n", "fine").unwrap();
+            let p = Packet::parse(&reply).unwrap();
+            assert_eq!((p.destination, p.transport_id), (&d.hash, (hops > 0).then_some(&OTHER)));
+            assert!(d.identity.decrypt::<MTU>(p.data).unwrap().windows(4).any(|w| w == b"fine"));
+
+            // The confirmation comes back to us and goes no further.
+            let hash = p.hash();
+            let mut proof: Vec<u8, MTU> = Vec::from_slice(&[3, hops]).unwrap();
+            proof.extend_from_slice(&hash[..HASH_LEN]).unwrap();
+            proof.push(0).unwrap();
+            proof.extend_from_slice(&d.identity.sign(&hash)).unwrap();
+            assert!(t.on_packet(&proof, at(22_000), 0, air).is_none());
+            assert!(t.next_own().is_some_and(|n| n > at(1_000_000)));
+        }
+    }
+
+    #[test]
     fn confirms_packets_sent_to_us() {
         let mut t = node();
         t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
@@ -756,7 +816,7 @@ mod tests {
         assert_eq!(t.next_own(), None);
         t.set_contacts(config.clone());
         assert_eq!(t.next_own(), Some(at(17_000)));
-        let raw = t.announce_self(at(17_000), 1, "n").unwrap();
+        let raw = t.poll_own(at(17_000), 1, "n", "").unwrap();
         assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), true).unwrap().emitted(), 1015);
 
         // Our announce coming back isn't a path.
@@ -768,7 +828,7 @@ mod tests {
         assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
         t.on_packet(&request(&us, &REQUESTER, 1, true), at(60_000), 0, air);
         assert_eq!(t.next_own(), Some(at(60_000)));
-        assert_eq!(Packet::parse(&t.announce_self(at(60_000), 1, "n").unwrap()).unwrap().context, 0x0B);
+        assert_eq!(Packet::parse(&t.poll_own(at(60_000), 1, "n", "").unwrap()).unwrap().context, 0x0B);
         t.on_packet(&request(&us, &REQUESTER, 1, true), at(120_000), 0, air);
         assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
 

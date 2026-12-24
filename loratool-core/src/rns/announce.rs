@@ -122,6 +122,29 @@ fn emitted(random: &[u8; RANDOM_LEN]) -> u64 {
     random[5..].iter().fold(0, |t, b| t << 8 | *b as u64)
 }
 
+/// What it takes to write to a destination, and to check its signatures.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Keys {
+    pub identity: Hash,
+    /// X25519: its ratchet key if it has one, otherwise the identity's.
+    pub encryption: [u8; 32],
+    /// Ed25519.
+    pub signing: [u8; 32],
+}
+
+impl Keys {
+    /// From the data of a verified announce.
+    pub fn of(data: &[u8], context_flag: bool) -> Option<Self> {
+        let public = data.first_chunk::<PUBLIC_LEN>()?;
+        let ratchet = if context_flag { PUBLIC_LEN + NAME_HASH_LEN + RANDOM_LEN } else { 0 };
+        Some(Self {
+            identity: identity::hash_of(public),
+            encryption: *data.get(ratchet..)?.first_chunk()?,
+            signing: identity::signing_key(public),
+        })
+    }
+}
+
 /// Emission time claimed by an announce that isn't verified (yet).
 pub(super) fn claimed_emission(p: &Packet) -> Option<u64> {
     p.data.get(PUBLIC_LEN + NAME_HASH_LEN..)?.first_chunk().map(emitted)

@@ -27,7 +27,7 @@ use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
 use crate::rns::identity::Identity;
-use crate::rns::own::{NAME_MAX, Own};
+use crate::rns::own::{NAME_MAX, Own, STATUS_MAX};
 use crate::rns::transport::Transport;
 use crate::settings::{self, Settings};
 use crate::host::{self, Request};
@@ -168,9 +168,11 @@ impl Node {
     /// Queue what transport mode wants to send by now.
     async fn run_transport<B: Board>(&mut self, board: &mut B, s: &Settings) {
         if self.transport_ready(s) && self.transport.next_own().is_some_and(|t| Instant::now() >= t) {
-            let name = own_name(board.node_id(), battery::plausible_mv(board.battery_mv().await), Instant::now());
+            let (battery, now) = (battery::plausible_mv(board.battery_mv().await), Instant::now());
+            let name = own_name(board.node_id(), battery, now);
+            let status = own_status(battery, now, self.transport.forwarded());
             let random = self.rng.next();
-            if let Some(p) = self.transport.announce_self(Instant::now(), random, &name) {
+            if let Some(p) = self.transport.poll_own(now, random, &name, &status) {
                 self.queue_packet(&p, false, None);
             }
         }
@@ -340,6 +342,19 @@ fn own_name(id: u32, battery_mv: Option<u16>, now: Instant) -> heapless::String<
     }
     let _ = write!(name, " up {}d", now.as_secs() / 86400);
     name
+}
+
+/// The answer to a contact's "status".
+fn own_status(battery_mv: Option<u16>, now: Instant, forwarded: u32) -> heapless::String<STATUS_MAX> {
+    let mut text = heapless::String::new();
+    // Can't fail: STATUS_MAX fits the longest one.
+    let _ = match battery_mv {
+        Some(mv) => write!(text, "battery {}.{:02} V", mv / 1000, mv % 1000 / 10),
+        None => write!(text, "battery unknown"),
+    };
+    let min = now.as_secs() / 60;
+    let _ = write!(text, "\nup {}d {}h {}m\n{forwarded} packets forwarded", min / 1440, min / 60 % 24, min % 60);
+    text
 }
 
 /// What the radio is doing, for [`serve`] and INFO.
@@ -895,6 +910,8 @@ mod tests {
     fn longest_own_name_fits() {
         let day = Instant::from_secs(9999 * 86400);
         assert_eq!(own_name(0x12ab, Some(3909), day).as_str(), "loratool 000012ab 3.90V up 9999d");
+        assert_eq!(own_status(Some(3909), day, u32::MAX).as_str(), "battery 3.90 V\nup 9999d 0h 0m\n4294967295 packets forwarded");
+        assert_eq!(own_status(None, Instant::from_secs(93_784), 5).as_str(), "battery unknown\nup 1d 2h 3m\n5 packets forwarded");
         assert_eq!(own_name(1, None, Instant::from_secs(0)).as_str(), "loratool 00000001 up 0d");
     }
 

@@ -3,7 +3,7 @@
 
 use super::{Hash, truncated_hash};
 use aes::Aes256;
-use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use ed25519_dalek::hazmat::ExpandedSecretKey;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use heapless::Vec;
@@ -54,22 +54,15 @@ impl Identity {
     /// `secret` must come from a hardware RNG, and be kept: a new secret is
     /// a new node to the network.
     pub fn from_secret(secret: &[u8; SECRET_LEN]) -> Self {
-        // X25519 public key, computed on the equivalent Edwards curve, so no
-        // separate X25519 crate is needed. Only the first half of
-        // `expanded` (the scalar, clamped by `from_bytes`) is used.
-        let mut expanded = [0; 64];
-        expanded[..32].copy_from_slice(&secret[..32]);
-        let encryption_public = VerifyingKey::from(&ExpandedSecretKey::from_bytes(&expanded)).to_montgomery();
-
         let mut seed = [0; 32];
         seed.copy_from_slice(&secret[32..]);
         let signing = SigningKey::from_bytes(&seed);
 
         let mut public = [0; PUBLIC_LEN];
-        public[..32].copy_from_slice(encryption_public.as_bytes());
         public[32..].copy_from_slice(signing.verifying_key().as_bytes());
         let mut encryption = [0; 32];
         encryption.copy_from_slice(&secret[..32]);
+        public[..32].copy_from_slice(&x25519_public(&encryption));
         Self { encryption, signing, public, hash: hash_of(&public) }
     }
 
@@ -91,12 +84,7 @@ impl Identity {
         if encrypted.is_empty() || !encrypted.len().is_multiple_of(AES_BLOCK) {
             return None;
         }
-        // X25519 with what ed25519-dalek has: any point, set to the key.
-        let mut point = self.signing.verifying_key().to_montgomery();
-        point.0 = *one_time;
-        let shared = point.mul_clamped(self.encryption);
-        let mut keys = [0; 64];
-        Hkdf::<Sha256>::new(Some(&self.hash), shared.as_bytes()).expand(&[], &mut keys).ok()?;
+        let keys = session_keys(&self.encryption, one_time, &self.hash)?;
         let (mac_key, aes_key) = keys.split_at(32);
 
         let mut check = <Hmac<Sha256> as Mac>::new_from_slice(mac_key).ok()?;
@@ -124,9 +112,73 @@ impl Identity {
         Some(out)
     }
 
+    /// Secret bytes for one encryption, for [`encrypt`]. Made from our own
+    /// secret and `unique`, as the board's fast random numbers are guessable.
+    /// `unique` must not repeat with another message.
+    pub(super) fn one_time(&self, unique: &[&[u8]]) -> OneTime {
+        let mut out = [0; 48];
+        // Can't fail: 48 bytes is far below HKDF's limit.
+        let _ = Hkdf::<Sha256>::new(Some(b"loratool one-time key"), &self.encryption)
+            .expand(&super::sha256(unique), &mut out);
+        OneTime(out)
+    }
+
     pub fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_LEN] {
         self.signing.sign(message).to_bytes()
     }
+}
+
+/// X25519 private key and AES IV, to use once.
+pub(super) struct OneTime([u8; 48]);
+
+/// Encrypt for the holder of the X25519 key `to`, whose identity hash is
+/// `identity`; see [`Identity::decrypt`]. `None` if it doesn't fit in `N`.
+pub(super) fn encrypt<const N: usize>(plain: &[u8], to: &[u8; 32], identity: &Hash, once: OneTime) -> Option<Vec<u8, N>> {
+    let (private, iv) = once.0.split_first_chunk::<32>()?;
+    let mut previous: [u8; AES_BLOCK] = *iv.first_chunk()?;
+    let keys = session_keys(private, to, identity)?;
+    let (mac_key, aes_key) = keys.split_at(32);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&x25519_public(private)).ok()?;
+    out.extend_from_slice(&previous).ok()?;
+    let aes = Aes256::new_from_slice(aes_key).ok()?;
+    // PKCS7: 1 to 16 bytes of padding, each saying how many.
+    let pad = AES_BLOCK - plain.len() % AES_BLOCK;
+    for i in (0..plain.len() + pad).step_by(AES_BLOCK) {
+        for (k, p) in previous.iter_mut().enumerate() {
+            *p ^= plain.get(i + k).copied().unwrap_or(pad as u8);
+        }
+        let mut block = previous.into();
+        aes.encrypt_block(&mut block);
+        previous = block.into();
+        out.extend_from_slice(&previous).ok()?;
+    }
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key).ok()?;
+    mac.update(&out[32..]);
+    out.extend_from_slice(&mac.finalize().into_bytes()).ok()?;
+    Some(out)
+}
+
+/// X25519 public key, computed on the equivalent Edwards curve, so no separate
+/// X25519 crate is needed.
+fn x25519_public(private: &[u8; 32]) -> [u8; 32] {
+    // Only the first half (the scalar, clamped by `from_bytes`) is used.
+    let mut expanded = [0; 64];
+    expanded[..32].copy_from_slice(private);
+    VerifyingKey::from(&ExpandedSecretKey::from_bytes(&expanded)).to_montgomery().to_bytes()
+}
+
+/// HMAC key, then AES key, for data between these X25519 keys. `identity`: the
+/// receiver's.
+fn session_keys(private: &[u8; 32], public: &[u8; 32], identity: &Hash) -> Option<[u8; 64]> {
+    // X25519 with what ed25519-dalek has: any point, set to the key.
+    let mut point = VerifyingKey::default().to_montgomery();
+    point.0 = *public;
+    let shared = point.mul_clamped(*private);
+    let mut keys = [0; 64];
+    Hkdf::<Sha256>::new(Some(identity), shared.as_bytes()).expand(&[], &mut keys).ok()?;
+    Some(keys)
 }
 
 /// Identity hash of a public key.

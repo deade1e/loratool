@@ -7,14 +7,14 @@
 //! signed, so nobody else can set a wrong time. No contacts, or none heard
 //! since boot: no announce.
 //!
-//! Messages from the contacts are read (and logged, nothing else yet), others
-//! are ignored. Packets can be confirmed (`loratool.py set confirm`), the
+//! Messages from the contacts are read and logged, others are ignored; the
+//! text "status" gets an answer. Packets can be confirmed (`loratool.py set confirm`), the
 //! "delivered" of messaging apps: only the contacts' messages, or anything
 //! from anyone, which works as a ping.
 
-use super::announce::{self, NAME_HASH_LEN, RANDOM_LEN};
-use super::identity::{Identity, PUBLIC_LEN};
-use super::lxmf::Message;
+use super::announce::{self, Keys, NAME_HASH_LEN, RANDOM_LEN};
+use super::identity::{self, Identity, PUBLIC_LEN, SIGNATURE_LEN};
+use super::lxmf::{self, Message};
 use super::packet::Packet;
 use super::stamp::{self, STAMP_LEN};
 use super::{HASH_LEN, Hash, sha256, truncated_hash};
@@ -37,7 +37,17 @@ const CONFIRM_INTERVAL: Duration = Duration::from_secs(5);
 /// block and a 32-byte HMAC, plus more blocks.
 const ENCRYPTED_MIN: usize = 32 + 16 + 16 + 32;
 
+/// Wait before a reply: the confirmation goes first.
+const REPLY_DELAY: Duration = Duration::from_millis(1500);
+/// Send a reply again if it isn't confirmed.
+const REPLY_RETRY: Duration = Duration::from_secs(15);
+const REPLY_TRIES: usize = 4;
+
 pub const NAME_MAX: usize = 48;
+/// Longest reply.
+pub const STATUS_MAX: usize = 120;
+/// Sender, signature, msgpack list with the text.
+const MESSAGE_MAX: usize = HASH_LEN + SIGNATURE_LEN + 15 + STATUS_MAX;
 /// Link request cost in the stamp extension: Reticulum's default, 12.5 bits.
 const LINK_COST: [u8; 2] = [0x80, 12];
 
@@ -115,13 +125,25 @@ pub(crate) type Report = Vec<u8, REPORT_LEN>;
 /// What we know about a contact since boot.
 #[derive(Clone, Copy)]
 struct Known {
-    /// Its Ed25519 key, from its announce.
-    key: Option<[u8; 32]>,
+    /// From its newest announce, and when that was sent.
+    keys: Option<Keys>,
+    announced: u64,
     /// Time of its newest message.
     newest: f64,
 }
 
-const UNKNOWN: Known = Known { key: None, newest: 0.0 };
+const UNKNOWN: Known = Known { keys: None, announced: 0, newest: 0.0 };
+
+/// A reply on its way.
+struct Reply {
+    to: Hash,
+    keys: Keys,
+    message: Vec<u8, MESSAGE_MAX>,
+    /// Hash of each packet sent. Every try is encrypted anew: Reticulum drops
+    /// a packet it has already seen, without confirming it again.
+    sent: Vec<[u8; 32], REPLY_TRIES>,
+    due: Instant,
+}
 
 pub struct Own {
     identity: Identity,
@@ -139,6 +161,9 @@ pub struct Own {
     answer: Option<Instant>,
     /// When we last confirmed a packet.
     confirmed: Option<Instant>,
+    /// Contact (index) who asked for the status, and when to answer.
+    question: Option<(usize, Instant)>,
+    reply: Option<Reply>,
 }
 
 impl Own {
@@ -157,6 +182,8 @@ impl Own {
             next: None,
             answer: None,
             confirmed: None,
+            question: None,
+            reply: None,
         }
     }
 
@@ -179,15 +206,18 @@ impl Own {
         if (config.stamp, &config.contacts) != (self.config.stamp, &self.config.contacts) {
             (self.clock, self.next, self.answer) = (None, None, None);
             self.known = [UNKNOWN; CONTACTS];
+            (self.question, self.reply) = (None, None);
         }
         self.config = config;
     }
 
-    /// A verified announce of `from`, whose Ed25519 key is `key`, sent at `emitted` by its clock and
+    /// A verified announce of `from`, with its `keys`, sent at `emitted` by its clock and
     /// heard at `at`.
-    pub(super) fn heard(&mut self, from: &Hash, key: [u8; 32], emitted: u64, at: Instant) {
+    pub(super) fn heard(&mut self, from: &Hash, keys: Keys, emitted: u64, at: Instant) {
         let Some(i) = self.config.contacts.iter().position(|c| c == from) else { return };
-        self.known[i].key = Some(key);
+        if emitted >= self.known[i].announced {
+            (self.known[i].keys, self.known[i].announced) = (Some(keys), emitted);
+        }
         if !self.stamp_valid(&self.config.stamp) {
             return;
         }
@@ -205,7 +235,7 @@ impl Own {
         if p.context != 0 || p.data.len() < ENCRYPTED_MIN || !p.data.len().is_multiple_of(16) {
             return None;
         }
-        let message = self.read(p.data);
+        let message = self.read(p.data, now);
         let wanted = match self.config.confirm {
             Confirm::None => false,
             Confirm::All => true,
@@ -230,12 +260,12 @@ impl Own {
 
     /// Read a message: `None` if it isn't one from a contact, otherwise
     /// whether it's newer than all from there so far.
-    fn read(&mut self, data: &[u8]) -> Option<bool> {
+    fn read(&mut self, data: &[u8], now: Instant) -> Option<bool> {
         let plain: Vec<u8, MTU> = self.identity.decrypt(data)?;
         let m = Message::parse(&plain)?;
         let i = self.config.contacts.iter().position(|c| c == m.sender)?;
         let known = &mut self.known[i];
-        if !m.verify(&self.destination, &known.key?) {
+        if !m.verify(&self.destination, &known.keys?.signing) {
             return None;
         }
         let new = m.time > known.newest;
@@ -243,8 +273,54 @@ impl Own {
             known.newest = m.time;
             let from = u32::from_be_bytes([m.sender[0], m.sender[1], m.sender[2], m.sender[3]]);
             info!("message from {from:08x}: {:?}", core::str::from_utf8(m.text).unwrap_or("(not UTF-8)"));
+            if m.text.trim_ascii().eq_ignore_ascii_case(b"status") {
+                self.question = Some((i, now + REPLY_DELAY));
+            }
         }
         Some(new)
+    }
+
+    /// Is this the confirmation of our reply?
+    pub(super) fn is_reply_proof(&mut self, p: &Packet) -> bool {
+        let Some(r) = &self.reply else { return false };
+        let Some(hash) = r.sent.iter().find(|h| h[..HASH_LEN] == p.destination[..]) else { return false };
+        // The signature alone, or after the full hash.
+        let signature = p.data.strip_prefix(hash).unwrap_or(p.data);
+        if signature.try_into().is_ok_and(|s| identity::verify_with(&r.keys.signing, hash, s)) {
+            info!("reply delivered");
+            self.reply = None;
+        }
+        true
+    }
+
+    /// Answer the question that's due with `status`.
+    fn start_reply(&mut self, now: Instant, status: &str) {
+        let Some((i, _)) = self.question.take_if(|(_, t)| now >= *t) else { return };
+        let (Some(&to), Some(keys), Some(time)) = (self.config.contacts.get(i), self.known[i].keys, self.time(now)) else {
+            return;
+        };
+        self.reply = lxmf::compose(&self.identity, &self.destination, &to, time, status)
+            .map(|message| Reply { to, keys, message, sent: Vec::new(), due: now });
+    }
+
+    /// The reply, if it's time to send it (again).
+    fn send_reply(&mut self, now: Instant, random: u32) -> Option<Vec<u8, MTU>> {
+        let r = self.reply.as_mut().filter(|r| now >= r.due)?;
+        if r.sent.is_full() {
+            info!("reply not confirmed");
+            self.reply = None;
+            return None;
+        }
+        r.due = now + REPLY_RETRY;
+        let once = self.identity.one_time(&[&r.message, &[r.sent.len() as u8], &random.to_le_bytes()]);
+        let data: Vec<u8, MTU> = identity::encrypt(&r.message, &r.keys.encryption, &r.keys.identity, once)?;
+        // Header type 1, broadcast, single destination, data; 0 hops.
+        let mut out: Vec<u8, MTU> = Vec::new();
+        for part in [&[0x00, 0][..], &r.to, &[0], &data] {
+            out.extend_from_slice(part).ok()?;
+        }
+        let _ = r.sent.push(Packet::parse(&out).ok()?.hash()); // not full: checked above
+        Some(out)
     }
 
     fn time(&self, now: Instant) -> Option<u64> {
@@ -259,14 +335,20 @@ impl Own {
         }
     }
 
-    /// When the next announce is due.
+    /// When [`Own::poll`] has something to send next.
     pub(super) fn next(&self) -> Option<Instant> {
-        [self.next, self.answer].into_iter().flatten().min()
+        let question = self.question.map(|(_, t)| t);
+        [self.next, self.answer, question, self.reply.as_ref().map(|r| r.due)].into_iter().flatten().min()
     }
 
-    /// The announce, if one is due. `name`: shown in apps.
-    pub(super) fn poll(&mut self, now: Instant, random: u32, name: &str) -> Option<Vec<u8, MTU>> {
-        if self.next().is_none_or(|t| now < t) {
+    /// The next packet due: a reply, or an announce. `name`: shown in apps;
+    /// `status`: what the contacts get when they ask.
+    pub(super) fn poll(&mut self, now: Instant, random: u32, name: &str, status: &str) -> Option<Vec<u8, MTU>> {
+        self.start_reply(now, status);
+        if let Some(p) = self.send_reply(now, random) {
+            return Some(p);
+        }
+        if [self.next, self.answer].into_iter().flatten().all(|t| now < t) {
             return None;
         }
         let answer = self.answer.take().is_some();
@@ -345,6 +427,10 @@ mod tests {
         Instant::from_secs(s)
     }
 
+    fn keys() -> Keys {
+        Keys { identity: [0; HASH_LEN], encryption: [0; 32], signing: [0; 32] }
+    }
+
     fn config() -> Config {
         let mut stamp = [0; STAMP_LEN];
         stamp[..8].copy_from_slice(&NONCE.to_le_bytes());
@@ -371,29 +457,29 @@ mod tests {
     fn announces_with_a_contacts_time() {
         let mut o = own();
         assert_eq!(o.next(), None);
-        o.heard(&[2; HASH_LEN], [0; 32], 9_999_999_999, at(5)); // a stranger
+        o.heard(&[2; HASH_LEN], keys(), 9_999_999_999, at(5)); // a stranger
         assert_eq!((o.next(), o.time(at(5))), (None, None));
-        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(10));
+        o.heard(&FRIEND, keys(), 1_700_000_000, at(10));
         assert_eq!(o.next(), Some(at(25)));
-        assert!(o.poll(at(24), 7, "n").is_none());
+        assert!(o.poll(at(24), 7, "n", "").is_none());
 
-        let raw = o.poll(at(25), 7, "node 3.90V").unwrap();
+        let raw = o.poll(at(25), 7, "node 3.90V", "").unwrap();
         let p = Packet::parse(&raw).unwrap();
         let a = Announce::verify(&p, true).unwrap();
         assert_eq!((p.destination, p.hops, p.context, a.emitted()), (o.destination(), 0, 0, 1_700_000_015));
         assert!(a.app_data.starts_with(b"\x94\xC4\x0Anode 3.90V\xC0\x91\x00\xC0\xC1"));
 
         assert_eq!(o.next(), Some(at(25 + 7200)));
-        assert_eq!(emitted(&o.poll(at(25 + 7200), 7, "n").unwrap()), 1_700_007_215);
+        assert_eq!(emitted(&o.poll(at(25 + 7200), 7, "n", "").unwrap()), 1_700_007_215);
     }
 
     #[test]
     fn old_announces_dont_turn_time_back() {
         let mut o = own();
-        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
-        o.heard(&FRIEND, [0; 32], 1_600_000_000, at(10));
+        o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
+        o.heard(&FRIEND, keys(), 1_600_000_000, at(10));
         assert_eq!(o.time(at(10)), Some(1_700_000_010));
-        o.heard(&FRIEND, [0; 32], 1_700_000_500, at(20));
+        o.heard(&FRIEND, keys(), 1_700_000_500, at(20));
         assert_eq!(o.time(at(21)), Some(1_700_000_501));
     }
 
@@ -402,14 +488,14 @@ mod tests {
         let mut o = own();
         o.requested(at(0));
         assert_eq!(o.next(), None); // time unknown
-        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
+        o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
         o.requested(at(1));
-        let raw = o.poll(at(1), 7, "n").unwrap();
+        let raw = o.poll(at(1), 7, "n", "").unwrap();
         assert_eq!(Packet::parse(&raw).unwrap().context, 0x0B);
         o.requested(at(2)); // just answered
         assert_eq!(o.next(), Some(at(15)));
         let first = emitted(&raw);
-        assert!(emitted(&o.poll(at(15), 7, "n").unwrap()) > first);
+        assert!(emitted(&o.poll(at(15), 7, "n", "").unwrap()) > first);
         o.requested(at(60));
         assert_eq!(o.next(), Some(at(60)));
     }
@@ -422,12 +508,12 @@ mod tests {
         ] {
             let mut o = own();
             o.set_config(c);
-            o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
+            o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
             assert_eq!(o.next(), None);
         }
         // Removing the contacts stops announces already planned.
         let mut o = own();
-        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
+        o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
         o.set_config(Config::default());
         assert_eq!((o.next(), o.time(at(0))), (None, None));
     }
@@ -435,9 +521,9 @@ mod tests {
     #[test]
     fn longest_announce() {
         let mut o = own();
-        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
+        o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
         let name = core::str::from_utf8(&[b'x'; NAME_MAX]).unwrap();
-        let raw = o.poll(at(15), 7, name).unwrap();
+        let raw = o.poll(at(15), 7, name, "").unwrap();
         // Another node must be able to add its id.
         assert!(raw.len() + HASH_LEN <= 500);
         emitted(&raw);
@@ -452,7 +538,7 @@ mod tests {
         stamped[19..].copy_from_slice(&unhex::<STAMPED_LEN>(STAMPED));
         let (plain, stamped) = (Packet::parse(&plain).unwrap(), Packet::parse(&stamped).unwrap());
         let sender = Identity::from_secret(&[9; 64]);
-        let key = crate::rns::identity::signing_key(sender.public());
+        let key = Keys::of(sender.public(), false).unwrap();
 
         let mut o = own();
         let contacts = Vec::from_slice(&[FRIEND, unhex(SENDER)]).unwrap();
@@ -483,9 +569,82 @@ mod tests {
     }
 
     #[test]
+    fn answers_status() {
+        use crate::rns::lxmf::tests::SENDER;
+        let phone = Identity::from_secret(&[9; 64]);
+        let address = unhex::<16>(SENDER);
+        let mut o = own();
+        let us = *o.destination();
+        o.set_config(Config { contacts: Vec::from_slice(&[address]).unwrap(), ..config() });
+        let keys = Keys::of(phone.public(), false).unwrap();
+        o.heard(&address, keys, 1_700_000_000, at(0));
+        let _ = o.poll(at(15), 7, "n", ""); // the announce
+
+        let ours = Keys::of(o.identity.public(), false).unwrap();
+        let ask = |o: &mut Own, time: u64, text: &str, now: Instant| {
+            let m: Vec<u8, MTU> = lxmf::compose(&phone, &address, &us, time, text).unwrap();
+            let data: Vec<u8, 400> =
+                identity::encrypt(&m, &ours.encryption, &ours.identity, phone.one_time(&[&m])).unwrap();
+            let mut raw: Vec<u8, MTU> = Vec::from_slice(&[0, 0]).unwrap();
+            raw.extend_from_slice(&us).unwrap();
+            raw.push(0).unwrap();
+            raw.extend_from_slice(&data).unwrap();
+            assert!(o.receive(&Packet::parse(&raw).unwrap(), now).is_none()); // confirm is off
+        };
+        ask(&mut o, 1_700_000_050, "hello", at(100));
+        assert_eq!(o.question, None);
+        ask(&mut o, 1_700_000_100, " Status\n", at(100));
+        let due = at(100) + REPLY_DELAY;
+        assert_eq!(o.next(), Some(due));
+        assert!(o.poll(at(100), 7, "n", "early").is_none());
+
+        let first = o.poll(due, 7, "n", "battery 3.90 V").unwrap();
+        let p = Packet::parse(&first).unwrap();
+        assert_eq!((p.destination, p.hops, first[0]), (&address, 0, 0));
+        let plain: Vec<u8, MTU> = phone.decrypt(p.data).unwrap();
+        let m = Message::parse(&plain).unwrap();
+        assert_eq!((m.sender, m.text, m.time), (&us, &b"battery 3.90 V"[..], 1_700_000_101.0));
+        assert!(m.verify(&address, &ours.signing));
+
+        // Not confirmed: the same message, encrypted anew.
+        assert_eq!(o.next(), Some(due + REPLY_RETRY));
+        let second = o.poll(due + REPLY_RETRY, 7, "n", "later").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(phone.decrypt::<MTU>(Packet::parse(&second).unwrap().data).unwrap(), plain);
+
+        // Forged confirmation, then the real one, for the first try.
+        let proof = |by: &Identity, explicit: bool| {
+            let hash = p.hash();
+            let mut raw: Vec<u8, MTU> = Vec::from_slice(&[3, 0]).unwrap();
+            raw.extend_from_slice(&hash[..HASH_LEN]).unwrap();
+            raw.push(0).unwrap();
+            raw.extend_from_slice(if explicit { &hash } else { &[] }).unwrap();
+            raw.extend_from_slice(&by.sign(&hash)).unwrap();
+            raw
+        };
+        assert!(o.is_reply_proof(&Packet::parse(&proof(&Identity::from_secret(&[8; 64]), false)).unwrap()));
+        assert!(o.reply.is_some());
+        assert!(o.is_reply_proof(&Packet::parse(&proof(&phone, true)).unwrap()));
+        assert!(o.reply.is_none());
+        assert!(!o.is_reply_proof(&Packet::parse(&proof(&phone, false)).unwrap()));
+
+        // Never confirmed: gives up. A replayed question isn't answered.
+        ask(&mut o, 1_700_000_100, "status", at(1000));
+        assert_eq!(o.question, None);
+        ask(&mut o, 1_700_000_200, "STATUS", at(1000));
+        let mut t = at(1000) + REPLY_DELAY;
+        for _ in 0..REPLY_TRIES {
+            assert!(o.poll(t, 7, "n", core::str::from_utf8(&[b'x'; STATUS_MAX]).unwrap()).is_some());
+            t += REPLY_RETRY;
+        }
+        assert!(o.poll(t, 7, "n", "").is_none());
+        assert_eq!(o.next(), Some(at(15) + INTERVAL));
+    }
+
+    #[test]
     fn changing_confirm_keeps_the_time() {
         let mut o = own();
-        o.heard(&FRIEND, [0; 32], 1_700_000_000, at(0));
+        o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
         o.set_config(Config { confirm: Confirm::All, ..config() });
         assert_eq!((o.next(), o.time(at(1))), (Some(at(15)), Some(1_700_000_001)));
     }

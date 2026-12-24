@@ -276,7 +276,7 @@ saved: ... beacon=3600s repeat=on ...
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` |
 | `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to 248 bytes); a client on the receiving side shows the text |
-| `allow add <address>` / `remove <address>` / `list` | contacts (LXMF addresses) a transport node trusts for the time, and whose messages it reads. With at least one, it announces its own address every 2 hours, with node id, battery and days up as its name, so apps list it. The board has no clock: after a boot it waits for an announce from one of them. Announces are public. Messages are only logged for now; long ones and attachments aren't received |
+| `allow add <address>` / `remove <address>` / `list` | contacts (LXMF addresses) a transport node trusts for the time, and whose messages it reads. With at least one, it announces its own address every 2 hours, with node id, battery and days up as its name, so apps list it. The board has no clock: after a boot it waits for an announce from one of them. Announces are public. Write it `status` to get battery, uptime and packets forwarded; it can't answer apps that require a proof of work from senders. Long messages and attachments aren't received |
 | `clear` | unset everything, radio off (and erase the stored settings) |
 | `save` | store the current settings in flash (page `0xF3000` on the Faketec) |
 | `reboot` | restart |

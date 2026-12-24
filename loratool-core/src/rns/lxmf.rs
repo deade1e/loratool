@@ -5,7 +5,7 @@
 //! title, text, attachments, and maybe a proof of work (not signed). Longer
 //! ones go over a link, which we don't accept.
 
-use super::identity::{self, SIGNATURE_LEN};
+use super::identity::{self, Identity, SIGNATURE_LEN};
 use super::{HASH_LEN, Hash, sha256};
 use crate::rnode::MTU;
 use heapless::Vec;
@@ -47,6 +47,26 @@ impl<'a> Message<'a> {
         let id = sha256(&[&signed]);
         signed.extend_from_slice(&id).is_ok() && identity::verify_with(key, &signed, self.signature)
     }
+}
+
+/// A short message from `from` (whose identity is `identity`) to `to`, ready
+/// to be encrypted. `None` if the text is too long.
+pub(super) fn compose<const N: usize>(identity: &Identity, from: &Hash, to: &Hash, time: u64, text: &str) -> Option<Vec<u8, N>> {
+    let mut signed: Vec<u8, MTU> = Vec::new();
+    let len = u8::try_from(text.len()).ok()?;
+    // Time, no title, the text, no attachments.
+    let time = (time as f64).to_be_bytes();
+    for part in [&to[..], from, &[0x94, 0xCB], &time, &[0xC4, 0, 0xC4, len], text.as_bytes(), &[0x80]] {
+        signed.extend_from_slice(part).ok()?;
+    }
+    let list = 2 * HASH_LEN..signed.len();
+    let id = sha256(&[&signed]);
+    signed.extend_from_slice(&id).ok()?;
+    let mut out = Vec::new();
+    for part in [&from[..], &identity.sign(&signed), &signed[list]] {
+        out.extend_from_slice(part).ok()?;
+    }
+    Some(out)
 }
 
 /// Content of a msgpack string or byte string.
@@ -107,7 +127,6 @@ fn item_len(b: &[u8]) -> Option<usize> {
 pub(super) mod tests {
     use super::*;
     use crate::rns::announce::tests::unhex;
-    use crate::rns::identity::Identity;
 
     const HEADER_LEN: usize = HASH_LEN + SIGNATURE_LEN;
 
