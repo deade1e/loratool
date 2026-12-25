@@ -140,7 +140,8 @@ def fmt(s):
 # + airtime used in the last hour + version (+ 0, transport id, paths, links, forwarded) ----
 
 RESET = ["unknown", "power-on", "reset pin", "watchdog", "software", "lockup"]
-RADIO = ["on", "off (not configured)", "off (low battery)"]
+RADIO = ["on", "off (not configured)", "off (low battery)",
+         "FAILED: doesn't start, the board tries again every minute"]
 
 
 def fmt_info(r, settings):

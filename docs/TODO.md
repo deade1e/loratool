@@ -1,27 +1,10 @@
 # TODO
 
-## A dead radio at boot causes a fast reboot loop that drains the battery
+## A radio that doesn't start: no low-battery cutoff
 
-If radio init fails at boot, the board logs it, waits 3 s and reboots, forever
-if the radio stays dead. The CPU never sleeps and the low-battery cutoff never
-runs (it lives in the node, which never starts), so the battery can drain
-completely. A radio failure at runtime ends the same way: the core retries
-`lora.init()` every ~500 ms, but the watchdog is only fed in the listen loop,
-so after 300 s it reboots into the boot loop.
-
-Wanted: init the radio after the battery and the rest are set up, and retry it
-like the runtime path does (back-off in low-power sleep, battery check before
-each retry, host requests still served).
-
-Blocker: lora-phy's constructors (`LoRa::new`, `with_syncword`, rev fdc0f74,
-`lora-phy/src/lib.rs`) take the radio driver and run `init()` in the same
-call; on failure the driver (SPI + pins) is dropped, so nothing is left to
-retry with. Options:
-1. A constructor that doesn't init (fork lora-phy, or a newer upstream if it
-   has one: not checked). Boot builds `LoRa`, the core calls `init()` and
-   retries. Preferred.
-2. Rebuild SPI and pins on every retry, which needs `unsafe` re-taking of the
-   peripherals.
+The board stays on, serves the host and tries again every minute
+(`Node::radio_failed`), but the low-battery cutoff only runs with a working
+radio, so the battery can drain completely.
 
 ## CAD access loses the frame that made CAD busy
 

@@ -114,6 +114,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is in `loratool.py info` and the announce. |
+| **Dead radio** | If the radio doesn't start, the board stays on and tries again every minute. `loratool.py` keeps working, so `info` says it and `dfu` can flash another build. |
 | **USB logging** | Failures (radio init, radio errors, panics) and battery events, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All radio logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
 
@@ -309,7 +310,7 @@ loop.
 picocom /dev/serial/by-id/usb-loratool_loratool_0001-if00
 ```
 
-Outside a KISS session the console prints only failures (radio init failed, radio errors,
+Outside a KISS session the console prints only failures (radio doesn't start, radio errors,
 watchdog not started, panics) and battery events; a healthy board is silent. Status is in
 `loratool.py info`. Frames are not logged: a KISS program on the port gets the received ones (see
 [RNode mode](#rnode-mode-reticulum)), and `loratool.py info` shows the counters (received,

@@ -79,7 +79,8 @@ impl Prng {
 }
 
 /// Node state that survives radio re-initialisations and settings changes.
-struct Node {
+/// Made by [`Node::start`], then used by [`run`].
+pub struct Node {
     /// Frames to transmit: forwarded ones and our own.
     queue: Deque<Frame, QUEUE_LEN>,
     rng: Prng,
@@ -156,6 +157,36 @@ impl Node {
             rnode_rx: Reassembler::new(),
             transport,
         }
+    }
+
+    /// Get ready, before starting the radio. Only once. `seed` should come
+    /// from a hardware RNG (random back-off delays).
+    pub fn start<B: Board>(board: &mut B, seed: u32) -> Self {
+        let transport = TRANSPORT.take();
+        if let Some(secret) = board.identity_secret() {
+            let identity = Identity::from_secret(&secret);
+            transport.set_id(*identity.hash());
+            transport.set_own(Own::new(identity, board.load_contacts().unwrap_or_default()));
+        }
+        // rnodeconf shows the node id as the device serial number.
+        rnode::set_serial(board.node_id());
+        Self::new(seed, transport)
+    }
+
+    /// The radio doesn't start (`None`: it never got ready): serve the host
+    /// for `RADIO_RETRY_S`, then it's time to try again.
+    pub async fn radio_failed<B: Board>(&mut self, board: &mut B, error: Option<RadioError>) {
+        match error {
+            Some(e) => warn!("radio doesn't start: {:?}, trying again in {} s", e, RADIO_RETRY_S),
+            None => warn!("radio doesn't start: always busy, trying again in {} s", RADIO_RETRY_S),
+        }
+        self.radio_errors = self.radio_errors.saturating_add(1);
+        let retry = Instant::now() + Duration::from_secs(RADIO_RETRY_S);
+        board.feed_watchdog();
+        while let Either::Second(req) = select(Timer::at(retry), host::REQUESTS.receive()).await {
+            serve(req, board, self, Radio::Failed).await;
+        }
+        check_host(board);
     }
 
     /// We may queue packets of our own now: one can take two frames.
@@ -360,6 +391,8 @@ enum Radio {
     /// Not configured (or the RNode host turned it off).
     Off = 1,
     LowBattery = 2,
+    /// Doesn't start: tried again every `RADIO_RETRY_S`.
+    Failed = 3,
 }
 
 /// Carry out a request from the host. Nothing can be transmitted unless the
@@ -392,7 +425,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
         }
         Request::Send(t) => host::REPLY.signal(match on {
             true => n.queue_text(board, &t),
-            false => Err("radio is off (not configured, or low battery)"),
+            false => Err("radio is off (see info)"),
         }),
         // Status record + radio state + radio errors + airtime this hour
         // (see `host::INFO_REPLY`).
@@ -864,35 +897,25 @@ fn effective() -> Option<Settings> {
 ///
 /// Generic over the radio: `RK` is the lora-phy chip driver (SX1262, SX1276,
 /// LR1110...), `DLY` the delay provider. Any board that can build a
-/// `lora_phy::LoRa` can use this unchanged.
-///
-/// `seed` should come from a hardware RNG (random back-off delays).
+/// `lora_phy::LoRa` can use this unchanged. If the radio doesn't start, call
+/// [`Node::radio_failed`] and try again.
 ///
 /// On a radio error it logs, re-initialises the chip and resumes; the queue,
 /// dedup table and counters survive. Settings changed from the host are
 /// applied without a reboot.
-pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, seed: u32) -> ! {
-    let transport = TRANSPORT.take();
-    if let Some(secret) = board.identity_secret() {
-        let identity = Identity::from_secret(&secret);
-        transport.set_id(*identity.hash());
-        transport.set_own(Own::new(identity, board.load_contacts().unwrap_or_default()));
-    }
-    let mut node = Node::new(seed, transport);
-    // rnodeconf shows the node id as the device serial number.
-    rnode::set_serial(board.node_id());
+pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, node: &mut Node) -> ! {
     node.battery.start(Instant::now());
     loop {
         if effective().is_none() {
-            wait_for_settings(lora, &mut node, board).await;
+            wait_for_settings(lora, node, board).await;
             continue;
         }
-        if let Err(e) = session(lora, &mut node, board).await {
+        if let Err(e) = session(lora, node, board).await {
             warn!("radio error: {:?}, re-init", e);
             node.radio_errors = node.radio_errors.saturating_add(1);
             Timer::after_millis(500).await;
             if let Err(e) = lora.init().await {
-                warn!("re-init failed: {:?}", e);
+                node.radio_failed(board, Some(e)).await;
             }
         }
     }

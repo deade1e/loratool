@@ -118,6 +118,12 @@ pub const BATT_MIN_PLAUSIBLE_MV: u16 = 2000;
 /// the loop also wakes for every battery check (`BATT_CHECK_S`).
 pub const WATCHDOG_FEED_S: u64 = 60;
 
+/// If the radio doesn't start, try again this often; meanwhile the host is
+/// served. At most `WATCHDOG_FEED_S`.
+pub const RADIO_RETRY_S: u64 = 60;
+/// Starting the radio takes well under a second. After this it's stuck.
+pub const RADIO_START_S: u64 = 5;
+
 /// Longest time one frame may take to send. The watchdog (300 s) can't be fed
 /// meanwhile, so settings that need longer are refused.
 pub const MAX_FRAME_S: u64 = 280;

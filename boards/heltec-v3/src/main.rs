@@ -17,7 +17,7 @@ mod console;
 
 use board::*;
 use embassy_executor::Spawner;
-use embassy_time::{Delay, Timer};
+use embassy_time::{Delay, with_timeout};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
@@ -32,7 +32,8 @@ use log::error;
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use loratool_core::{ble, settings};
+use loratool_core::config::RADIO_START_S;
+use loratool_core::{Node, ble, settings};
 use esp_radio::ble::controller::BleConnector;
 use trouble_host::prelude::ExternalController;
 
@@ -126,9 +127,9 @@ async fn main(spawner: Spawner) {
     // SX1262 control pins. NSS and RESET idle high (active low); DIO1 is the
     // interrupt line, pulled down until the chip drives it.
     let nss = Output::new(p.GPIO8, Level::High, OutputConfig::default());
-    let reset = Output::new(p.GPIO12, Level::High, OutputConfig::default());
-    let dio1 = Input::new(p.GPIO14, InputConfig::default().with_pull(Pull::Down));
-    let busy = Input::new(p.GPIO13, InputConfig::default().with_pull(Pull::None));
+    let mut reset = Output::new(p.GPIO12, Level::High, OutputConfig::default());
+    let mut dio1 = Input::new(p.GPIO14, InputConfig::default().with_pull(Pull::Down));
+    let mut busy = Input::new(p.GPIO13, InputConfig::default().with_pull(Pull::None));
 
     // SPI bus to the SX1262 at 8 MHz.
     let spi = Spi::new(p.SPI2, SpiConfig::default().with_frequency(Rate::from_mhz(8)))
@@ -137,26 +138,27 @@ async fn main(spawner: Spawner) {
         .with_mosi(p.GPIO10)
         .with_miso(p.GPIO11)
         .into_async();
-    let spi = ExclusiveDevice::new(spi, nss, Delay).unwrap();
+    let mut spi = ExclusiveDevice::new(spi, nss, Delay).unwrap();
 
-    let radio_cfg = sx126x::Config {
+    let radio_cfg = || sx126x::Config {
         chip: Sx1262,
         tcxo_ctrl: Some(TcxoCtrlVoltage::Ctrl1V8),
         use_dcdc: true,
         rx_boost: true,
     };
-    // No separate antenna-switch pins: the SX1262 drives the switch via DIO2.
-    let iv = GenericSx126xInterfaceVariant::new(reset, dio1, busy, None, None).unwrap();
 
-    let mut lora = match LoRa::with_syncword(Sx126x::new(spi, iv, radio_cfg), settings::get().sync_word, Delay).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("radio init failed: {:?}, rebooting", e);
-            Timer::after_secs(3).await;
-            esp_hal::system::software_reset();
-        }
-    };
-
-    // From here on the node owns the radio and the board.
-    loratool_core::run(&mut lora, &mut board, seed).await
+    let mut node = Node::start(&mut board, seed);
+    loop {
+        // No separate antenna-switch pins: the SX1262 drives the switch via DIO2.
+        let iv = GenericSx126xInterfaceVariant::new(&mut reset, &mut dio1, &mut busy, None, None).unwrap();
+        // Reset the chip, start the TCXO, calibrate, set the sync word.
+        let start = LoRa::with_syncword(Sx126x::new(&mut spi, iv, radio_cfg()), settings::get().sync_word, Delay);
+        let error = match with_timeout(embassy_time::Duration::from_secs(RADIO_START_S), start).await {
+            // From here on the node owns the radio and the board.
+            Ok(Ok(mut lora)) => loratool_core::run(&mut lora, &mut board, &mut node).await,
+            Ok(Err(e)) => Some(e),
+            Err(_) => None,
+        };
+        node.radio_failed(&mut board, error).await;
+    }
 }

@@ -25,13 +25,14 @@ use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::{bind_interrupts, pac, peripherals, rng, saadc, spim, usb, wdt};
-use embassy_time::{Delay, Timer};
+use embassy_time::{Delay, Duration, Timer, with_timeout};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use log::{error, warn};
 use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use loratool_core::{ble, settings};
+use loratool_core::config::RADIO_START_S;
+use loratool_core::{Node, ble, settings};
 use nrf_mpsl::MultiprotocolServiceLayer;
 use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
@@ -207,38 +208,38 @@ async fn main(spawner: Spawner) {
     // Radio control pins. NSS (chip select) and RESET idle high (both active low).
     // DIO1 is the interrupt line: pulled down so it reads low until the chip drives it.
     let nss = Output::new(p.P1_13, Level::High, OutputDrive::Standard);
-    let reset = Output::new(p.P0_09, Level::High, OutputDrive::Standard);
-    let dio1 = Input::new(p.P0_10, Pull::Down);
-    let busy = Input::new(p.P0_29, Pull::None);
-    let rxen = Output::new(p.P0_17, Level::Low, OutputDrive::Standard);
+    let mut reset = Output::new(p.P0_09, Level::High, OutputDrive::Standard);
+    let mut dio1 = Input::new(p.P0_10, Pull::Down);
+    let mut busy = Input::new(p.P0_29, Pull::None);
+    let mut rxen = Output::new(p.P0_17, Level::Low, OutputDrive::Standard);
 
     // SPI bus to the SX1262 at 8 MHz (chip max is 16 MHz).
     // `ExclusiveDevice` bundles bus + chip-select pin into one SPI "device".
     let mut spi_cfg = spim::Config::default();
     spi_cfg.frequency = spim::Frequency::M8;
     let spim = spim::Spim::new(p.TWISPI1, Irqs, p.P1_11, p.P0_02, p.P1_15, spi_cfg);
-    let spi = ExclusiveDevice::new(spim, nss, Delay).unwrap();
+    let mut spi = ExclusiveDevice::new(spim, nss, Delay).unwrap();
 
-    let radio_cfg = sx126x::Config {
+    let radio_cfg = || sx126x::Config {
         chip: Sx1262,
         tcxo_ctrl: if TCXO_1V8 { Some(TcxoCtrlVoltage::Ctrl1V8) } else { None },
         use_dcdc: USE_DCDC,
         rx_boost: RX_BOOST,
     };
-    // RXEN is given as the RX antenna-switch pin; TX switching is done by the
-    // chip itself through DIO2, so no TX pin.
-    let iv = GenericSx126xInterfaceVariant::new(reset, dio1, busy, Some(rxen), None).unwrap();
 
-    // Reset the chip, start the TCXO, calibrate, set the sync word.
-    let mut lora = match LoRa::with_syncword(Sx126x::new(spi, iv, radio_cfg), settings::get().sync_word, Delay).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("radio init failed: {:?}, rebooting", e);
-            Timer::after_secs(3).await;
-            cortex_m::peripheral::SCB::sys_reset();
-        }
-    };
-
-    // From here on the node owns the radio and the board.
-    loratool_core::run(&mut lora, &mut board, u32::from_le_bytes(seed)).await
+    let mut node = Node::start(&mut board, u32::from_le_bytes(seed));
+    loop {
+        // RXEN is given as the RX antenna-switch pin; TX switching is done by the
+        // chip itself through DIO2, so no TX pin.
+        let iv = GenericSx126xInterfaceVariant::new(&mut reset, &mut dio1, &mut busy, Some(&mut rxen), None).unwrap();
+        // Reset the chip, start the TCXO, calibrate, set the sync word.
+        let start = LoRa::with_syncword(Sx126x::new(&mut spi, iv, radio_cfg()), settings::get().sync_word, Delay);
+        let error = match with_timeout(Duration::from_secs(RADIO_START_S), start).await {
+            // From here on the node owns the radio and the board.
+            Ok(Ok(mut lora)) => loratool_core::run(&mut lora, &mut board, &mut node).await,
+            Ok(Err(e)) => Some(e),
+            Err(_) => None,
+        };
+        node.radio_failed(&mut board, error).await;
+    }
 }

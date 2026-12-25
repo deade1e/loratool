@@ -52,7 +52,7 @@ pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str
 pub(crate) static ALLOW_REPLY: Signal<CriticalSectionRawMutex, Result<own::Report, &'static str>> = Signal::new();
 
 /// INFO data from the node: the status record (`status.rs` layout), the
-/// radio state (0 on, 1 off, 2 low battery), radio errors since boot (u32
+/// radio state (0 on, 1 off, 2 low battery, 3 failed), radio errors since boot (u32
 /// LE) and airtime used in the last hour, ms (u32 LE, what the duty-cycle
 /// limit counts); the version string goes here when replying; then, only in
 /// transport mode, a 0 byte, the transport id, the number of paths and

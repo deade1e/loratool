@@ -8,7 +8,8 @@
 //!
 //! This crate knows nothing about the MCU. A board crate (e.g.
 //! `boards/faketec-nrf52840`) must:
-//! - build a `lora_phy::LoRa` for its radio chip and pins,
+//! - build a `lora_phy::LoRa` for its radio chip and pins ([`Node::radio_failed`]
+//!   if that fails),
 //! - provide an `embassy-time` time driver (comes with the HAL's embassy feature),
 //! - install a `log` backend (USB serial, UART, RTT...),
 //! - pass a random seed (hardware RNG),
@@ -17,7 +18,8 @@
 //! - spawn [`ble::run`] with its Bluetooth controller, if it has one,
 //! - feed its console's received bytes to [`host::Input`],
 //!
-//! then call [`run`], which owns the radio and the board from then on.
+//! then call [`Node::start`], start the radio and call [`run`], which owns the
+//! radio and the board from then on.
 //!
 //! Layout: `node` is the main loop; `repeater`, `rns` and `battery` are
 //! the features it runs; `host`, `rnode`, `ble` and `settings` are the
@@ -56,7 +58,7 @@ pub mod status;
 pub mod text;
 
 pub use board::Board;
-pub use node::run;
+pub use node::{Node, run};
 
 /// loratool's version: this crate's `Cargo.toml` version. Returned by INFO
 /// and sent in our announces,

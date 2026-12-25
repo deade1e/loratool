@@ -720,7 +720,7 @@ pub(crate) fn tx_ready() {
 // host reads them, changes fields and writes them back.
 
 /// -> status record (61 bytes, `status.rs` layout) + radio state (u8: 0 on,
-/// 1 off, 2 low battery) + radio errors since boot (u32 LE) + airtime used
+/// 1 off, 2 low battery, 3 failed) + radio errors since boot (u32 LE) + airtime used
 /// in the last hour, ms (u32 LE) + loratool version (ASCII, e.g. "0.4.0").
 pub(crate) const HW_INFO: u8 = 0x01;
 /// -> current settings (32 bytes).
