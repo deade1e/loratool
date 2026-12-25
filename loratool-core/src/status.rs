@@ -1,16 +1,17 @@
-//! Status beacon frame format.
+//! The board's status: a record for the host (INFO), and a short version for
+//! our announces.
 //!
-//! Binary, little-endian, fixed 61 bytes:
+//! The record: binary, little-endian, fixed 61 bytes:
 //!
 //! | offset | size | field                                   |
 //! |--------|------|-----------------------------------------|
-//! | 0      | 3    | magic `b"LRB"` (LoRa Repeater Beacon)   |
+//! | 0      | 3    | magic `b"LRB"`   |
 //! | 3      | 3    | firmware version: major, minor, patch   |
 //! | 6      | 4    | node id (board-specific unique id)      |
 //! | 10     | 4    | uptime, seconds                         |
 //! | 14     | 2    | battery mV (`0xFFFF` = unknown)         |
 //! | 16     | 4    | frames received with valid CRC          |
-//! | 20     | 4    | frames transmitted (incl. beacons)      |
+//! | 20     | 4    | frames transmitted (all, ours too)      |
 //! | 24     | 4    | dropped: duplicate                      |
 //! | 28     | 4    | dropped: CRC error                      |
 //! | 32     | 4    | dropped: header error                   |
@@ -23,19 +24,15 @@
 //! | 53     | 4    | seconds spent in low-battery shutdown since boot         |
 //! | 57     | 4    | frames not sent: duty-cycle limit reached                |
 //!
-//! There is no separate format-version byte: the layout is identified by the
-//! firmware version right after the magic. Every firmware since 0.2.0 uses
-//! this layout. **If a future firmware changes the layout, decoders (e.g.
-//! `tools/loratool.py`) must pick the layout from the firmware version.**
-//!
-//! MeshCore / Reticulum nodes that hear a beacon treat it as an invalid packet
-//! and ignore it. Uptime changes every beacon, so two beacons never hash the same.
+//! `tools/loratool.py` decodes it: change both together.
 
 pub const MAGIC: [u8; 3] = *b"LRB";
 pub const LEN: usize = 61;
+/// Size of [`Status::announce_info`].
+pub const INFO_LEN: usize = 14;
 const TEMP_UNKNOWN: i16 = 0x7FFF;
 
-/// Counters kept by the repeater, reported in beacons.
+/// Counters since boot.
 #[derive(Clone, Copy, Default)]
 pub struct Stats {
     pub rx_ok: u32,
@@ -71,6 +68,19 @@ pub enum ResetReason {
     Lockup = 5,
 }
 
+impl ResetReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::PowerOn => "power-on",
+            Self::Pin => "reset pin",
+            Self::Watchdog => "watchdog",
+            Self::Software => "software",
+            Self::Lockup => "lockup",
+        }
+    }
+}
+
 /// Reset information the board supplies (see `Board::reset_info`).
 #[derive(Clone, Copy)]
 pub struct ResetInfo {
@@ -91,7 +101,7 @@ pub struct Status {
     pub stats: Stats,
 }
 
-/// [`crate::VERSION`] as sent in beacons (major, minor, patch).
+/// [`crate::VERSION`] as bytes (major, minor, patch).
 pub const FIRMWARE: [u8; 3] = parse_version(crate::VERSION);
 
 /// Parse "major.minor.patch" at compile time, e.g.
@@ -137,40 +147,31 @@ impl Status {
         put_u32(&mut b, 57, s.duty_drops);
         b
     }
-}
 
-/// When the node's own beacon is due. Interval 0 = beacons off.
-pub(crate) struct Schedule {
-    next: Option<embassy_time::Instant>,
-}
-
-impl Schedule {
-    pub(crate) const fn new() -> Self {
-        Self { next: None }
-    }
-
-    pub(crate) fn next(&self) -> Option<embassy_time::Instant> {
-        self.next
-    }
-
-    /// Settings (re)applied: switch beacons off, or schedule the first one
-    /// soon if they were off.
-    pub(crate) fn apply(&mut self, interval_s: u32, now: embassy_time::Instant) {
-        match (interval_s, self.next) {
-            (0, _) => self.next = None,
-            (_, None) => self.soon(interval_s, now),
-            _ => {}
-        }
-    }
-
-    /// Next one `BEACON_FIRST_S` from now (after boot or resuming).
-    pub(crate) fn soon(&mut self, interval_s: u32, now: embassy_time::Instant) {
-        self.next = (interval_s != 0).then(|| now + embassy_time::Duration::from_secs(crate::config::BEACON_FIRST_S));
-    }
-
-    /// One was just sent (or skipped): schedule the following one.
-    pub(crate) fn sent(&mut self, interval_s: u32, now: embassy_time::Instant) {
-        self.next = (interval_s != 0).then(|| now + embassy_time::Duration::from_secs(interval_s as u64));
+    /// What our announce says besides the name (node id, battery, days up).
+    /// Small, so the announce still fits in one frame when another node adds
+    /// its id. A msgpack byte string:
+    ///
+    /// | offset | size | field                                       |
+    /// |--------|------|---------------------------------------------|
+    /// | 0      | 3    | firmware version: major, minor, patch       |
+    /// | 3      | 1    | temperature, °C, signed (-128 = unknown)    |
+    /// | 4      | 1    | cause of the last reboot ([`ResetReason`])  |
+    /// | 5      | 1    | watchdog resets since power-on (at most 255) |
+    /// | 6      | 2    | frames received, little-endian, wraps around |
+    /// | 8      | 2    | frames transmitted, same                    |
+    /// | 10     | 1    | frames not sent: queue full or duty-cycle limit (at most 255) |
+    /// | 11     | 1    | low-battery shutdowns since boot (at most 255) |
+    pub fn announce_info(&self) -> [u8; INFO_LEN] {
+        let s = &self.stats;
+        let small = |v: u32| v.min(255) as u8;
+        let [major, minor, patch] = self.firmware;
+        let temp = self.temp_quarter_c.map_or(-128, |t| (t / 4).clamp(-127, 127) as i8);
+        let ([rx0, rx1, ..], [tx0, tx1, ..]) = (s.rx_ok.to_le_bytes(), s.tx.to_le_bytes());
+        let watchdog = small(self.reset.watchdog_resets.into());
+        let dropped = small(s.queue_full.saturating_add(s.duty_drops));
+        let (reason, low) = (self.reset.reason as u8, small(s.lowbatt_shutdowns));
+        [0xC4, 12, major, minor, patch, temp as u8, reason, watchdog, rx0, rx1, tx0, tx1, dropped, low]
     }
 }
 
@@ -215,6 +216,16 @@ mod tests {
         assert_eq!(b[47..49], 2u16.to_le_bytes());
         assert_eq!(b[53..57], 3600u32.to_le_bytes());
         assert_eq!(b[57..61], 4u32.to_le_bytes());
+    }
+
+    #[test]
+    fn announce_info() {
+        let mut s = sample();
+        assert_eq!(s.announce_info(), [0xC4, 12, 0, 2, 0, 0xFF, 3, 2, 3, 0, 3, 0, 4, 1]);
+        s.temp_quarter_c = None;
+        s.reset.watchdog_resets = 300;
+        s.stats = Stats { rx_ok: 0x1_0203, tx: 0x0405, queue_full: u32::MAX, lowbatt_shutdowns: 256, ..s.stats };
+        assert_eq!(s.announce_info(), [0xC4, 12, 0, 2, 0, 0x80, 3, 255, 3, 2, 5, 4, 255, 255]);
     }
 
     #[test]

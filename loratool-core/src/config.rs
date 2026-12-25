@@ -70,7 +70,7 @@ pub const DEFAULT_TX_POWER_DBM: i8 = 22;
 /// (e.g. when another repeater forwards it back to us).
 pub const DEDUP_ENTRIES: usize = 64;
 pub const DEDUP_EXPIRY_MS: u64 = 60_000;
-/// Max frames waiting to be transmitted (forwarded, beacons, RNode host
+/// Max frames waiting to be transmitted (forwarded, our own, RNode host
 /// packets). Each slot is ~260 bytes of RAM.
 pub const QUEUE_LEN: usize = 32;
 /// Random wait before checking the channel and transmitting. The randomness
@@ -79,17 +79,8 @@ pub const QUEUE_LEN: usize = 32;
 pub const RANDOM_DELAY_MIN_MS: u64 = 20;
 pub const RANDOM_DELAY_MAX_MS: u64 = 300;
 
-// ---- Status beacon ----
-
-/// Periodically transmit a small status frame (see `beacon.rs`) so a remote
-/// repeater can be monitored: any board running this firmware that hears it
-/// logs it decoded on its own USB serial, and forwards it like any frame.
-///
-/// First beacon this long after boot (lets you check a fresh install quickly).
-pub const BEACON_FIRST_S: u64 = 60;
-/// Then one beacon every this many seconds (0 = beacons off). Each one is
-/// ~0.5 s of airtime at the default radio settings. Runtime-changeable.
-pub const DEFAULT_BEACON_INTERVAL_S: u32 = 1800;
+/// First announce of our own address this long after boot.
+pub const ANNOUNCE_FIRST_S: u64 = 60;
 
 /// Maximum share of each hour spent transmitting, in percent (0 = no
 /// limit). 10% is the EU limit for 869.4–869.65 MHz; check your band.
@@ -98,7 +89,7 @@ pub const DEFAULT_DUTY_PERCENT: u8 = 10;
 // ---- Low-battery cutoff ----
 //
 // Li-ion cells are damaged by deep discharge and the board has no protection
-// of its own. Below the cutoff the repeater sends a last beacon, puts the
+// of its own. Below the cutoff the repeater sends a last announce, puts the
 // radio to sleep and idles, waking periodically to see if the battery has
 // recharged (e.g. from a solar panel). The gap between cutoff and resume
 // (hysteresis) stops it from flapping on and off around one threshold.
@@ -116,8 +107,7 @@ pub const BATT_RESUME_MV: u16 = 3600;
 /// Readings below this are treated as "no battery / broken divider", not as
 /// a flat cell: a board that is running can't be on a battery this low (the
 /// nRF52840 stops around 1.7 V). Prevents a battery-less board (USB or solar
-/// regulator only) from shutting itself down forever. Beacons still report
-/// the raw value, so you can spot the problem remotely.
+/// regulator only) from shutting itself down forever.
 pub const BATT_MIN_PLAUSIBLE_MV: u16 = 2000;
 
 // ---- Watchdog ----

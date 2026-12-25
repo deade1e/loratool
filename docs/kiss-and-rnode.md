@@ -44,7 +44,7 @@ Host → board `0x06 <op> [data]`, board → host `0x06 <op> <status> [data]`; s
 
 | op | command | data |
 |---|---|---|
-| `0x01` | INFO | → status record (61 bytes, the beacon layout of `beacon.rs`) + radio state (u8: 0 on, 1 off, 2 low battery) + radio errors (u32 LE) + airtime used in the last hour, ms (u32 LE) + version (ASCII) |
+| `0x01` | INFO | → status record (61 bytes, layout in `status.rs`) + radio state (u8: 0 on, 1 off, 2 low battery) + radio errors (u32 LE) + airtime used in the last hour, ms (u32 LE) + version (ASCII) |
 | `0x02` | GET | → settings (32 bytes, the flash layout of `settings.rs`) |
 | `0x03` | SET | ← settings (32 bytes): validated and applied, not saved |
 | `0x04` | SAVE | save the current settings (incomplete ones erase them) |

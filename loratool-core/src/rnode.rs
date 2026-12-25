@@ -13,7 +13,7 @@
 //! One host at a time: a Bluetooth host takes over from a USB one, and USB
 //! input is ignored until it disconnects.
 //!
-//! While active, the node stops repeating and beaconing: received frames go
+//! While active, the node stops repeating and announcing: received frames go
 //! to the host, frames from the host go on air. Plain KISS programs get raw
 //! frames; after RNode's DETECT the host owns the radio settings (never
 //! saved) and packets up to 508 bytes are split over two LoRa frames exactly
@@ -261,7 +261,7 @@ fn enter(link: Link) -> Enter {
 }
 
 /// The board's settings as KISS mode uses them. RNode framing: sync word
-/// 0x12, RNode preamble, no repeating or beacons (see `normalize`).
+/// 0x12, RNode preamble, no repeating or announces (see `normalize`).
 fn from_base(base: &Settings) -> Settings {
     Settings {
         frequency_hz: base.frequency_hz,
@@ -529,7 +529,7 @@ fn normalize(s: &mut State) {
     }
     s.settings.sync_word = 0x12;
     s.settings.repeat = false;
-    s.settings.beacon_interval_s = 0;
+    s.settings.announce = false;
     if s.settings.is_complete() {
         let pre = rnode_preamble(&s.settings);
         s.settings.tx_preamble = pre;
@@ -719,7 +719,7 @@ pub(crate) fn tx_ready() {
 // Settings travel in the flash layout (`Settings::to_bytes`, 32 bytes); the
 // host reads them, changes fields and writes them back.
 
-/// -> status record (61 bytes, `beacon.rs` layout) + radio state (u8: 0 on,
+/// -> status record (61 bytes, `status.rs` layout) + radio state (u8: 0 on,
 /// 1 off, 2 low battery) + radio errors since boot (u32 LE) + airtime used
 /// in the last hour, ms (u32 LE) + loratool version (ASCII, e.g. "0.4.0").
 pub(crate) const HW_INFO: u8 = 0x01;

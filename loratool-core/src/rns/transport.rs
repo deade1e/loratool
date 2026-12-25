@@ -135,6 +135,8 @@ struct Link {
 pub struct Transport {
     /// Our identity hash; `None` = no identity, so nothing works.
     id: Option<Hash>,
+    /// Off: only our own address works, nothing is passed on for others.
+    routing: bool,
     /// Our own address.
     own: Option<Own>,
     paths: Vec<Path, PATHS>,
@@ -163,6 +165,7 @@ impl Transport {
     pub const fn new() -> Self {
         Self {
             id: None,
+            routing: true,
             own: None,
             paths: Vec::new(),
             requests: [[0; HASH_LEN]; REQUESTS],
@@ -185,14 +188,42 @@ impl Transport {
         self.own = Some(own);
     }
 
+    pub fn set_routing(&mut self, on: bool) {
+        self.routing = on;
+        if !on {
+            for x in &mut self.paths {
+                (x.pending, x.held) = (None, None);
+            }
+        }
+    }
+
+    /// Announce our own address, or not.
+    pub fn set_announce(&mut self, on: bool, now: Instant) {
+        if let Some(own) = &mut self.own {
+            own.set_on(on, now);
+        }
+    }
+
+    /// Next announce of our own address at `at`.
+    pub fn plan_announce(&mut self, at: Instant) {
+        if let Some(own) = &mut self.own {
+            own.plan(at);
+        }
+    }
+
+    /// Our announce, right now.
+    pub fn announce_now(&mut self, now: Instant, random: u32, name: &str, info: &[u8]) -> Option<Vec<u8, MTU>> {
+        self.own.as_mut()?.announce_now(now, random, name, info, false)
+    }
+
     pub fn own(&self) -> Option<&Own> {
         self.own.as_ref()
     }
 
     /// Other contacts to take the time from; we may have heard them already.
-    pub fn set_contacts(&mut self, config: Config) {
+    pub fn set_contacts(&mut self, config: Config, now: Instant) {
         let Some(own) = &mut self.own else { return };
-        own.set_config(config);
+        own.set_config(config, now);
         for x in &self.paths {
             if let Some(keys) = Keys::of(&x.announce, x.context_flag) {
                 own.heard(&x.destination, keys, x.emitted, x.updated);
@@ -257,7 +288,7 @@ impl Transport {
             && own.is_reply_proof(&p)
         {
             return None;
-        } else {
+        } else if self.routing {
             let out = self.forward(&p, &id, now, airtime_ms);
             self.forwarded += out.is_some() as u32;
             return out;
@@ -470,7 +501,7 @@ impl Transport {
             used: now,
             emitted: a.emitted(),
             // An answer to somebody's path request isn't passed on.
-            pending: (p.context != CONTEXT_PATH_RESPONSE).then(|| Pending {
+            pending: (self.routing && p.context != CONTEXT_PATH_RESPONSE).then(|| Pending {
                 due: now + Duration::from_millis(random as u64 % REBROADCAST_WINDOW_MS),
                 sent: 0,
                 heard: 0,
@@ -500,7 +531,7 @@ impl Transport {
         let (requester, rest) = rest.split_at(HASH_LEN);
         let (tag, ext) = rest.split_at(HASH_LEN);
         let ours = self.own.as_ref().is_some_and(|o| o.destination() == wanted);
-        let path = self.paths.iter().position(|x| x.destination == wanted);
+        let path = self.paths.iter().position(|x| self.routing && x.destination == wanted);
         if !ours && path.is_none() {
             return;
         }
@@ -537,9 +568,10 @@ impl Transport {
     }
 
     /// The next packet of our own address, if one is due: its announce, or a
-    /// reply. `name`: shown in apps; `status`: the reply to "status".
-    pub fn poll_own(&mut self, now: Instant, random: u32, name: &str, status: &str) -> Option<Vec<u8, MTU>> {
-        let packet = self.own.as_mut()?.poll(now, random, name, status)?;
+    /// reply. `name`: shown in apps; `info`: more about the node, one
+    /// msgpack value; `status`: the reply to "status".
+    pub fn poll_own(&mut self, now: Instant, random: u32, name: &str, info: &[u8], status: &str) -> Option<Vec<u8, MTU>> {
+        let packet = self.own.as_mut()?.poll(now, random, name, info, status)?;
         let p = Packet::parse(&packet).ok()?;
         // A reply to somebody further away goes through the next node.
         match self.paths.iter_mut().find(|x| x.destination == *p.destination) {
@@ -737,7 +769,7 @@ mod tests {
             let to = *t.own().unwrap().destination();
             let announce = d.announce(1000, true);
             t.on_packet(&if hops == 0 { announce } else { relayed(&announce, &OTHER, hops) }, at(0), 0, air);
-            assert!(t.poll_own(at(15_000), 1, "n", "").is_some());
+            assert!(t.poll_own(at(15_000), 1, "n", &[0xC0], "").is_some());
 
             let m: Vec<u8, MTU> = crate::rns::lxmf::compose(&d.identity, &d.hash, &to, 1010, "status").unwrap();
             let mut raw: Vec<u8, MTU> = Vec::from_slice(&[0, hops]).unwrap();
@@ -748,7 +780,7 @@ mod tests {
             raw.extend_from_slice(&identity::encrypt::<MTU>(&m, public, us.hash(), once).unwrap()).unwrap();
             assert!(t.on_packet(&raw, at(20_000), 0, air).is_some()); // confirmed
 
-            let reply = t.poll_own(at(21_500), 1, "n", "fine").unwrap();
+            let reply = t.poll_own(at(21_500), 1, "n", &[0xC0], "fine").unwrap();
             let p = Packet::parse(&reply).unwrap();
             assert_eq!((p.destination, p.transport_id), (&d.hash, (hops > 0).then_some(&OTHER)));
             assert!(d.identity.decrypt::<MTU>(p.data).unwrap().windows(4).any(|w| w == b"fine"));
@@ -779,7 +811,7 @@ mod tests {
         };
         let raw = packet(&us, 96, 7);
         assert!(t.on_packet(&raw, at(0), 0, air).is_none()); // off by default
-        t.set_contacts(Config { confirm: Confirm::All, ..Config::default() });
+        t.set_contacts(Config { confirm: Confirm::All, ..Config::default() }, at(0));
 
         let proof = t.on_packet(&raw, at(0), 0, air).unwrap();
         let p = Packet::parse(&proof).unwrap();
@@ -814,9 +846,9 @@ mod tests {
         // Heard before it became a contact.
         t.on_packet(&d.announce(1000, true), at(2000), 0, air);
         assert_eq!(t.next_own(), None);
-        t.set_contacts(config.clone());
+        t.set_contacts(config.clone(), at(3000));
         assert_eq!(t.next_own(), Some(at(17_000)));
-        let raw = t.poll_own(at(17_000), 1, "n", "").unwrap();
+        let raw = t.poll_own(at(17_000), 1, "n", &[0xC0], "").unwrap();
         assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), true).unwrap().emitted(), 1015);
 
         // Our announce coming back isn't a path.
@@ -828,7 +860,7 @@ mod tests {
         assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
         t.on_packet(&request(&us, &REQUESTER, 1, true), at(60_000), 0, air);
         assert_eq!(t.next_own(), Some(at(60_000)));
-        assert_eq!(Packet::parse(&t.poll_own(at(60_000), 1, "n", "").unwrap()).unwrap().context, 0x0B);
+        assert_eq!(Packet::parse(&t.poll_own(at(60_000), 1, "n", &[0xC0], "").unwrap()).unwrap().context, 0x0B);
         t.on_packet(&request(&us, &REQUESTER, 1, true), at(120_000), 0, air);
         assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
 
@@ -837,6 +869,36 @@ mod tests {
         t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
         t.on_packet(&d.announce(2000, true), at(1000), 0, air);
         assert_eq!(t.next_own(), Some(at(16_000)));
+    }
+
+    /// Transport off: our own address works, nothing is passed on.
+    #[test]
+    fn without_routing() {
+        let (mut t, d) = (node(), dest(0));
+        let mut stamp = [0; STAMP_LEN];
+        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see own.rs
+        let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: Confirm::All };
+        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
+        let us = *t.own().unwrap().destination();
+        t.on_packet(&d.announce(1000, true), at(1000), 0, air);
+        assert!(t.next().is_some()); // to pass on
+        t.set_routing(false);
+        assert_eq!(t.next(), None);
+        t.on_packet(&d.announce(2000, true), at(2000), 0, air);
+        t.on_packet(&request(&d.hash, &REQUESTER, 1, true), at(3000), 0, air);
+        assert_eq!((t.path_count(), t.next()), (1, None));
+        let mut data: Vec<u8, MTU> = Vec::from_slice(&[0, 0]).unwrap();
+        data.extend_from_slice(&d.hash).unwrap();
+        data.extend_from_slice(&[0; 97]).unwrap();
+        assert!(t.on_packet(&relayed(&data, &ME, 0), at(4000), 0, air).is_none());
+
+        // The time from the contact, path requests and packets for us.
+        let raw = t.poll_own(at(16_000), 1, "n", &[0xC0], "").unwrap();
+        assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), true).unwrap().emitted(), 2014);
+        t.on_packet(&request(&us, &REQUESTER, 2, true), at(60_000), 0, air);
+        assert_eq!(t.next_own(), Some(at(60_000)));
+        data[2..18].copy_from_slice(&us);
+        assert!(t.on_packet(&data, at(61_000), 0, air).is_some());
     }
 
     #[test]

@@ -12,7 +12,7 @@ pub(crate) struct Battery {
     /// Consecutive readings below the cutoff.
     low_readings: u8,
     /// Cutoff decided: the node stops accepting frames, sends what's queued
-    /// (including a final beacon), then powers down.
+    /// (including a final announce), then powers down.
     pub(crate) shutdown_pending: bool,
 }
 

@@ -3,7 +3,7 @@
 //! "Blind" = payloads are never parsed. A frame is forwarded unchanged unless
 //! its hash was seen in the last `DEDUP_EXPIRY_MS` (e.g. another repeater
 //! echoing it back). The node does the actual queueing, back-off, CAD and
-//! transmission, which it shares with its own status beacons.
+//! transmission, which it shares with our own packets.
 
 use crate::config::*;
 use embassy_time::{Duration, Instant};
@@ -23,8 +23,10 @@ impl Dedup {
     /// Expire old entries, then report whether `h` is still in the table.
     fn seen(&mut self, h: u32, now: Instant) -> bool {
         let expiry = Duration::from_millis(DEDUP_EXPIRY_MS);
+        // Saturating: our answer to this frame may be in the table already, a
+        // moment after `now`.
         for i in 0..DEDUP_ENTRIES {
-            if self.used[i] && now.duration_since(self.entries[i].1) >= expiry {
+            if self.used[i] && now.saturating_duration_since(self.entries[i].1) >= expiry {
                 self.used[i] = false;
             }
         }
@@ -80,7 +82,7 @@ impl Repeater {
         Verdict::Forward
     }
 
-    /// Remember a frame we transmit ourselves (e.g. our beacon), so we don't
+    /// Remember a frame we transmit ourselves (e.g. our announce), so we don't
     /// forward it when another repeater echoes it back.
     pub(crate) fn remember(&mut self, h: u32, now: Instant) {
         self.dedup.insert(h, now);
@@ -105,5 +107,8 @@ mod tests {
         assert_eq!(r.on_frame(1, later, true, false), Verdict::Forward);
         r.remember(9, later);
         assert_eq!(r.on_frame(9, later, true, false), Verdict::Duplicate);
+        // One of ours remembered while the frame was being handled.
+        r.remember(10, later + Duration::from_millis(5));
+        assert_eq!(r.on_frame(11, later, true, false), Verdict::Forward);
     }
 }

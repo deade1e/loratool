@@ -27,7 +27,7 @@ pub const USE_DCDC: bool = true;
 /// current (SX1262 datasheet: 4.6 mA vs 5.3 mA in RX with DC-DC).
 pub const RX_BOOST: bool = true;
 
-// ---- Status beacon, low-power and watchdog support ----
+// ---- Status, low-power and watchdog support ----
 
 /// Hardware watchdog timeout. Must be well above `WATCHDOG_FEED_S` (60 s).
 /// Also leaves 5 minutes to copy a UF2: a soft reset (e.g. panic reboot) does
@@ -182,7 +182,7 @@ pub async fn start_hfclk(mpsl: &MultiprotocolServiceLayer<'static>) -> Option<Hf
 
 // ---- Reset reason and watchdog-reset counter ----
 
-use loratool_core::beacon::{ResetInfo, ResetReason};
+use loratool_core::status::{ResetInfo, ResetReason};
 
 /// Kept in RAM the startup code does not clear (`.uninit` section), so it
 /// survives watchdog and software resets. Power loss scrambles RAM: the magic

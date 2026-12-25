@@ -94,9 +94,10 @@ PRESETS = [
 
 MAGIC, LAYOUT = b"LRS", 4
 REPEAT, TRANSPORT = 1, 2  # "forward"
+ANNOUNCE = 1800  # "announce" on (0 = off)
 FIELDS = "<IIBBBbHHIBBBB"  # bytes 4..28
 NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "txpre", "rxpre",
-         "beacon", "forward", "duty", "presetduty_off", "csma"]
+         "announce", "forward", "duty", "presetduty_off", "csma"]
 
 
 def fnv1a(data):
@@ -126,7 +127,7 @@ def fmt(s):
         "cr=" + unset(s["cr"], lambda v: f"4/{v}"),
         f"sync=0x{s['sync']:02x}", f"txpre={s['txpre']}", f"rxpre={s['rxpre']}",
         f"power={s['power']} dBm",
-        "beacon=" + ("off" if s["beacon"] == 0 else f"{s['beacon']}s"),
+        "announce=" + ("on" if s["announce"] else "off"),
         "repeat=" + ("on" if s["forward"] == REPEAT else "off"),
         "transport=" + ("on" if s["forward"] == TRANSPORT else "off"),
         "duty=" + ("off" if s["duty"] == 0 else f"{s['duty']}%"),
@@ -135,7 +136,7 @@ def fmt(s):
     ])
 
 
-# ---- INFO: status record (beacon.rs layout) + radio state + radio errors
+# ---- INFO: status record (status.rs layout) + radio state + radio errors
 # + airtime used in the last hour + version (+ 0, transport id, paths, links, forwarded) ----
 
 RESET = ["unknown", "power-on", "reset pin", "watchdog", "software", "lockup"]
@@ -162,7 +163,7 @@ def fmt_info(r, settings):
         f"low battery {lbs} shutdowns, {lbt} s off",
         f"radio errs  {errs} (re-inits)",
         f"received    {rx} ok, {crc} CRC errors, {hdr} header errors, {dup} duplicates",
-        f"sent        {txc} (incl. beacons), {cad} CAD busy back-offs",
+        f"sent        {txc}, {cad} CAD busy back-offs",
         f"dropped     {qfull} queue full, {duty_drops} duty-cycle limit",
         f"airtime     {air_ms / 1000:.1f} s in the last hour, {budget}",
     ] + ([f"transport   id {transport[:16].hex()}, {transport[16]} paths, {transport[17]} links, "
@@ -221,7 +222,7 @@ SETTERS = {
     "txpre": ("txpre", int),
     "rxpre": ("rxpre", int),
     "power": ("power", int),
-    "beacon": ("beacon", lambda v: 0 if v == "off" else int(v)),
+    "announce": ("announce", lambda v: ANNOUNCE * on_off(v)),
     "repeat": ("forward", lambda v: REPEAT * on_off(v)),
     "transport": ("forward", lambda v: TRANSPORT * on_off(v)),
     "duty": ("duty", parse_duty),
@@ -237,15 +238,15 @@ SET_HELP = """keys:
   sync <byte>          legacy sync word, e.g. 0x12
   txpre / rxpre <n>    preamble symbols, 6..1000
   power <dBm>          -9..22
-  beacon <s|off>       seconds between status beacons (>= 60)
+  announce <on|off>    announce the node's own Reticulum address
   repeat <on|off>      retransmit received frames (blind repeater)
   transport <on|off>   Reticulum transport node, instead of repeat
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
   access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA
   confirm <off|contacts|on>
-                       transport node: confirm ("delivered") messages sent to
-                       its own address by allowed contacts, or by anyone"""
+                       confirm ("delivered") messages sent to the node's own
+                       address by allowed contacts, or by anyone"""
 
 
 # ---- KISS link to the board ----
@@ -439,6 +440,20 @@ def own_address(b, new=None):
 CONFIRM = {"off": 0, "on": 1, "contacts": 2}  # own.rs: Confirm
 
 
+def stamped(own, public, stamp):
+    """`stamp` if it's good for this address, otherwise a new one."""
+    material = own + public + hashlib.sha256(b"lxmf.delivery").digest()[:10]
+    return stamp if stamp_hash(material, stamp) <= STAMP_TARGET else make_stamp(material)
+
+
+def prepare_announce(b):
+    """Without the proof of work the node doesn't announce."""
+    public, own, stamp, _, confirm, contacts = own_address(b)
+    new = stamped(own, public, stamp)
+    if new != stamp:
+        own_address(b, (new, confirm, contacts))
+
+
 def set_confirm(b, value):
     _, _, stamp, _, _, contacts = own_address(b)
     own_address(b, (stamp, CONFIRM[value], contacts))
@@ -463,9 +478,7 @@ def allow(b, action, address):
                 contacts.append(address)
             if len(contacts) > CONTACTS_MAX:
                 sys.exit(f"at most {CONTACTS_MAX} contacts")
-            material = own + public + hashlib.sha256(b"lxmf.delivery").digest()[:10]
-            if stamp_hash(material, stamp) > STAMP_TARGET:
-                stamp = make_stamp(material)
+            stamp = stamped(own, public, stamp)
         elif address in contacts:
             contacts.remove(address)
         else:
@@ -476,13 +489,13 @@ def allow(b, action, address):
     for c in contacts:
         print(f"allowed       {c.hex()}")
     if not contacts:
-        print("nobody allowed: the node doesn't announce itself")
-    elif decode(b.hw(HW_GET))["forward"] != TRANSPORT:
-        print("the node announces itself only with: set transport on")
+        print("nobody allowed")
+    if not decode(b.hw(HW_GET))["announce"] or not any(stamp):
+        print("the node doesn't announce itself: set announce on")
     elif clock:
         print("time          " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock)))
     else:
-        print("time          unknown: no announce until it hears one from an allowed contact")
+        print("time          unknown until it hears an announce from an allowed contact")
 
 
 def main():
@@ -566,6 +579,8 @@ def main():
                 except ValueError as e:
                     sys.exit(f"{k}: {e}" if str(e) and "literal" not in str(e) else f"{k}: bad value '{v}'")
             apply(b, s, not a.no_save)
+            if s["announce"] and any(k == "announce" for k, _ in pairs):
+                prepare_announce(b)
         elif a.cmd == "preset":
             pr = next((x for x in PRESETS if x[0] == a.name.lower()), None)
             if pr is None:
@@ -580,7 +595,7 @@ def main():
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
             s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, txpre=16, rxpre=RXPRE, power=22,
-                     beacon=1800, forward=0, duty=10, presetduty_off=0, csma=0)
+                     announce=ANNOUNCE, forward=0, duty=10, presetduty_off=0, csma=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":
             s = decode(b.hw(HW_GET))

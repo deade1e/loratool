@@ -53,10 +53,10 @@ impl<'a> Message<'a> {
 /// to be encrypted. `None` if the text is too long.
 pub(super) fn compose<const N: usize>(identity: &Identity, from: &Hash, to: &Hash, time: u64, text: &str) -> Option<Vec<u8, N>> {
     let mut signed: Vec<u8, MTU> = Vec::new();
-    let len = u8::try_from(text.len()).ok()?;
+    let len = u16::try_from(text.len()).ok()?.to_be_bytes();
     // Time, no title, the text, no attachments.
     let time = (time as f64).to_be_bytes();
-    for part in [&to[..], from, &[0x94, 0xCB], &time, &[0xC4, 0, 0xC4, len], text.as_bytes(), &[0x80]] {
+    for part in [&to[..], from, &[0x94, 0xCB], &time, &[0xC4, 0, 0xC5, len[0], len[1]], text.as_bytes(), &[0x80]] {
         signed.extend_from_slice(part).ok()?;
     }
     let list = 2 * HASH_LEN..signed.len();

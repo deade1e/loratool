@@ -24,7 +24,7 @@ two Faketec builds overwrite each other unless one gets its own `--target-dir`.
 ```
 
 Only `loratool-core` has tests. A change there affects every board: build all three.
-The settings flash format (`settings.rs`) and the status record (`beacon.rs`) are
+The settings flash format (`settings.rs`) and the status record (`status.rs`) are
 duplicated in `tools/loratool.py`: change both sides.
 
 ## Flashing

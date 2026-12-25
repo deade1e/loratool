@@ -2,13 +2,13 @@
 //! the radio. Implemented once per board crate (pins, ADC, flash, reboots
 //! are MCU-specific); the node owns the board and is the only caller.
 
-use crate::beacon;
+use crate::status;
 use crate::rns::own::Config;
 use crate::settings::Settings;
 use core::future::Future;
 
 pub trait Board {
-    /// Stable unique id of this node, shown in its status beacons
+    /// Stable unique id of this node, shown in its name
     /// (e.g. a chip serial number).
     fn node_id(&self) -> u32;
 
@@ -19,9 +19,9 @@ pub trait Board {
     fn battery_mv(&mut self) -> impl Future<Output = Option<u16>>;
 
     /// Cause of the last reboot and the watchdog-reset count since power-on,
-    /// for status beacons. Default: unknown / 0.
-    fn reset_info(&self) -> beacon::ResetInfo {
-        beacon::ResetInfo { reason: beacon::ResetReason::Unknown, watchdog_resets: 0 }
+    /// for its status. Default: unknown / 0.
+    fn reset_info(&self) -> status::ResetInfo {
+        status::ResetInfo { reason: status::ResetReason::Unknown, watchdog_resets: 0 }
     }
 
     /// Is the board powered over USB (so its charger can charge the
@@ -30,7 +30,7 @@ pub trait Board {
         None
     }
 
-    /// Board / chip temperature in 0.25 °C units, for status beacons.
+    /// Board / chip temperature in 0.25 °C units, for its status.
     /// Default: unknown.
     fn temperature_quarter_c(&mut self) -> impl Future<Output = Option<i16>> {
         async { None }

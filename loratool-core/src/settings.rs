@@ -20,6 +20,10 @@ use lora_phy::mod_params::{Bandwidth, CodingRate, SpreadingFactor};
 /// LoRa bandwidths the SX126x supports, in Hz (rounded the way Semtech does).
 pub const BANDWIDTHS_HZ: [u32; 10] = [7_810, 10_420, 15_630, 20_830, 31_250, 41_670, 62_500, 125_000, 250_000, 500_000];
 
+/// Stored for `announce` on; any value but 0 is read as on. Older firmware had
+/// the seconds between status beacons there.
+const ANNOUNCE_ON: u32 = 1800;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
     /// 0 = unset.
@@ -37,8 +41,8 @@ pub struct Settings {
     pub rx_preamble: u16,
     /// SX1262 output power, -9..=22 dBm.
     pub tx_power_dbm: i8,
-    /// Seconds between status beacons; 0 = off.
-    pub beacon_interval_s: u32,
+    /// Announce our own Reticulum address (see `rns::own`).
+    pub announce: bool,
     /// Retransmit received frames (blind repeater). Off = listen and log only.
     pub repeat: bool,
     /// Reticulum transport node (see `rns`). Not together with `repeat`.
@@ -69,7 +73,7 @@ impl Settings {
         tx_preamble: DEFAULT_TX_PREAMBLE,
         rx_preamble: DEFAULT_RX_PREAMBLE,
         tx_power_dbm: DEFAULT_TX_POWER_DBM,
-        beacon_interval_s: DEFAULT_BEACON_INTERVAL_S,
+        announce: true,
         repeat: false,
         transport: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
@@ -107,9 +111,6 @@ impl Settings {
         }
         if self.duty_percent > 100 {
             return Err("duty must be 1..100 percent, or off");
-        }
-        if self.beacon_interval_s != 0 && self.beacon_interval_s < 60 {
-            return Err("beacon interval must be 0 (off) or >= 60 s");
         }
         if self.is_complete() && self.airtime_us(255, self.tx_preamble) > MAX_FRAME_S * 1_000_000 {
             return Err("a frame could take over 280 s: lower txpre or sf, or raise bw");
@@ -223,7 +224,7 @@ impl Settings {
         b[15] = self.tx_power_dbm as u8;
         b[16..18].copy_from_slice(&self.tx_preamble.to_le_bytes());
         b[18..20].copy_from_slice(&self.rx_preamble.to_le_bytes());
-        b[20..24].copy_from_slice(&self.beacon_interval_s.to_le_bytes());
+        b[20..24].copy_from_slice(&if self.announce { ANNOUNCE_ON } else { 0 }.to_le_bytes());
         b[24] = self.repeat as u8 | (self.transport as u8) << 1;
         b[25] = self.duty_percent;
         // Stored inverted so 0 (the old reserved value) means "on", the default.
@@ -260,7 +261,7 @@ impl Settings {
             tx_power_dbm: b[15] as i8,
             tx_preamble: u16::from_le_bytes([b[16], b[17]]),
             rx_preamble: u16::from_le_bytes([b[18], b[19]]),
-            beacon_interval_s: u32_at(20),
+            announce: u32_at(20) != 0,
             repeat: b[24] & 1 != 0,
             transport: b[24] & 2 != 0,
             duty_percent: b[25],
@@ -296,14 +297,11 @@ impl core::fmt::Display for Settings {
         }
         write!(
             f,
-            " sync=0x{:02x} txpre={} rxpre={} power={} dBm beacon=",
+            " sync=0x{:02x} txpre={} rxpre={} power={} dBm",
             self.sync_word, self.tx_preamble, self.rx_preamble, self.tx_power_dbm
         )?;
-        match self.beacon_interval_s {
-            0 => write!(f, "off")?,
-            s => write!(f, "{}s", s)?,
-        }
         let onoff = |b: bool| if b { "on" } else { "off" };
+        write!(f, " announce={}", onoff(self.announce))?;
         write!(f, " repeat={} transport={} duty=", onoff(self.repeat), onoff(self.transport))?;
         match self.duty_percent {
             0 => write!(f, "off")?,

@@ -15,7 +15,7 @@ use esp_hal::rtc_cntl::{Rtc, SocResetReason};
 use esp_hal::tsens::TemperatureSensor;
 use esp_storage::FlashStorage;
 use loratool_core::ble;
-use loratool_core::beacon::{ResetInfo, ResetReason};
+use loratool_core::status::{ResetInfo, ResetReason};
 use loratool_core::rns::identity;
 use loratool_core::rns::own;
 use loratool_core::settings::Settings;

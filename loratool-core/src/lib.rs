@@ -1,6 +1,6 @@
 //! loratool, hardware-independent part: a LoRa tool that listens on a
-//! channel and logs every frame, works as a KISS / RNode modem, sends status
-//! beacons, and can act as a blind repeater (`loratool.py set repeat on`).
+//! channel and logs every frame, works as a KISS / RNode modem, announces
+//! itself on Reticulum, and can act as a transport node or a blind repeater.
 //!
 //! "Blind" repeating = it never parses payloads: it receives a LoRa frame,
 //! checks it hasn't seen it recently, waits a random moment, checks the
@@ -19,7 +19,7 @@
 //!
 //! then call [`run`], which owns the radio and the board from then on.
 //!
-//! Layout: `node` is the main loop; `repeater`, `beacon` and `battery` are
+//! Layout: `node` is the main loop; `repeater`, `rns` and `battery` are
 //! the features it runs; `host`, `rnode`, `ble` and `settings` are the
 //! interface to the host.
 //!
@@ -40,7 +40,6 @@
 
 mod airtime;
 mod battery;
-pub mod beacon;
 pub mod ble;
 mod board;
 pub mod config;
@@ -53,13 +52,14 @@ pub mod rnode;
 pub mod rns;
 mod rom;
 pub mod settings;
+pub mod status;
 pub mod text;
 
 pub use board::Board;
 pub use node::run;
 
 /// loratool's version: this crate's `Cargo.toml` version. Returned by INFO
-/// and sent in status beacons (which identify their layout by it),
+/// and sent in our announces,
 /// the same on every board. Bump it for every firmware you deploy.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

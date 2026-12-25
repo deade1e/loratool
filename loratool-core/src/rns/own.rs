@@ -1,11 +1,13 @@
 //! This node's own address: an LXMF destination, announced so that the node
 //! shows up in messaging apps, with its status in the name.
 //!
-//! An announce carries the time it was sent, and others ignore one that isn't
-//! newer than the last. The board has no clock, so it takes the time from the
-//! announces of the contacts allowed over USB (`loratool.py allow`): they are
-//! signed, so nobody else can set a wrong time. No contacts, or none heard
-//! since boot: no announce.
+//! It works with or without transport. An announce carries the time it was
+//! sent, and others ignore one that isn't newer than the last. The board has
+//! no clock, so it takes the time from the announces of the contacts allowed
+//! over USB (`loratool.py allow`): they are signed, so nobody else can set a
+//! wrong time. Until it hears one it uses the seconds since boot: enough for
+//! who doesn't know us yet, ignored by the others. Without a proof of work,
+//! which `loratool.py` calculates once, it doesn't announce.
 //!
 //! Messages from the contacts are read and logged, others are ignored; the
 //! text "status" gets an answer. Packets can be confirmed (`loratool.py set confirm`), the
@@ -18,7 +20,9 @@ use super::lxmf::{self, Message};
 use super::packet::Packet;
 use super::stamp::{self, STAMP_LEN};
 use super::{HASH_LEN, Hash, sha256, truncated_hash};
+use crate::config::ANNOUNCE_FIRST_S;
 use crate::rnode::MTU;
+use crate::status::INFO_LEN;
 use embassy_time::{Duration, Instant};
 use heapless::Vec;
 use log::info;
@@ -26,8 +30,8 @@ use log::info;
 pub const CONTACTS: usize = 8;
 /// Time between announces, like Reticulum's own node announces.
 const INTERVAL: Duration = Duration::from_secs(2 * 3600);
-/// Wait before the first one: a contact's announce was just heard, and other
-/// nodes are passing it on.
+/// Wait before the first one with the right time: a contact's announce was
+/// just heard, and other nodes are passing it on.
 const FIRST_DELAY: Duration = Duration::from_secs(15);
 /// Path requests are answered at most this often.
 const ANSWER_INTERVAL: Duration = Duration::from_secs(30);
@@ -43,11 +47,12 @@ const REPLY_DELAY: Duration = Duration::from_millis(1500);
 const REPLY_RETRY: Duration = Duration::from_secs(15);
 const REPLY_TRIES: usize = 4;
 
-pub const NAME_MAX: usize = 48;
-/// Longest reply.
-pub const STATUS_MAX: usize = 120;
+/// Longest that keeps the announce in one frame, also with another node's id.
+pub const NAME_MAX: usize = 32;
+/// Longest reply that fits in a packet.
+pub const STATUS_MAX: usize = 285;
 /// Sender, signature, msgpack list with the text.
-const MESSAGE_MAX: usize = HASH_LEN + SIGNATURE_LEN + 15 + STATUS_MAX;
+const MESSAGE_MAX: usize = HASH_LEN + SIGNATURE_LEN + 16 + STATUS_MAX;
 /// Link request cost in the stamp extension: Reticulum's default, 12.5 bits.
 const LINK_COST: [u8; 2] = [0x80, 12];
 
@@ -150,12 +155,15 @@ pub struct Own {
     name_hash: [u8; NAME_HASH_LEN],
     destination: Hash,
     config: Config,
+    /// Announce ourselves (`set announce`).
+    on: bool,
     /// Same order as `config.contacts`.
     known: [Known; CONTACTS],
     /// A known time (unix s) and when it was that time.
     clock: Option<(u64, Instant)>,
     /// Time in our last announce, and when it was sent.
     last: Option<(u64, Instant)>,
+    /// Next announce; `None` = we don't announce.
     next: Option<Instant>,
     /// Answer to a path request.
     answer: Option<Instant>,
@@ -171,11 +179,12 @@ impl Own {
         let mut name_hash = [0; NAME_HASH_LEN];
         name_hash.copy_from_slice(&sha256(&[b"lxmf.delivery"])[..NAME_HASH_LEN]);
         let destination = truncated_hash(&[&name_hash, identity.hash()]);
-        Self {
+        let mut own = Self {
             identity,
             name_hash,
             destination,
             config,
+            on: true,
             known: [UNKNOWN; CONTACTS],
             clock: None,
             last: None,
@@ -184,6 +193,21 @@ impl Own {
             confirmed: None,
             question: None,
             reply: None,
+        };
+        own.plan(Instant::from_secs(ANNOUNCE_FIRST_S));
+        own
+    }
+
+    /// Next announce at `at`, if we may announce.
+    pub(super) fn plan(&mut self, at: Instant) {
+        self.next = (self.on && self.stamp_valid(&self.config.stamp)).then_some(at);
+    }
+
+    pub(super) fn set_on(&mut self, on: bool, now: Instant) {
+        if on != self.on {
+            self.on = on;
+            self.answer = None;
+            self.plan(now + FIRST_DELAY);
         }
     }
 
@@ -202,13 +226,15 @@ impl Own {
     }
 
     /// With other contacts, forget what we got from the old ones.
-    pub(super) fn set_config(&mut self, config: Config) {
-        if (config.stamp, &config.contacts) != (self.config.stamp, &self.config.contacts) {
-            (self.clock, self.next, self.answer) = (None, None, None);
+    pub(super) fn set_config(&mut self, config: Config, now: Instant) {
+        let other = (config.stamp, &config.contacts) != (self.config.stamp, &self.config.contacts);
+        self.config = config;
+        if other {
+            (self.clock, self.answer) = (None, None);
+            self.plan(now + FIRST_DELAY);
             self.known = [UNKNOWN; CONTACTS];
             (self.question, self.reply) = (None, None);
         }
-        self.config = config;
     }
 
     /// A verified announce of `from`, with its `keys`, sent at `emitted` by its clock and
@@ -223,9 +249,12 @@ impl Own {
         }
         // The newest time wins, so replaying an old announce changes nothing.
         if self.time(at).is_none_or(|t| emitted > t) {
-            self.clock = Some((emitted, at));
+            let first = self.clock.replace((emitted, at)).is_none();
+            // Who knows us from before our boot ignored what we sent so far.
+            if first && self.next.is_some() {
+                self.next = Some(at + FIRST_DELAY);
+            }
         }
-        self.next.get_or_insert(at + FIRST_DELAY);
     }
 
     /// A data packet sent to us: read it, and return the confirmation to send
@@ -330,7 +359,7 @@ impl Own {
     /// Somebody asks where we are.
     pub(super) fn requested(&mut self, at: Instant) {
         let recent = self.last.is_some_and(|(_, sent)| at < sent + ANSWER_INTERVAL);
-        if self.clock.is_some() && !recent {
+        if self.next.is_some() && !recent {
             self.answer.get_or_insert(at);
         }
     }
@@ -342,8 +371,9 @@ impl Own {
     }
 
     /// The next packet due: a reply, or an announce. `name`: shown in apps;
+    /// `info`: more about the node, one msgpack value (up to [`INFO_LEN`]);
     /// `status`: what the contacts get when they ask.
-    pub(super) fn poll(&mut self, now: Instant, random: u32, name: &str, status: &str) -> Option<Vec<u8, MTU>> {
+    pub(super) fn poll(&mut self, now: Instant, random: u32, name: &str, info: &[u8], status: &str) -> Option<Vec<u8, MTU>> {
         self.start_reply(now, status);
         if let Some(p) = self.send_reply(now, random) {
             return Some(p);
@@ -355,24 +385,30 @@ impl Own {
         if self.next.is_some_and(|t| now >= t) {
             self.next = Some(now + INTERVAL);
         }
-        let time = self.time(now)?;
+        self.announce_now(now, random, name, info, answer)
+    }
+
+    /// Our announce, whether it's due or not; `answer`: to a path request.
+    pub(super) fn announce_now(&mut self, now: Instant, random: u32, name: &str, info: &[u8], answer: bool) -> Option<Vec<u8, MTU>> {
+        self.next?;
+        let time = self.time(now).unwrap_or(now.as_secs());
         // Always newer than the last one.
         let time = self.last.map_or(time, |(t, _)| time.max(t + 1));
         self.last = Some((time, now));
-        self.announce(time, random, name, answer)
+        self.announce(time, random, name, info, answer)
     }
 
-    fn announce(&self, time: u64, random: u32, name: &str, answer: bool) -> Option<Vec<u8, MTU>> {
+    fn announce(&self, time: u64, random: u32, name: &str, info: &[u8], answer: bool) -> Option<Vec<u8, MTU>> {
         let mut when = [0; RANDOM_LEN];
         when[..4].copy_from_slice(&random.to_le_bytes());
         when[5..].copy_from_slice(&time.to_be_bytes()[3..]);
 
         // LXMF: msgpack [name, stamp cost (none), [supported features], none],
-        // then Reticulum's stamp extension.
+        // plus our info, which apps ignore; then Reticulum's stamp extension.
         let name = name.as_bytes().get(..name.len().min(NAME_MAX))?;
-        let mut app: Vec<u8, { 7 + NAME_MAX + announce::STAMP_EXT_LEN }> = Vec::new();
+        let mut app: Vec<u8, { 7 + NAME_MAX + INFO_LEN + announce::STAMP_EXT_LEN }> = Vec::new();
         let stamp = &self.config.stamp;
-        for part in [&[0x94, 0xC4, name.len() as u8], name, &[0xC0, 0x91, 0, 0xC0], &[stamp::MARKER, 0], stamp, &LINK_COST] {
+        for part in [&[0x95, 0xC4, name.len() as u8], name, &[0xC0, 0x91, 0, 0xC0], info, &[stamp::MARKER, 0], stamp, &LINK_COST] {
             app.extend_from_slice(part).ok()?;
         }
 
@@ -423,6 +459,9 @@ mod tests {
     /// Found by `loratool.py` for this identity.
     const NONCE: u64 = 5_031_398;
 
+    /// No info (msgpack nil).
+    const NIL: &[u8] = &[0xC0];
+
     fn at(s: u64) -> Instant {
         Instant::from_secs(s)
     }
@@ -456,21 +495,21 @@ mod tests {
     #[test]
     fn announces_with_a_contacts_time() {
         let mut o = own();
-        assert_eq!(o.next(), None);
+        assert_eq!(o.next(), Some(at(60)));
         o.heard(&[2; HASH_LEN], keys(), 9_999_999_999, at(5)); // a stranger
-        assert_eq!((o.next(), o.time(at(5))), (None, None));
+        assert_eq!((o.next(), o.time(at(5))), (Some(at(60)), None));
         o.heard(&FRIEND, keys(), 1_700_000_000, at(10));
         assert_eq!(o.next(), Some(at(25)));
-        assert!(o.poll(at(24), 7, "n", "").is_none());
+        assert!(o.poll(at(24), 7, "n", NIL, "").is_none());
 
-        let raw = o.poll(at(25), 7, "node 3.90V", "").unwrap();
+        let raw = o.poll(at(25), 7, "node 3.90V", NIL, "").unwrap();
         let p = Packet::parse(&raw).unwrap();
         let a = Announce::verify(&p, true).unwrap();
         assert_eq!((p.destination, p.hops, p.context, a.emitted()), (o.destination(), 0, 0, 1_700_000_015));
-        assert!(a.app_data.starts_with(b"\x94\xC4\x0Anode 3.90V\xC0\x91\x00\xC0\xC1"));
+        assert!(a.app_data.starts_with(b"\x95\xC4\x0Anode 3.90V\xC0\x91\x00\xC0\xC0\xC1"));
 
         assert_eq!(o.next(), Some(at(25 + 7200)));
-        assert_eq!(emitted(&o.poll(at(25 + 7200), 7, "n", "").unwrap()), 1_700_007_215);
+        assert_eq!(emitted(&o.poll(at(25 + 7200), 7, "n", NIL, "").unwrap()), 1_700_007_215);
     }
 
     #[test]
@@ -486,46 +525,63 @@ mod tests {
     #[test]
     fn answers_path_requests() {
         let mut o = own();
-        o.requested(at(0));
-        assert_eq!(o.next(), None); // time unknown
         o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
         o.requested(at(1));
-        let raw = o.poll(at(1), 7, "n", "").unwrap();
+        let raw = o.poll(at(1), 7, "n", NIL, "").unwrap();
         assert_eq!(Packet::parse(&raw).unwrap().context, 0x0B);
         o.requested(at(2)); // just answered
         assert_eq!(o.next(), Some(at(15)));
         let first = emitted(&raw);
-        assert!(emitted(&o.poll(at(15), 7, "n", "").unwrap()) > first);
+        assert!(emitted(&o.poll(at(15), 7, "n", NIL, "").unwrap()) > first);
         o.requested(at(60));
         assert_eq!(o.next(), Some(at(60)));
     }
 
+    /// Until the time is known: the seconds since boot.
     #[test]
-    fn silent_without_contacts_or_stamp() {
-        for c in [
-            Config { contacts: Vec::new(), ..config() },
-            Config { stamp: [9; STAMP_LEN], ..config() },
-        ] {
-            let mut o = own();
-            o.set_config(c);
-            o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
-            assert_eq!(o.next(), None);
-        }
-        // Removing the contacts stops announces already planned.
+    fn announces_without_the_time() {
         let mut o = own();
-        o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
-        o.set_config(Config::default());
-        assert_eq!((o.next(), o.time(at(0))), (None, None));
+        assert!(o.poll(at(59), 7, "n", NIL, "").is_none());
+        assert_eq!(emitted(&o.poll(at(60), 7, "n", NIL, "").unwrap()), 60);
+        o.requested(at(100));
+        assert_eq!(emitted(&o.poll(at(100), 7, "n", NIL, "").unwrap()), 100);
+        assert_eq!(o.next(), Some(at(7260)));
+        // Then soon again, with the right one.
+        o.heard(&FRIEND, keys(), 1_700_000_000, at(200));
+        assert_eq!(emitted(&o.poll(at(215), 7, "n", NIL, "").unwrap()), 1_700_000_015);
+        o.heard(&FRIEND, keys(), 1_700_000_300, at(500));
+        assert_eq!(o.next(), Some(at(215 + 7200)));
+        // Other contacts: their time isn't known yet, but it never goes back.
+        o.set_config(Config { contacts: Vec::new(), ..config() }, at(600));
+        assert_eq!((o.next(), o.time(at(600))), (Some(at(615)), None));
+        assert_eq!(emitted(&o.poll(at(615), 7, "n", NIL, "").unwrap()), 1_700_000_016);
+    }
+
+    #[test]
+    fn silent_when_off_or_without_stamp() {
+        let mut off = own();
+        off.set_on(false, at(0));
+        let mut unstamped = own();
+        unstamped.set_config(Config { stamp: [9; STAMP_LEN], ..config() }, at(0));
+        for o in [&mut off, &mut unstamped] {
+            o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
+            o.requested(at(0));
+            assert_eq!(o.next(), None);
+            assert!(o.announce_now(at(100), 7, "n", NIL, false).is_none());
+        }
+        off.set_on(true, at(100));
+        assert_eq!(off.next(), Some(at(115)));
+        off.set_on(true, at(110)); // no change
+        assert_eq!(off.next(), Some(at(115)));
     }
 
     #[test]
     fn longest_announce() {
         let mut o = own();
-        o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
         let name = core::str::from_utf8(&[b'x'; NAME_MAX]).unwrap();
-        let raw = o.poll(at(15), 7, name, "").unwrap();
-        // Another node must be able to add its id.
-        assert!(raw.len() + HASH_LEN <= 500);
+        let raw = o.poll(at(60), 7, name, &[0xC0; INFO_LEN], "").unwrap();
+        // One frame, also when another node adds its id.
+        assert_eq!(crate::rnode::frames(&[&raw[..], &[0; HASH_LEN]].concat(), 0, false).into_iter().count(), 1);
         emitted(&raw);
     }
 
@@ -542,7 +598,7 @@ mod tests {
 
         let mut o = own();
         let contacts = Vec::from_slice(&[FRIEND, unhex(SENDER)]).unwrap();
-        o.set_config(Config { contacts, confirm: Confirm::Contacts, ..config() });
+        o.set_config(Config { contacts, confirm: Confirm::Contacts, ..config() }, at(0));
         assert!(o.receive(&plain, at(0)).is_none()); // its key isn't known yet
         o.heard(&unhex(SENDER), key, 1_700_000_000, at(0));
         assert!(o.receive(&plain, at(0)).is_some());
@@ -561,10 +617,10 @@ mod tests {
         assert!(o.receive(&Packet::parse(&bad).unwrap(), at(100)).is_none());
 
         // Not a contact: read by nobody, confirmed only with `All`.
-        o.set_config(Config { confirm: Confirm::Contacts, ..config() });
+        o.set_config(Config { confirm: Confirm::Contacts, ..config() }, at(0));
         o.heard(&unhex(SENDER), key, 1_700_000_000, at(100));
         assert!(o.receive(&plain, at(100)).is_none());
-        o.set_config(Config { confirm: Confirm::All, ..config() });
+        o.set_config(Config { confirm: Confirm::All, ..config() }, at(0));
         assert!(o.receive(&plain, at(100)).is_some());
     }
 
@@ -575,10 +631,10 @@ mod tests {
         let address = unhex::<16>(SENDER);
         let mut o = own();
         let us = *o.destination();
-        o.set_config(Config { contacts: Vec::from_slice(&[address]).unwrap(), ..config() });
+        o.set_config(Config { contacts: Vec::from_slice(&[address]).unwrap(), ..config() }, at(0));
         let keys = Keys::of(phone.public(), false).unwrap();
         o.heard(&address, keys, 1_700_000_000, at(0));
-        let _ = o.poll(at(15), 7, "n", ""); // the announce
+        let _ = o.poll(at(15), 7, "n", NIL, ""); // the announce
 
         let ours = Keys::of(o.identity.public(), false).unwrap();
         let ask = |o: &mut Own, time: u64, text: &str, now: Instant| {
@@ -596,9 +652,9 @@ mod tests {
         ask(&mut o, 1_700_000_100, " Status\n", at(100));
         let due = at(100) + REPLY_DELAY;
         assert_eq!(o.next(), Some(due));
-        assert!(o.poll(at(100), 7, "n", "early").is_none());
+        assert!(o.poll(at(100), 7, "n", NIL, "early").is_none());
 
-        let first = o.poll(due, 7, "n", "battery 3.90 V").unwrap();
+        let first = o.poll(due, 7, "n", NIL, "battery 3.90 V").unwrap();
         let p = Packet::parse(&first).unwrap();
         assert_eq!((p.destination, p.hops, first[0]), (&address, 0, 0));
         let plain: Vec<u8, MTU> = phone.decrypt(p.data).unwrap();
@@ -608,7 +664,7 @@ mod tests {
 
         // Not confirmed: the same message, encrypted anew.
         assert_eq!(o.next(), Some(due + REPLY_RETRY));
-        let second = o.poll(due + REPLY_RETRY, 7, "n", "later").unwrap();
+        let second = o.poll(due + REPLY_RETRY, 7, "n", NIL, "later").unwrap();
         assert_ne!(first, second);
         assert_eq!(phone.decrypt::<MTU>(Packet::parse(&second).unwrap().data).unwrap(), plain);
 
@@ -634,10 +690,10 @@ mod tests {
         ask(&mut o, 1_700_000_200, "STATUS", at(1000));
         let mut t = at(1000) + REPLY_DELAY;
         for _ in 0..REPLY_TRIES {
-            assert!(o.poll(t, 7, "n", core::str::from_utf8(&[b'x'; STATUS_MAX]).unwrap()).is_some());
+            assert!(o.poll(t, 7, "n", NIL, core::str::from_utf8(&[b'x'; STATUS_MAX]).unwrap()).is_some());
             t += REPLY_RETRY;
         }
-        assert!(o.poll(t, 7, "n", "").is_none());
+        assert!(o.poll(t, 7, "n", NIL, "").is_none());
         assert_eq!(o.next(), Some(at(15) + INTERVAL));
     }
 
@@ -645,7 +701,7 @@ mod tests {
     fn changing_confirm_keeps_the_time() {
         let mut o = own();
         o.heard(&FRIEND, keys(), 1_700_000_000, at(0));
-        o.set_config(Config { confirm: Confirm::All, ..config() });
+        o.set_config(Config { confirm: Confirm::All, ..config() }, at(0));
         assert_eq!((o.next(), o.time(at(1))), (Some(at(15)), Some(1_700_000_001)));
     }
 

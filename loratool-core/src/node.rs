@@ -1,23 +1,24 @@
 //! The node: the main loop that owns the radio and the board and runs the
 //! features on top of them.
 //!
-//! - always: listen (counters in [`crate::beacon::Stats`]); a KISS host on
+//! - always: listen (counters in [`crate::status::Stats`]); a KISS host on
 //!   the console gets the received frames ([`crate::rnode`])
 //! - `repeat on`: forward frames ([`crate::repeater`])
 //! - `transport on`: Reticulum transport node ([`crate::rns::transport`])
-//! - `beacon <s>`: send our own status beacon ([`crate::beacon`])
+//! - `announce on`: announce our own Reticulum address, answer its messages
+//!   ([`crate::rns::own`]), with or without transport
 //! - low-battery cutoff ([`crate::battery`])
 //! - duty-cycle limit on everything we transmit ([`crate::dutycycle`])
 //! - RNode modem mode: a host on the console drives the radio
-//!   ([`crate::rnode`]); repeating and beacons pause meanwhile
+//!   ([`crate::rnode`]); all of the above pauses meanwhile
 //! - hardware requests from the host: save settings, send text, reboot, bootloader
 //!
 //! Radio cycle: listen -> (random back-off) -> CAD -> transmit -> listen ...
-//! Everything we transmit, forwarded frames and our beacons, goes through
+//! Everything we transmit, forwarded frames and our own, goes through
 //! one queue and the same back-off + CAD.
 
 use crate::battery::{self, Battery};
-use crate::beacon::{self, Stats, Status};
+use crate::status::{self, Stats, Status};
 use crate::board::Board;
 use crate::config::*;
 use crate::csma::{self, NoiseFloor};
@@ -79,15 +80,13 @@ impl Prng {
 
 /// Node state that survives radio re-initialisations and settings changes.
 struct Node {
-    /// Frames to transmit: forwarded ones and our beacons.
+    /// Frames to transmit: forwarded ones and our own.
     queue: Deque<Frame, QUEUE_LEN>,
     rng: Prng,
-    /// Counters reported in status beacons.
     stats: Stats,
     /// Radio errors that forced a re-init since boot (reported by INFO).
     radio_errors: u32,
     repeater: Repeater,
-    beacons: beacon::Schedule,
     battery: Battery,
     duty: DutyCycle,
     /// RNode airtime locks (frames wait while locked).
@@ -142,7 +141,6 @@ impl Node {
                 duty_drops: 0,
             },
             repeater: Repeater::new(),
-            beacons: beacon::Schedule::new(),
             battery: Battery::new(),
             duty: DutyCycle::new(),
             airtime: Airtime::new(),
@@ -160,23 +158,22 @@ impl Node {
         }
     }
 
-    /// Transport mode may queue packets now: a packet can take two frames.
-    fn transport_ready(&self, s: &Settings) -> bool {
-        s.transport && !rnode::active() && !self.battery.shutdown_pending && QUEUE_LEN - self.queue.len() >= 2
+    /// We may queue packets of our own now: one can take two frames.
+    fn can_queue(&self) -> bool {
+        !rnode::active() && !self.battery.shutdown_pending && QUEUE_LEN - self.queue.len() >= 2
     }
 
-    /// Queue what transport mode wants to send by now.
-    async fn run_transport<B: Board>(&mut self, board: &mut B, s: &Settings) {
-        if self.transport_ready(s) && self.transport.next_own().is_some_and(|t| Instant::now() >= t) {
-            let (battery, now) = (battery::plausible_mv(board.battery_mv().await), Instant::now());
-            let name = own_name(board.node_id(), battery, now);
-            let status = own_status(battery, now, self.transport.forwarded());
+    /// Queue what our own address and transport mode want to send by now.
+    async fn run_reticulum<B: Board>(&mut self, board: &mut B, s: &Settings) {
+        if self.can_queue() && self.transport.next_own().is_some_and(|t| Instant::now() >= t) {
+            let record = self.status(board).await;
+            let (name, text) = (own_name(&record), own_status(&record, self.transport.forwarded()));
             let random = self.rng.next();
-            if let Some(p) = self.transport.poll_own(now, random, &name, &status) {
+            if let Some(p) = self.transport.poll_own(Instant::now(), random, &name, &record.announce_info(), &text) {
                 self.queue_packet(&p, false, None);
             }
         }
-        while self.transport_ready(s) {
+        while s.transport && self.can_queue() {
             let airtime = |len| rnode::airtime_ms(s, len);
             let Some(p) = self.transport.poll(Instant::now(), airtime) else { return };
             self.queue_packet(&p, false, None);
@@ -215,11 +212,15 @@ impl Node {
             let mut data = [0u8; 255];
             data[..f.len()].copy_from_slice(&f);
             let _ = self.queue.push_back(Frame { session, len: f.len() as u8, data });
+            // Ours: don't repeat it when another repeater echoes it back.
+            if session.is_none() {
+                self.repeater.remember(hash(&f), Instant::now());
+            }
         }
     }
 
     /// Called for every frame that passed the radio's CRC check: log it,
-    /// let the repeater decide, decode it if it's a status beacon.
+    /// let the repeater decide.
     ///
     /// RSSI = received signal strength (dBm, closer to 0 is stronger).
     /// SNR = signal-to-noise ratio (dB). LoRa can decode below the noise floor,
@@ -246,9 +247,8 @@ impl Node {
         if self.battery.shutdown_pending {
             return;
         }
-        if s.transport
-            && let Some(packet) = self.rnode_rx.push(buf)
-        {
+        // Without transport it only handles our own address.
+        if let Some(packet) = self.rnode_rx.push(buf) {
             let random = self.rng.next();
             let airtime = |len| rnode::airtime_ms(s, len);
             if let Some(out) = self.transport.on_packet(&packet, now, random, airtime) {
@@ -270,7 +270,7 @@ impl Node {
         }
     }
 
-    /// The status record: sent in beacons and returned to the host (INFO).
+    /// For the host (INFO), our announces and the answer to "status".
     async fn status<B: Board>(&self, board: &mut B) -> Status {
         Status {
             node_id: board.node_id(),
@@ -278,34 +278,13 @@ impl Node {
             battery_mv: board.battery_mv().await,
             temp_quarter_c: board.temperature_quarter_c().await,
             reset: board.reset_info(),
-            firmware: beacon::FIRMWARE,
+            firmware: status::FIRMWARE,
             stats: self.stats,
         }
     }
 
-    /// Build our own status beacon and queue it, so it goes through the same
-    /// back-off + CAD as forwarded frames. The repeater remembers its hash so
-    /// we don't forward it if another repeater echoes it back.
-    async fn queue_beacon<B: Board>(&mut self, board: &mut B) {
-        let now = Instant::now();
-        if rnode::active() {
-            return; // the host owns the channel
-        }
-        self.beacons.sent(settings::get().beacon_interval_s, now);
-        let st = self.status(board).await;
-        if self.queue.is_full() {
-            return;
-        }
-        let bytes = st.encode();
-        let h = hash(&bytes);
-        let mut f = Frame { session: None, len: beacon::LEN as u8, data: [0; 255] };
-        f.data[..beacon::LEN].copy_from_slice(&bytes);
-        let _ = self.queue.push_back(f);
-        self.repeater.remember(h, now);
-    }
-
-    /// `send` from the host tool: queue a text message like a beacon (same
-    /// back-off, CAD and duty cycle), remembering its hash so an echo from a
+    /// `send` from the host tool: queue a text message (same back-off, CAD
+    /// and duty cycle as the rest), remembering its hash so an echo from a
     /// repeater isn't forwarded back.
     fn queue_text<B: Board>(&mut self, board: &mut B, msg: &str) -> Result<(), &'static str> {
         if self.battery.shutdown_pending {
@@ -321,39 +300,56 @@ impl Node {
         Ok(())
     }
 
-    /// Periodic battery check; on cutoff, count it (so the final beacon
-    /// already reports it) and queue that final beacon.
+    /// Periodic battery check; on cutoff, count it, so our last announce
+    /// already says it, and queue that one.
     async fn check_battery<B: Board>(&mut self, board: &mut B) {
         if self.battery.check(board).await {
-            warn!("battery cutoff: sending final beacon, then sleeping");
+            warn!("battery cutoff: last announce, then sleeping");
             self.stats.lowbatt_shutdowns += 1;
-            self.queue_beacon(board).await;
+            if rnode::active() {
+                return; // the host owns the channel
+            }
+            let record = self.status(board).await;
+            let random = self.rng.next();
+            let name = own_name(&record);
+            if let Some(p) = self.transport.announce_now(Instant::now(), random, &name, &record.announce_info()) {
+                self.queue_packet(&p, false, None);
+            }
         }
     }
 }
 
 /// The name our own address announces: node id, battery, days up.
-fn own_name(id: u32, battery_mv: Option<u16>, now: Instant) -> heapless::String<NAME_MAX> {
+fn own_name(r: &Status) -> heapless::String<NAME_MAX> {
     let mut name = heapless::String::new();
     // Can't fail: NAME_MAX fits the longest one.
-    let _ = write!(name, "loratool {id:08x}");
-    if let Some(mv) = battery_mv {
+    let _ = write!(name, "loratool {:08x}", r.node_id);
+    if let Some(mv) = battery::plausible_mv(r.battery_mv) {
         let _ = write!(name, " {}.{:02}V", mv / 1000, mv % 1000 / 10);
     }
-    let _ = write!(name, " up {}d", now.as_secs() / 86400);
+    let _ = write!(name, " up {}d", r.uptime_s / 86400);
     name
 }
 
 /// The answer to a contact's "status".
-fn own_status(battery_mv: Option<u16>, now: Instant, forwarded: u32) -> heapless::String<STATUS_MAX> {
+fn own_status(r: &Status, forwarded: u32) -> heapless::String<STATUS_MAX> {
     let mut text = heapless::String::new();
-    // Can't fail: STATUS_MAX fits the longest one.
-    let _ = match battery_mv {
+    // STATUS_MAX is enough up to 100 million of each counter, many years.
+    let _ = match battery::plausible_mv(r.battery_mv) {
         Some(mv) => write!(text, "battery {}.{:02} V", mv / 1000, mv % 1000 / 10),
         None => write!(text, "battery unknown"),
     };
-    let min = now.as_secs() / 60;
-    let _ = write!(text, "\nup {}d {}h {}m\n{forwarded} packets forwarded", min / 1440, min / 60 % 24, min % 60);
+    if let Some(t) = r.temp_quarter_c {
+        let _ = write!(text, ", {} °C", t / 4);
+    }
+    let (min, s) = (r.uptime_s / 60, &r.stats);
+    let _ = write!(text, "\nup {}d {}h {}m", min / 1440, min / 60 % 24, min % 60);
+    let _ = write!(text, "\nreset: {}, {} by watchdog", r.reset.reason.name(), r.reset.watchdog_resets);
+    let _ = write!(text, "\nreceived {}, sent {}, forwarded {forwarded}", s.rx_ok, s.tx);
+    let _ = write!(text, "\nbad: CRC {}, header {}, duplicate {}", s.crc_err, s.header_err, s.dup);
+    let _ = write!(text, "\ndropped: queue {}, duty {}", s.queue_full, s.duty_drops);
+    let _ = write!(text, "\nchannel busy {}", s.cad_busy);
+    let _ = write!(text, "\nlow battery {}, off {} s", s.lowbatt_shutdowns, s.lowbatt_s);
     text
 }
 
@@ -386,7 +382,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
                 (Some(c), Some(own)) if !c.contacts.is_empty() && !own.stamp_valid(&c.stamp) => Err("bad stamp"),
                 (Some(c), _) if board.save_contacts(&c).await.is_err() => Err("saving failed"),
                 (Some(c), _) => {
-                    n.transport.set_contacts(c);
+                    n.transport.set_contacts(c, Instant::now());
                     Ok(())
                 }
                 (None, _) => Ok(()),
@@ -402,10 +398,10 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
         // (see `host::INFO_REPLY`).
         Request::Info => {
             let mut b = [0u8; host::INFO_LEN];
-            b[..beacon::LEN].copy_from_slice(&n.status(board).await.encode());
-            b[beacon::LEN] = radio as u8;
-            b[beacon::LEN + 1..beacon::LEN + 5].copy_from_slice(&n.radio_errors.to_le_bytes());
-            b[beacon::LEN + 5..].copy_from_slice(&(n.duty.used_ms(Instant::now()) as u32).to_le_bytes());
+            b[..status::LEN].copy_from_slice(&n.status(board).await.encode());
+            b[status::LEN] = radio as u8;
+            b[status::LEN + 1..status::LEN + 5].copy_from_slice(&n.radio_errors.to_le_bytes());
+            b[status::LEN + 5..].copy_from_slice(&(n.duty.used_ms(Instant::now()) as u32).to_le_bytes());
             let transport = settings::get().transport.then(|| {
                 let mut t = [0u8; host::TRANSPORT_INFO_LEN];
                 t[1..17].copy_from_slice(n.transport.id().unwrap_or(&[0; 16]));
@@ -481,9 +477,9 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // every BATT_CHECK_S) proves the main loop is alive.
         board.feed_watchdog();
         check_host(board);
-        node.run_transport(board, s).await;
+        node.run_reticulum(board, s).await;
 
-        // Something queued (received, beacon, `send`): start the back-off.
+        // Something queued (received, ours, `send`): start the back-off.
         if !s.csma && deadline.is_none() && !node.queue.is_empty() {
             deadline = Some(Instant::now() + node.rng.delay());
         }
@@ -494,11 +490,11 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
             (Some(d), None) => Some(d),
             (None, f) => f,
         };
-        // ...or the next beacon, battery check or transport packet,
+        // ...or the next battery check, announce or transport packet,
         // whichever comes first.
-        let transport = if node.transport_ready(s) { node.transport.next() } else { None };
-        let own = if node.transport_ready(s) { node.transport.next_own() } else { None };
-        let wake = [own, tx_wake, node.beacons.next(), node.battery.next_check(), node.next_stats, node.next_sample, transport]
+        let transport = if s.transport && node.can_queue() { node.transport.next() } else { None };
+        let own = if node.can_queue() { node.transport.next_own() } else { None };
+        let wake = [own, tx_wake, node.battery.next_check(), node.next_stats, node.next_sample, transport]
             .into_iter()
             .flatten()
             .min();
@@ -558,10 +554,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                 if node.next_stats.is_some_and(|t| Instant::now() >= t) {
                     send_rnode_stats(lora, node, board, in_flight_until.is_some() || s.csma).await?;
                 }
-                // Beacon / battery check due (the radio keeps receiving meanwhile).
-                if node.beacons.next().is_some_and(|b| Instant::now() >= b) {
-                    node.queue_beacon(board).await;
-                }
+                // Battery check due (the radio keeps receiving meanwhile).
                 if node.battery.next_check().is_some_and(|b| Instant::now() >= b) {
                     node.check_battery(board).await;
                 }
@@ -614,7 +607,11 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
     let rx_params = lora.create_rx_packet_params(s.rx_preamble_used(), implicit, max_len, CRC_ON, IQ_INVERTED, &mdl)?;
     let mut tx_params = lora.create_tx_packet_params(s.tx_preamble, implicit, CRC_ON, IQ_INVERTED, &mdl)?;
     let mut buf = [0u8; 255];
-    node.beacons.apply(s.beacon_interval_s, Instant::now());
+    // An RNode host's settings are only for the radio.
+    if !rnode::active() {
+        node.transport.set_routing(s.transport);
+        node.transport.set_announce(s.announce, Instant::now());
+    }
     // RNode mode: report the radio timing now, channel statistics every second.
     node.next_stats = rnode::active().then(Instant::now);
     node.noise.reset();
@@ -629,7 +626,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
     }
 
     loop {
-        // Low-battery cutoff armed and the final beacon (and anything else
+        // Low-battery cutoff armed and the last announce (and anything else
         // queued) has been sent: power down until the battery recovers.
         if node.battery.shutdown_pending && node.queue.is_empty() {
             low_power(lora, node, board).await?;
@@ -838,12 +835,12 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     let now = Instant::now();
     node.battery.start(now);
     // Announce we're back soon, like after a boot.
-    node.beacons.soon(effective().map_or(0, |s| s.beacon_interval_s), now);
+    node.transport.plan_announce(now + Duration::from_secs(ANNOUNCE_FIRST_S));
     Ok(())
 }
 
 /// Is the console's host gone without telling? Then back to normal operation
-/// (repeating, transport, beacons). Called at least every minute.
+/// (repeating, transport, announces). Called at least every minute.
 fn check_host<B: Board>(board: &B) {
     // Without USB power there's nobody on the console.
     if board.usb_powered() == Some(false) {
@@ -884,7 +881,6 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
     let mut node = Node::new(seed, transport);
     // rnodeconf shows the node id as the device serial number.
     rnode::set_serial(board.node_id());
-    // The first beacon is scheduled by `session` from the current settings.
     node.battery.start(Instant::now());
     loop {
         if effective().is_none() {
@@ -906,13 +902,37 @@ pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>
 mod tests {
     use super::*;
 
+    fn record(node_id: u32, battery_mv: Option<u16>, uptime_s: u32, n: u32) -> Status {
+        let reset = status::ResetInfo { reason: status::ResetReason::Unknown, watchdog_resets: n as u16 };
+        let stats = Stats {
+            rx_ok: n,
+            tx: n,
+            dup: n,
+            crc_err: n,
+            header_err: n,
+            queue_full: n,
+            cad_busy: n,
+            lowbatt_shutdowns: n,
+            lowbatt_s: n,
+            duty_drops: n,
+        };
+        Status { firmware: [0, 4, 0], node_id, uptime_s, battery_mv, temp_quarter_c: Some(-160), reset, stats }
+    }
+
     #[test]
-    fn longest_own_name_fits() {
-        let day = Instant::from_secs(9999 * 86400);
-        assert_eq!(own_name(0x12ab, Some(3909), day).as_str(), "loratool 000012ab 3.90V up 9999d");
-        assert_eq!(own_status(Some(3909), day, u32::MAX).as_str(), "battery 3.90 V\nup 9999d 0h 0m\n4294967295 packets forwarded");
-        assert_eq!(own_status(None, Instant::from_secs(93_784), 5).as_str(), "battery unknown\nup 1d 2h 3m\n5 packets forwarded");
-        assert_eq!(own_name(1, None, Instant::from_secs(0)).as_str(), "loratool 00000001 up 0d");
+    fn own_texts() {
+        let r = record(0x12ab, Some(3909), 9999 * 86400, 0);
+        assert_eq!(own_name(&r).as_str(), "loratool 000012ab 3.90V up 9999d");
+        assert_eq!(own_name(&record(1, None, 0, 0)).as_str(), "loratool 00000001 up 0d");
+        assert_eq!(
+            own_status(&Status { temp_quarter_c: None, ..record(1, None, 93_784, 0) }, 5).as_str(),
+            "battery unknown\nup 1d 2h 3m\nreset: unknown, 0 by watchdog\nreceived 0, sent 0, forwarded 5\n\
+             bad: CRC 0, header 0, duplicate 0\ndropped: queue 0, duty 0\nchannel busy 0\nlow battery 0, off 0 s"
+        );
+        // The longest one isn't cut short.
+        let r = record(1, Some(u16::MAX), u32::MAX, 99_999_999);
+        let text = own_status(&r, 99_999_999);
+        assert!(text.starts_with("battery 65.53 V, -40 °C\nup 49710d 6h 28m\n") && text.ends_with("off 99999999 s"));
     }
 
     #[test]

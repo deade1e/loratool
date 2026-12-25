@@ -6,7 +6,8 @@ and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
 - **RNode modem** over USB or Bluetooth LE: [Reticulum](https://reticulum.network/) and other RNode software
   use it as their radio, interoperating with real RNodes (see [RNode mode](#rnode-mode-reticulum)).
 - **Listener**: logs every frame on a LoRa channel as a machine-readable line, and sends text.
-- **Status beacons**: battery, temperature, uptime and counters, to monitor nodes you can't reach.
+- **Its own Reticulum address**: every board announces itself with battery, uptime and counters, to monitor
+  nodes you can't reach, and answers `status` in messaging apps.
 - **Blind repeater** (optional, `loratool.py PORT set repeat on`): forwards any LoRa protocol on the channel
   unchanged; tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
   RNode / Reticulum.
@@ -14,7 +15,7 @@ and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
   interface. Learns paths from announces, answers path requests, forwards packets, links and proofs
 
 Built mainly for unattended solar nodes: low-battery cutoff with automatic recovery, a
-hardware watchdog, a duty-cycle limit and periodic beacons.
+hardware watchdog, a duty-cycle limit and periodic announces.
 
 ## RNode mode (Reticulum)
 
@@ -37,7 +38,7 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   console then carries only binary KISS frames (logs are off). It returns to
   normal on the host's `LEAVE`, when the port is closed (Faketec) or on reboot.
 - While in RNode mode the host owns the radio settings (never saved), and repeating and
-  beacons pause. With an RNode host (one that sends DETECT, like Reticulum), packets up to
+  announces pause. With an RNode host (one that sends DETECT, like Reticulum), packets up to
   508 bytes get RNode's 1-byte header and are split over two LoRa frames exactly like a
   real RNode, so loratool boards and RNodes interoperate. Plain KISS programs (no DETECT)
   get raw frames instead, like any KISS modem: their bytes go on air unchanged (up to 255),
@@ -108,19 +109,19 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 | | |
 |---|---|
-| **Status beacon** | Every 30 min (and 60 s after boot) a 61-byte `LRB` frame with firmware version, node id, uptime, battery mV, temperature, reboot cause, watchdog resets, low-battery shutdowns and traffic counters. Decoding it is the client's job. |
-| **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a final beacon, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it, nor does any reading while on USB power (nRF52 boards only: the Heltec can't tell). A Faketec without the divider resistors reports the battery as unknown and has no cutoff. |
+| **Announces** | Every 2 hours (and 60 s after boot) the board announces its own address, repeater or transport node alike, so apps list it with node id, battery and days up as its name. The announce also has version, temperature, reboot cause and a few counters ([format](#data-in-the-announce)). Needs `set announce on` or `allow add` once per board, to calculate its proof of work. |
+| **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a last announce, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it, nor does any reading while on USB power (nRF52 boards only: the Heltec can't tell). A Faketec without the divider resistors reports the battery as unknown and has no cutoff. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
-| **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is in `loratool.py info` and the status beacon. |
+| **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is in `loratool.py info` and the announce. |
 | **USB logging** | Failures (radio init, radio errors, panics) and battery events, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
 | **Portable core** | All radio logic is a `no_std` crate generic over any lora-phy radio. A new board only needs pins, a battery reading and a log backend. |
 
 ## Radio settings
 
 **Repeating is a setting, off by default**: `loratool.py PORT set repeat on` turns a board into
-the repeater described above. With it off, the board listens, logs every frame and decodes
-beacons, but only transmits its own status beacon (if `beacon` is on).
+the repeater described above. With it off, the board listens, and only transmits its
+own announces and answers (see `announce`).
 
 **There are no built-in network settings.** A fresh board keeps its radio off until you
 pick a network with `tools/loratool.py` (`preset <name>`, or `set` freq, bw, sf and cr;
@@ -153,8 +154,8 @@ nice!nano-clone nRF52840 with one of two SX1262 modules:
 Pins (same for both): SCK P1.11, MISO P0.02, MOSI P1.15, NSS P1.13, RESET P0.09, BUSY P0.29,
 DIO1 P0.10, RXEN P0.17, DIO2 as RF switch, battery on P0.31 through a 2× 1 MΩ divider.
 
-> ⚠️ **Attach the antenna before powering the board.** It transmits within a minute of boot
-> (first beacon), and transmitting without an antenna can damage the radio.
+> ⚠️ **Attach the antenna before powering the board.** Once configured it transmits within a minute
+> of boot (first announce), and transmitting without an antenna can damage the radio.
 
 ### Heltec WiFi LoRa 32 V3
 
@@ -175,7 +176,7 @@ loratool-core/              portable no_std library
   src/node.rs               main loop: owns radio + board, listen → back-off → CAD → TX
   src/repeater.rs           blind repeater: dedup, forward or not
   src/rns/                  Reticulum transport mode: packets, identities, announces, paths
-  src/beacon.rs             status beacon format and schedule
+  src/status.rs             status record for the host, short version for announces
   src/battery.rs            low-battery cutoff decisions
   src/board.rs              `Board` trait a board crate implements
   src/host.rs               console input: KISS frames from the host, requests to the node
@@ -208,7 +209,7 @@ cargo build --release                      # HT-RA62
 cargo build --release --features ra01sh    # RA-01SH
 ```
 
-Host tests for the beacon format:
+Host tests:
 
 ```sh
 cd loratool-core && cargo test
@@ -264,8 +265,8 @@ so they survive reboots and firmware updates; `--no-save` (before the command) o
 ```
 $ tools/loratool.py /dev/ttyACM0 show
 freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 txpre=16 rxpre=32 power=22 dBm ...
-$ tools/loratool.py /dev/ttyACM0 set beacon 3600 repeat on
-saved: ... beacon=3600s repeat=on ...
+$ tools/loratool.py /dev/ttyACM0 set announce on repeat on
+saved: ... announce=on repeat=on ...
 ```
 
 | Command | |
@@ -276,7 +277,7 @@ saved: ... beacon=3600s repeat=on ...
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` |
 | `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to 248 bytes); a client on the receiving side shows the text |
-| `allow add <address>` / `remove <address>` / `list` | contacts (LXMF addresses) a transport node trusts for the time, and whose messages it reads. With at least one, it announces its own address every 2 hours, with node id, battery and days up as its name, so apps list it. The board has no clock: after a boot it waits for an announce from one of them. Announces are public. Write it `status` to get battery, uptime and packets forwarded; it can't answer apps that require a proof of work from senders. Long messages and attachments aren't received |
+| `allow add <address>` / `remove <address>` / `list` | contacts (LXMF addresses) the node trusts for the time, and whose messages it reads. The board has no clock: until it hears an announce from one of them, its own announces carry the seconds since boot, and who still knows it from before ignores them. Write it `status` to get battery, uptime and all the counters; it can't answer apps that require a proof of work from senders. Long messages and attachments aren't received |
 | `clear` | unset everything, radio off (and erase the stored settings) |
 | `save` | store the current settings in flash (page `0xF3000` on the Faketec) |
 | `reboot` | restart |
@@ -290,17 +291,16 @@ saved: ... beacon=3600s repeat=on ...
 | `sync <byte>` | legacy sync word, e.g. `0x12` |
 | `txpre <n>` / `rxpre <n>` | preamble symbols sent / expected. `rxpre` must not be shorter than what the senders use, or most of their frames can be missed (worst when it's 3 to 7 symbols short); longer is fine. Default **16** / **32**. With `transport on` it is raised to the RNode value automatically |
 | `power <dBm>` | -9..22 |
-| `beacon <s\|off>` | seconds between status beacons |
+| `announce <on\|off>` | announce the node's own address every 2 hours. Announces are public. Default **on**, but silent until its proof of work is calculated: `set announce on` (or `allow add`) does it, once per board |
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
 | `transport <on\|off>` | Reticulum transport node, instead of `repeat` (experimental). Default **off** |
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
-| `confirm <off\|contacts\|on>` | a transport node confirms messages sent to its own address, and apps show "delivered". `contacts`: only from the allowed ones (see `allow`). `on`: anything from anyone, at most one every 5 s. Default **off** |
+| `confirm <off\|contacts\|on>` | the node confirms messages sent to its own address, and apps show "delivered". `contacts`: only from the allowed ones (see `allow`). `on`: anything from anyone, at most one every 5 s. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS
-mode. Repeating, transport and beacons pause, frames arriving in that moment can be missed,
-and the beacon timer starts over. Now and then is fine; don't poll a working repeater in a
+mode. Repeating, transport and announces pause, and frames arriving in that moment can be missed. Now and then is fine; don't poll a working repeater in a
 loop.
 
 ## Logs
@@ -315,26 +315,24 @@ watchdog not started, panics) and battery events; a healthy board is silent. Sta
 [RNode mode](#rnode-mode-reticulum)), and `loratool.py info` shows the counters (received,
 sent, CRC/header errors, duplicates, CAD back-offs, duty-cycle drops, airtime...).
 
-## Status beacon format
+## Data in the announce
 
-61 bytes, little-endian:
+A fifth value in LXMF's msgpack list, which apps ignore: a byte string of 12 bytes,
+little-endian. Small enough that the announce still fits in one LoRa frame when another
+transport node adds its id. Node id, battery and days up are in the name.
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 3 | magic `LRB` |
-| 3 | 3 | firmware version (major, minor, patch) |
-| 6 | 4 | node id (nRF FICR device id) |
-| 10 | 4 | uptime, s |
-| 14 | 2 | battery mV (`0xFFFF` = unknown) |
-| 16 | 4×7 | rx ok, tx, dropped dup, CRC error, header error, queue full, CAD busy |
-| 44 | 2 | temperature, 0.25 °C units (`0x7FFF` = unknown) |
-| 46 | 1 | last reboot cause: 0 unknown, 1 power-on, 2 pin, 3 watchdog, 4 software, 5 lockup |
-| 47 | 2 | watchdog resets since power-on |
-| 49 | 4 | low-battery shutdowns since boot |
-| 53 | 4 | seconds spent in low-battery shutdown since boot |
-| 57 | 4 | frames not sent because of the duty-cycle limit |
+| 0 | 3 | firmware version (major, minor, patch) |
+| 3 | 1 | temperature, °C, signed (-128 = unknown) |
+| 4 | 1 | last reboot cause: 0 unknown, 1 power-on, 2 pin, 3 watchdog, 4 software, 5 lockup |
+| 5 | 1 | watchdog resets since power-on |
+| 6 | 2 | frames received (wraps around) |
+| 8 | 2 | frames sent (wraps around) |
+| 10 | 1 | frames not sent: queue full or duty-cycle limit |
+| 11 | 1 | low-battery shutdowns since boot |
 
-The layout is identified by the firmware version: loratool's, from `version` in
+One-byte counters stop at 255. The version is loratool's, from `version` in
 `loratool-core/Cargo.toml` (the same on every board). Bump it for every firmware you deploy.
 
 ## Testing with real nodes
