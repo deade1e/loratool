@@ -42,19 +42,6 @@ pub trait Board {
     /// board. Called at least every `WATCHDOG_FEED_S`. Default: no watchdog.
     fn feed_watchdog(&mut self) {}
 
-    /// Called after the radio has been put to sleep by the low-battery
-    /// cutoff: switch off whatever the board can while still keeping a timer
-    /// running (the node wakes periodically to re-check the battery).
-    /// Default: nothing.
-    fn enter_low_power(&mut self) -> impl Future<Output = ()> {
-        async {}
-    }
-
-    /// Undo [`Board::enter_low_power`] before the radio is re-initialised.
-    fn exit_low_power(&mut self) -> impl Future<Output = ()> {
-        async {}
-    }
-
     /// Store complete settings in non-volatile memory, or erase the stored
     /// settings when `s` is incomplete (the board then boots unconfigured).
     fn save_settings(&mut self, s: &Settings) -> impl Future<Output = Result<(), ()>>;

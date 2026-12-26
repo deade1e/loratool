@@ -58,8 +58,6 @@ pub struct Faketec {
     pub adc: Saadc<'static, 1>,
     /// Owns the clocks and the temperature sensor.
     pub mpsl: &'static MultiprotocolServiceLayer<'static>,
-    /// Keeps the 32 MHz crystal running (USB needs it) while held.
-    pub hfclk: Option<Hfclk>,
     /// `None` if the watchdog couldn't be started (see `main.rs`).
     pub wdt: Option<WatchdogHandle>,
     /// From `reset_info_at_boot`.
@@ -114,10 +112,6 @@ impl loratool_core::Board for Faketec {
         node_id()
     }
 
-    /// The main remaining draw once the radio sleeps is the 32 MHz crystal
-    /// (forced on at boot for USB, a few hundred uA). Stop it unless USB is
-    /// plugged in; the CPU then idles on the internal clock with only the
-    /// 32 kHz timer running, waking for the periodic battery check.
     fn feed_watchdog(&mut self) {
         if let Some(w) = &mut self.wdt {
             w.pet();
@@ -127,18 +121,6 @@ impl loratool_core::Board for Faketec {
     /// VBUS (5 V from the USB connector) present, per the nRF52's own detector.
     fn usb_powered(&self) -> Option<bool> {
         Some(pac::POWER.usbregstatus().read().vbusdetect())
-    }
-
-    async fn enter_low_power(&mut self) {
-        if !pac::POWER.usbregstatus().read().vbusdetect() {
-            self.hfclk = None;
-        }
-    }
-
-    async fn exit_low_power(&mut self) {
-        if self.hfclk.is_none() {
-            self.hfclk = start_hfclk(self.mpsl).await;
-        }
     }
 
     async fn temperature_quarter_c(&mut self) -> Option<i16> {
@@ -170,14 +152,6 @@ impl Faketec {
 
 pub fn node_id() -> u32 {
     pac::FICR.deviceid(0).read()
-}
-
-/// Start the 32 MHz crystal and wait until it runs; it stops when the
-/// returned guard is dropped (unless Bluetooth needs it).
-pub async fn start_hfclk(mpsl: &MultiprotocolServiceLayer<'static>) -> Option<Hfclk> {
-    let guard = mpsl.request_hfclk().await.ok()?;
-    Hfclk::wait().await.ok()?;
-    Some(guard)
 }
 
 // ---- Reset reason and watchdog-reset counter ----
@@ -248,7 +222,7 @@ use embassy_nrf::rng::Rng;
 use loratool_core::ble;
 use loratool_core::rns::identity;
 use loratool_core::rns::own;
-use nrf_mpsl::{Flash, Hfclk, MultiprotocolServiceLayer};
+use nrf_mpsl::{Flash, MultiprotocolServiceLayer};
 use loratool_core::settings::Settings;
 
 /// One 4 KB flash page just below the UF2 bootloader (0xF4000), excluded

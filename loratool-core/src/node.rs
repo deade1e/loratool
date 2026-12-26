@@ -844,7 +844,6 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
     let slept_since = Instant::now();
     lora.sleep(false).await?;
     crate::ble::suspend(true);
-    board.enter_low_power().await;
     loop {
         // Wait in chunks so the watchdog is fed; still serve the host.
         for _ in 0..BATT_SLEEP_CHECK_S.div_ceil(WATCHDOG_FEED_S) {
@@ -861,7 +860,6 @@ async fn low_power<RK: RadioKind, DLY: DelayNs, B: Board>(
         }
         info!("still low: {:?} mV", mv);
     }
-    board.exit_low_power().await;
     crate::ble::suspend(false);
     node.stats.lowbatt_s = node.stats.lowbatt_s.saturating_add(slept_since.elapsed().as_secs() as u32);
     lora.init().await?;

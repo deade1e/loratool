@@ -36,6 +36,7 @@ use loratool_core::{Node, ble, settings};
 use nrf_mpsl::MultiprotocolServiceLayer;
 use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
+use usblog::UsbPower;
 
 // Hook hardware interrupt vectors to the Embassy drivers that need them.
 // Each driver wakes its pending futures from its interrupt handler.
@@ -97,7 +98,7 @@ fn build_ble(
 async fn main(spawner: Spawner) {
     // Clocks: the 32 kHz clock (used by the timer) comes from the internal RC
     // oscillator, which avoids depending on the ProMicro's 32 kHz crystal.
-    // The 32 MHz crystal is started through MPSL below.
+    // The 32 MHz crystal only runs while USB (`UsbPower`) or Bluetooth needs it.
     // `Debug::NotConfigured` = don't touch the chip's debug-lock (APPROTECT)
     // settings in UICR (on-chip config flash).
     let mut cfg = embassy_nrf::config::Config::default();
@@ -149,8 +150,6 @@ async fn main(spawner: Spawner) {
             .expect("MPSL"),
     );
     spawner.spawn(mpsl_task(mpsl).unwrap());
-    // USB needs the precise external 32 MHz crystal.
-    let hfclk = start_hfclk(mpsl).await;
 
     // Radio settings saved with `loratool.py`, else defaults.
     let mut flash = nrf_mpsl::Flash::take(mpsl, p.NVMC);
@@ -166,7 +165,7 @@ async fn main(spawner: Spawner) {
     usblog::init();
     // RNode mode reports an nRF52 to the host.
     loratool_core::rnode::set_platform(loratool_core::rnode::Platform::Nrf52);
-    let driver = Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
+    let driver = Driver::new(p.USBD, Irqs, UsbPower::new(HardwareVbusDetect::new(Irqs), mpsl));
     spawner.spawn(usblog::usb_task(driver).unwrap());
     if wdt_handle.is_none() {
         warn!("boot: watchdog NOT started (left running by the previous firmware), it will reboot us once");
@@ -198,7 +197,7 @@ async fn main(spawner: Spawner) {
     ch.time = saadc::Time::_40US;
     let adc = saadc::Saadc::new(p.SAADC, Irqs, adc_cfg, [ch]);
     adc.calibrate().await;
-    let mut board = Faketec { adc, mpsl, hfclk, wdt: wdt_handle, reset: reset_info, flash, identity };
+    let mut board = Faketec { adc, mpsl, wdt: wdt_handle, reset: reset_info, flash, identity };
 
     // ProMicro: P0.13 switches the external 3V3 rail. Turn it on and give the
     // radio a moment to power up. Kept in a variable so the pin isn't released.

@@ -10,11 +10,12 @@
 //!
 //! Input: received bytes are passed to `loratool_core::host::Input`.
 
+use core::cell::Cell;
 use core::fmt::Write as _;
 use embassy_futures::join::join3;
 use embassy_futures::select::{Either3, select3};
 use embassy_nrf::usb::Driver;
-use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
+use embassy_nrf::usb::vbus_detect::{HardwareVbusDetect, VbusDetect};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::pipe::Pipe;
 use embassy_time::Timer;
@@ -22,6 +23,7 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
 use loratool_core::rnode;
 use loratool_core::host::Input;
+use nrf_mpsl::{Hfclk, MultiprotocolServiceLayer};
 use static_cell::StaticCell;
 
 // `CriticalSectionRawMutex` = safe to touch from any task or interrupt
@@ -75,7 +77,42 @@ pub fn init() {
     }
 }
 
-type UsbDriver = Driver<'static, HardwareVbusDetect>;
+/// USB cable detection that also runs the 32 MHz crystal: USB needs it, and
+/// without a cable it would only waste power (Bluetooth starts it by itself).
+pub struct UsbPower {
+    vbus: HardwareVbusDetect,
+    mpsl: &'static MultiprotocolServiceLayer<'static>,
+    /// The crystal runs while this is held.
+    crystal: Cell<Option<Hfclk>>,
+}
+
+impl UsbPower {
+    pub fn new(vbus: HardwareVbusDetect, mpsl: &'static MultiprotocolServiceLayer<'static>) -> Self {
+        Self { vbus, mpsl, crystal: Cell::new(None) }
+    }
+}
+
+impl VbusDetect for UsbPower {
+    /// The driver asks at every USB event, so also when the cable goes.
+    fn is_usb_detected(&self) -> bool {
+        let detected = self.vbus.is_usb_detected();
+        if !detected {
+            self.crystal.set(None);
+        }
+        detected
+    }
+
+    /// The driver shows up on the bus only after this.
+    async fn wait_power_ready(&mut self) -> Result<(), ()> {
+        self.vbus.wait_power_ready().await?;
+        if self.crystal.get_mut().is_none() {
+            self.crystal.set(Some(self.mpsl.request_hfclk().await.map_err(|_| ())?));
+        }
+        Hfclk::wait().await.map_err(|_| ())
+    }
+}
+
+type UsbDriver = Driver<'static, UsbPower>;
 
 #[embassy_executor::task]
 pub async fn usb_task(driver: UsbDriver) {
