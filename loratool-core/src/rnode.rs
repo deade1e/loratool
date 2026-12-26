@@ -531,10 +531,7 @@ fn normalize(s: &mut State) {
     s.settings.repeat = false;
     s.settings.announce = false;
     if s.settings.is_complete() {
-        let pre = rnode_preamble(&s.settings);
-        s.settings.tx_preamble = pre;
-        // At least the default: other senders may not use RNode's length.
-        s.settings.rx_preamble = pre.max(crate::config::DEFAULT_RX_PREAMBLE);
+        s.settings.preamble = rnode_preamble(&s.settings);
     }
 }
 
@@ -881,7 +878,7 @@ pub(crate) fn frames(packet: &[u8], random: u8, raw: bool) -> heapless::Vec<heap
 
 /// Time on air of a packet of `len` bytes, sent as [`frames`] does.
 pub(crate) fn airtime_ms(s: &Settings, len: usize) -> u64 {
-    let frame = |data: usize| s.airtime_us(data as u32 + 1, s.tx_preamble);
+    let frame = |data: usize| s.airtime_us(data as u32 + 1, s.tx_preamble());
     let us = if len > SINGLE_DATA { frame(SINGLE_DATA) + frame(len - SINGLE_DATA) } else { frame(len) };
     us.div_ceil(1000)
 }
@@ -964,7 +961,7 @@ fn phy_stats(s: &Settings) -> [u8; 12] {
     let sym_ms = (1u32 << s.sf) as f32 / s.bandwidth_hz as f32 * 1000.0;
     let lst = (sym_ms * 1000.0).min(u16::MAX as f32) as u16;
     let lsr = (s.bandwidth_hz >> s.sf).min(u16::MAX as u32) as u16;
-    let prs = s.tx_preamble;
+    let prs = s.tx_preamble();
     let prt = libm_ceil(prs as f32 * sym_ms).min(u16::MAX as f32) as u16;
     let t = crate::csma::timing(s);
     let (cst, dft) = (t.slot_ms, t.difs_ms);
@@ -1060,7 +1057,7 @@ mod tests {
     fn phy_stats_like_rnode() {
         // SF8 / 62.5 kHz / CR 4/5, preamble 18: symbol 4.096 ms, 244 baud,
         // preamble 74 ms, CSMA slot 49 ms, DIFS 98 ms.
-        let s = Settings { sf: 8, bandwidth_hz: 62_500, cr: 5, tx_preamble: 18, ..Settings::UNCONFIGURED };
+        let s = Settings { sf: 8, bandwidth_hz: 62_500, cr: 5, preamble: 18, ..Settings::UNCONFIGURED };
         let p = phy_stats(&s);
         let v: heapless::Vec<u16, 6> = p.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         assert_eq!(v.as_slice(), &[4096, 244, 18, 74, 49, 98]);

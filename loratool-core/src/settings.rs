@@ -36,9 +36,9 @@ pub struct Settings {
     pub cr: u8,
     /// Legacy one-byte sync word (0x12 private, 0x34 LoRaWAN public, ...).
     pub sync_word: u8,
-    pub tx_preamble: u16,
-    /// Symbols the receiver expects; see [`Self::rx_preamble_used`].
-    pub rx_preamble: u16,
+    /// Preamble symbols the network uses; see [`Self::tx_preamble`] and
+    /// [`Self::rx_preamble`].
+    pub preamble: u16,
     /// SX1262 output power, -9..=22 dBm.
     pub tx_power_dbm: i8,
     /// Announce our own Reticulum address (see `rns::own`).
@@ -70,8 +70,7 @@ impl Settings {
         sf: 0,
         cr: 0,
         sync_word: DEFAULT_SYNC_WORD,
-        tx_preamble: DEFAULT_TX_PREAMBLE,
-        rx_preamble: DEFAULT_RX_PREAMBLE,
+        preamble: DEFAULT_PREAMBLE,
         tx_power_dbm: DEFAULT_TX_POWER_DBM,
         announce: true,
         repeat: false,
@@ -100,8 +99,8 @@ impl Settings {
         if self.cr != 0 && !(5..=8).contains(&self.cr) {
             return Err("cr must be 5..8 (4/5..4/8)");
         }
-        if !(6..=1000).contains(&self.tx_preamble) || !(6..=1000).contains(&self.rx_preamble) {
-            return Err("preambles must be 6..1000 symbols");
+        if !(6..=1000).contains(&self.preamble) {
+            return Err("preamble must be 6..1000 symbols");
         }
         if !(-9..=22).contains(&self.tx_power_dbm) {
             return Err("power must be -9..22 dBm");
@@ -112,8 +111,8 @@ impl Settings {
         if self.duty_percent > 100 {
             return Err("duty must be 1..100 percent, or off");
         }
-        if self.is_complete() && self.airtime_us(255, self.tx_preamble) > MAX_FRAME_S * 1_000_000 {
-            return Err("a frame could take over 280 s: lower txpre or sf, or raise bw");
+        if self.is_complete() && self.airtime_us(255, self.tx_preamble()) > MAX_FRAME_S * 1_000_000 {
+            return Err("a frame could take over 280 s: lower preamble or sf, or raise bw");
         }
         Ok(())
     }
@@ -167,11 +166,18 @@ impl Settings {
         ((s & 0xF0) << 8) | 0x0400 | ((s & 0x0F) << 4) | 0x0004
     }
 
+    /// Preamble length to send. A transport node talks to RNodes and uses
+    /// theirs; otherwise the setting decides.
+    pub fn tx_preamble(&self) -> u16 {
+        if self.transport && self.is_complete() { crate::rnode::rnode_preamble(self) } else { self.preamble }
+    }
+
     /// Preamble length the receiver is set to. It must not be shorter than the
-    /// senders', or some of their frames are missed. A transport node talks to
-    /// RNodes, so there it's at least theirs; otherwise the setting decides.
-    pub fn rx_preamble_used(&self) -> u16 {
-        if self.transport { self.rx_preamble.max(crate::rnode::rnode_preamble(self)) } else { self.rx_preamble }
+    /// senders', or some of their frames are missed, while longer is fine: so
+    /// the longest of ours, RNode's and `MIN_RX_PREAMBLE`.
+    pub fn rx_preamble(&self) -> u16 {
+        let rnode = if self.is_complete() { crate::rnode::rnode_preamble(self) } else { 0 };
+        self.preamble.max(rnode).max(MIN_RX_PREAMBLE)
     }
 
     // ---- Airtime ----
@@ -200,7 +206,7 @@ impl Settings {
     /// long: the longest possible frame plus margin. After that we assume a
     /// false detection.
     pub fn rx_guard_ms(&self) -> u64 {
-        self.airtime_us(255, self.rx_preamble_used()) / 1000 + 200
+        self.airtime_us(255, self.rx_preamble()) / 1000 + 200
     }
 
     // ---- Flash storage ----
@@ -222,8 +228,9 @@ impl Settings {
         b[13] = self.cr;
         b[14] = self.sync_word;
         b[15] = self.tx_power_dbm as u8;
-        b[16..18].copy_from_slice(&self.tx_preamble.to_le_bytes());
-        b[18..20].copy_from_slice(&self.rx_preamble.to_le_bytes());
+        b[16..18].copy_from_slice(&self.preamble.to_le_bytes());
+        // Not read any more; older versions had a setting for it.
+        b[18..20].copy_from_slice(&self.rx_preamble().to_le_bytes());
         b[20..24].copy_from_slice(&if self.announce { ANNOUNCE_ON } else { 0 }.to_le_bytes());
         b[24] = self.repeat as u8 | (self.transport as u8) << 1;
         b[25] = self.duty_percent;
@@ -259,8 +266,7 @@ impl Settings {
             cr: b[13],
             sync_word: b[14],
             tx_power_dbm: b[15] as i8,
-            tx_preamble: u16::from_le_bytes([b[16], b[17]]),
-            rx_preamble: u16::from_le_bytes([b[18], b[19]]),
+            preamble: u16::from_le_bytes([b[16], b[17]]),
             announce: u32_at(20) != 0,
             repeat: b[24] & 1 != 0,
             transport: b[24] & 2 != 0,
@@ -297,8 +303,8 @@ impl core::fmt::Display for Settings {
         }
         write!(
             f,
-            " sync=0x{:02x} txpre={} rxpre={} power={} dBm",
-            self.sync_word, self.tx_preamble, self.rx_preamble, self.tx_power_dbm
+            " sync=0x{:02x} preamble={} power={} dBm",
+            self.sync_word, self.tx_preamble(), self.tx_power_dbm
         )?;
         let onoff = |b: bool| if b { "on" } else { "off" };
         write!(f, " announce={}", onoff(self.announce))?;
@@ -361,24 +367,38 @@ mod tests {
     /// Longer than the watchdog's timeout: the board would reboot mid-frame.
     #[test]
     fn endless_frames_are_refused() {
-        let slowest = Settings { bandwidth_hz: 7_810, sf: 12, cr: 8, tx_preamble: 32, ..EU_NARROW };
+        let slowest = Settings { bandwidth_hz: 7_810, sf: 12, cr: 8, preamble: 32, ..EU_NARROW };
         assert_eq!(slowest.validate(), Ok(()));
-        assert!(Settings { tx_preamble: 1000, ..slowest }.validate().is_err());
-        assert_eq!(Settings { tx_preamble: 1000, bandwidth_hz: 62_500, ..slowest }.validate(), Ok(()));
+        assert!(Settings { preamble: 1000, ..slowest }.validate().is_err());
+        assert_eq!(Settings { preamble: 1000, bandwidth_hz: 62_500, ..slowest }.validate(), Ok(()));
         // Incomplete: can't be computed yet.
-        assert_eq!(Settings { tx_preamble: 1000, bandwidth_hz: 0, ..slowest }.validate(), Ok(()));
+        assert_eq!(Settings { preamble: 1000, bandwidth_hz: 0, ..slowest }.validate(), Ok(()));
     }
 
     #[test]
-    fn rx_preamble_automatic_in_transport_mode() {
-        let s = Settings { bandwidth_hz: 250_000, rx_preamble: 16, ..EU_NARROW };
-        assert_eq!(s.rx_preamble_used(), 16);
-        assert_eq!(Settings { repeat: true, ..s }.rx_preamble_used(), 16);
+    fn preamble_lengths() {
+        let s = Settings { bandwidth_hz: 250_000, ..EU_NARROW };
+        assert_eq!((s.tx_preamble(), s.rx_preamble()), (16, 32));
+        let long = Settings { preamble: 40, ..s };
+        assert_eq!((long.tx_preamble(), long.rx_preamble()), (40, 40));
+        // Transport: what RNodes send.
         let t = Settings { transport: true, ..s };
-        assert_eq!(t.rx_preamble_used(), 24);
-        assert_eq!(Settings { bandwidth_hz: 62_500, ..t }.rx_preamble_used(), 18);
-        // A longer setting is kept.
-        assert_eq!(Settings { rx_preamble: 32, ..t }.rx_preamble_used(), 32);
+        assert_eq!((t.tx_preamble(), t.rx_preamble()), (24, 32));
+        // RNodes' is longer than the minimum: we can hear them in any mode.
+        let fast = Settings { bandwidth_hz: 500_000, ..s };
+        assert_eq!((fast.tx_preamble(), fast.rx_preamble()), (16, 47));
+        let unset = Settings { transport: true, ..Settings::UNCONFIGURED };
+        assert_eq!((unset.tx_preamble(), unset.rx_preamble()), (16, 32));
+    }
+
+    /// Saved by a version that had a setting for the receive length.
+    #[test]
+    fn stored_receive_preamble_is_ignored() {
+        let mut b = EU_NARROW.to_bytes();
+        b[18] = 24;
+        let sum = crate::hash(&b[..28]);
+        b[28..].copy_from_slice(&sum.to_le_bytes());
+        assert_eq!(Settings::from_bytes(&b), Some(EU_NARROW));
     }
 
     /// `tools/loratool.py` builds the same bytes (its `encode`); if this

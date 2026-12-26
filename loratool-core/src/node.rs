@@ -259,7 +259,7 @@ impl Node {
     /// The chip reports both in quarter units, hence the `/ 4.0`.
     fn on_rx(&mut self, buf: &[u8], rssi_q: i16, snr_q: i16, s: &Settings) {
         self.stats.rx_ok += 1;
-        let air_ms = s.airtime_us(buf.len() as u32, s.tx_preamble).div_ceil(1000);
+        let air_ms = s.airtime_us(buf.len() as u32, s.tx_preamble()).div_ceil(1000);
         self.rx_air.record(Instant::now(), air_ms);
         if rnode::active() {
             rnode::count_rx();
@@ -643,8 +643,8 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
     // Implicit header: every frame has the agreed length (see `Settings`).
     let implicit = s.implicit_len != 0;
     let max_len = if implicit { s.implicit_len } else { 255 };
-    let rx_params = lora.create_rx_packet_params(s.rx_preamble_used(), implicit, max_len, CRC_ON, IQ_INVERTED, &mdl)?;
-    let mut tx_params = lora.create_tx_packet_params(s.tx_preamble, implicit, CRC_ON, IQ_INVERTED, &mdl)?;
+    let rx_params = lora.create_rx_packet_params(s.rx_preamble(), implicit, max_len, CRC_ON, IQ_INVERTED, &mdl)?;
+    let mut tx_params = lora.create_tx_packet_params(s.tx_preamble(), implicit, CRC_ON, IQ_INVERTED, &mdl)?;
     let mut buf = [0u8; 255];
     // An RNode host's settings are only for the radio.
     if !rnode::active() {
@@ -700,7 +700,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             let data = &f.data[..f.len as usize];
             // Duty cycle: drop the frame if sending it would exceed the
             // hourly airtime budget (computed airtime, not measured).
-            let airtime_ms = s.airtime_us(f.len as u32, s.tx_preamble).div_ceil(1000);
+            let airtime_ms = s.airtime_us(f.len as u32, s.tx_preamble()).div_ceil(1000);
             let now = Instant::now();
             if !node.duty.allows(now, airtime_ms, s.duty_percent) {
                 node.stats.duty_drops += 1;

@@ -40,7 +40,7 @@ duplicated in `tools/loratool.py`: change both sides.
 
 - **Preamble:** a receiver set to fewer symbols than the sender uses silently misses some
   frames. RNodes' length depends on SF and bandwidth (`rnode_preamble` in `rnode.rs`).
-  It's automatic in RNode and transport mode; for blind repeat set `rxpre` by hand.
+  We always expect at least that and 32 (`Settings::rx_preamble`).
 - **`access`:** RNodes use CSMA. `cad` can lose frames that arrive just before sending.
 - **Bluetooth:** a connected Bluetooth host takes the board over and USB stops answering.
   A paired phone can reconnect seconds after a reset.

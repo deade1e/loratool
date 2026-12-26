@@ -33,7 +33,6 @@ BLUETOOTH = {"off": b"\0", "on": b"\1", "pair": b"\2", "unpair": b"\3", "status"
 PAIR_WINDOW_S = 120  # ble.rs
 
 BANDWIDTHS_HZ = [7_810, 10_420, 15_630, 20_830, 31_250, 41_670, 62_500, 125_000, 250_000, 500_000]
-RXPRE = 32  # config.rs: DEFAULT_RX_PREAMBLE
 TEXT_MAX = 255 - 7  # text.rs: MAX_LEN = 255 - HEADER
 
 # Named presets: (name, label, freq Hz, bw Hz, sf, cr, sync word, preamble,
@@ -96,7 +95,8 @@ MAGIC, LAYOUT = b"LRS", 4
 REPEAT, TRANSPORT = 1, 2  # "forward"
 ANNOUNCE = 1800  # "announce" on (0 = off)
 FIELDS = "<IIBBBbHHIBBBB"  # bytes 4..28
-NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "txpre", "rxpre",
+NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "preamble",
+         "_rxpre",  # only read by older firmware
          "announce", "forward", "duty", "presetduty_off", "csma"]
 
 
@@ -125,7 +125,7 @@ def fmt(s):
         "bw=" + unset(s["bw"], lambda v: f"{v / 1e3:g} kHz"),
         "sf=" + unset(s["sf"], str),
         "cr=" + unset(s["cr"], lambda v: f"4/{v}"),
-        f"sync=0x{s['sync']:02x}", f"txpre={s['txpre']}", f"rxpre={s['rxpre']}",
+        f"sync=0x{s['sync']:02x}", "preamble=" + (f"{rnode_preamble(s)} (auto)" if s["forward"] == TRANSPORT and not missing(s) else str(s["preamble"])),
         f"power={s['power']} dBm",
         "announce=" + ("on" if s["announce"] else "off"),
         "repeat=" + ("on" if s["forward"] == REPEAT else "off"),
@@ -220,8 +220,7 @@ SETTERS = {
     "sf": ("sf", int),
     "cr": ("cr", parse_cr),
     "sync": ("sync", lambda v: int(v, 0)),
-    "txpre": ("txpre", int),
-    "rxpre": ("rxpre", int),
+    "preamble": ("preamble", int),
     "power": ("power", int),
     "announce": ("announce", lambda v: ANNOUNCE * on_off(v)),
     "repeat": ("forward", lambda v: REPEAT * on_off(v)),
@@ -237,7 +236,8 @@ SET_HELP = """keys:
   sf <7..12>           spreading factor
   cr <5..8|4/5..4/8>   coding rate
   sync <byte>          legacy sync word, e.g. 0x12
-  txpre / rxpre <n>    preamble symbols, 6..1000
+  preamble <n>         preamble symbols the network uses, 6..1000 (automatic in
+                       transport mode)
   power <dBm>          -9..22
   announce <on|off>    announce the node's own Reticulum address
   repeat <on|off>      retransmit received frames (blind repeater)
@@ -354,15 +354,8 @@ def warn_cad(s, mode):
 
 
 def warn_forward(s):
-    """Settings that lose RNode packets. In transport mode the board raises
-    rxpre by itself; a blind repeater can't know who is sending."""
-    if missing(s):
-        return
-    n = rnode_preamble(s)
-    if s["forward"] == REPEAT and s["rxpre"] < n:
-        warn(f"rxpre={s['rxpre']}, but RNodes send {n} preamble symbols with these settings: "
-             f"some of their packets will be missed. To repeat RNodes: set rxpre {max(n, RXPRE)}")
-    if s["forward"] == TRANSPORT:
+    """Settings that lose RNode packets."""
+    if s["forward"] == TRANSPORT and not missing(s):
         warn_cad(s, "transport mode")
 
 
@@ -588,14 +581,14 @@ def main():
                 sys.exit(f"unknown preset '{a.name}' (list them with: preset)")
             s = decode(b.hw(HW_GET))
             _, label, s["freq"], s["bw"], s["sf"], s["cr"], s["sync"], pre, duty = pr
-            s["txpre"], s["rxpre"] = pre, max(pre, RXPRE)
+            s["preamble"] = pre
             if not s["presetduty_off"] and duty is not None:
                 s["duty"] = duty
             print(label)
             apply(b, s, not a.no_save)
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
-            s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, txpre=16, rxpre=RXPRE, power=22,
+            s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, preamble=16, power=22,
                      announce=ANNOUNCE, forward=0, duty=10, presetduty_off=0, csma=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":

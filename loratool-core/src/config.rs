@@ -12,7 +12,7 @@
 //!   spreading factor, coding rate, sync word and IQ polarity. If any one of them
 //!   differs, the radio sees nothing at all (not even garbage).
 //! - TX power does NOT need to match between nodes, nor does preamble length
-//!   (but see `DEFAULT_RX_PREAMBLE`).
+//!   (but see `MIN_RX_PREAMBLE`).
 
 // ---- Radio ----
 //
@@ -52,11 +52,11 @@ pub const IQ_INVERTED: bool = false;
 /// detect the signal and lock timing. Longer preamble = easier to catch, but
 /// more airtime.
 /// 16 is what MeshCore and Meshtastic use.
-pub const DEFAULT_TX_PREAMBLE: u16 = 16;
-/// What the SX1262 expects to see when receiving. Longer than what's sent is
+pub const DEFAULT_PREAMBLE: u16 = 16;
+/// What the SX1262 expects at least when receiving (see `Settings::rx_preamble`). Longer than what's sent is
 /// fine; frames whose preamble is 3 to 7 symbols longer than this are almost
 /// all missed (measured at SF8 and SF9). Networks use 16 to 32, some RNodes 47 or more.
-pub const DEFAULT_RX_PREAMBLE: u16 = 32;
+pub const MIN_RX_PREAMBLE: u16 = 32;
 
 /// SX126x output power in dBm (-9..=22 on SX1262). HT-RA62 max is 22 (~160 mW).
 /// Modules with an external PA (e.g. E22-900M30S) need a lower value, and
