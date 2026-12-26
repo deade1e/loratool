@@ -297,7 +297,7 @@ saved: ... announce=on repeat=on ...
 | `transport <on\|off>` | Reticulum transport node, instead of `repeat` (experimental). Default **off** |
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
-| `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms, DIFS + contention window growing with airtime; whole queue sent per access at low bitrates); more CPU wake-ups, for boards on USB or solar. Default **cad** |
+| `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms while there is something to send, else every second; DIFS + contention window growing with airtime; whole queue sent per access at low bitrates). Default **cad** |
 | `confirm <off\|contacts\|on>` | the node confirms messages sent to its own address, and apps show "delivered". `contacts`: only from the allowed ones (see `allow`). `on`: anything from anyone, at most one every 5 s. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS

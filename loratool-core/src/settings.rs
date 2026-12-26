@@ -52,7 +52,7 @@ pub struct Settings {
     /// `preset` also sets `duty_percent` to the preset band's limit.
     pub preset_duty: bool,
     /// Channel access: false = random back-off + CAD (low power), true =
-    /// RNode-style CSMA (samples the channel every few ms, see `csma`).
+    /// RNode-style CSMA (samples the channel, see `csma`).
     pub csma: bool,
     /// LoRa header mode. 0 = explicit (default; MeshCore, Meshtastic and
     /// RNode use it): each frame starts with a small header holding payload

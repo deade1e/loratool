@@ -12,14 +12,17 @@
 //!   slots) up to 7 %, then bands 2..4 (15..29, 30..44, 45..59);
 //! - a slot is 12 symbols, clamped to 24..100 ms (6 ms minimum above 30 kbps).
 //!
-//! It samples the channel every [`SAMPLE_MS`], so the CPU wakes up often:
-//! meant for boards on USB or solar, not tiny batteries.
+//! It samples the channel every [`SAMPLE_MS`] while something is queued, and
+//! every [`IDLE_SAMPLE_MS`] otherwise, so the CPU can sleep.
 
 use crate::settings::Settings;
 use embassy_time::{Duration, Instant};
 
-/// How often the channel is sampled (RSSI) in CSMA mode. RNode: 3 ms.
+/// How often the channel is sampled (RSSI) in CSMA mode, with something to
+/// send. RNode: 3 ms, always.
 pub(crate) const SAMPLE_MS: u64 = 10;
+/// The same with nothing to send: only keeps the noise floor up to date.
+const IDLE_SAMPLE_MS: u64 = 1000;
 /// RSSI this far above the noise floor counts as interference.
 pub(crate) const INTERFERENCE_DB: i16 = 11;
 /// Interference that lasts this long below `RECAL_LIMIT_DBM` is taken as a
@@ -149,6 +152,13 @@ impl NoiseFloor {
         self.get().is_some_and(|nf| rssi > nf + INTERFERENCE_DB)
     }
 
+    /// When to take the next sample, in ms. Slowly only if nothing is queued,
+    /// the estimate is complete and the channel is free: whether interference
+    /// lasts (`RECAL_MS`) can't be told from samples far apart.
+    pub(crate) fn next_sample_ms(&self, queued: bool, busy: bool) -> u64 {
+        if queued || busy || self.n < self.samples.len() { SAMPLE_MS } else { IDLE_SAMPLE_MS }
+    }
+
     /// Feed a valid RSSI sample taken while no frame was arriving.
     pub(crate) fn sample(&mut self, rssi: i16, now: Instant) {
         if self.is_interference(rssi) {
@@ -187,6 +197,18 @@ mod tests {
         // above 14 kbps -> one frame per access.
         let s = Settings { sf: 7, bandwidth_hz: 500_000, cr: 5, ..Settings::UNCONFIGURED };
         assert_eq!(timing(&s), Timing { slot_ms: 24, difs_ms: 48, flush: false });
+    }
+
+    #[test]
+    fn samples_slowly_only_when_idle() {
+        let mut nf = NoiseFloor::new();
+        assert_eq!(nf.next_sample_ms(false, false), SAMPLE_MS); // no estimate yet
+        for i in 0..128 {
+            nf.sample(-110, ms(i * SAMPLE_MS));
+        }
+        assert_eq!(nf.next_sample_ms(false, false), IDLE_SAMPLE_MS);
+        assert_eq!(nf.next_sample_ms(true, false), SAMPLE_MS);
+        assert_eq!(nf.next_sample_ms(false, true), SAMPLE_MS);
     }
 
     #[test]

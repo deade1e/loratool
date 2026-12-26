@@ -517,6 +517,12 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
             deadline = Some(Instant::now() + node.rng.delay());
         }
 
+        // Same with CSMA: back to sampling the channel quickly.
+        if s.csma && !node.queue.is_empty() {
+            let soon = Instant::now() + Duration::from_millis(csma::SAMPLE_MS);
+            node.next_sample = node.next_sample.map(|t| t.min(soon));
+        }
+
         // Next moment we may be allowed to transmit...
         let tx_wake = match (deadline, in_flight_until) {
             (Some(d), Some(f)) => Some(d.max(f)),
@@ -740,7 +746,7 @@ async fn sample_rssi<RK: RadioKind, DLY: DelayNs>(
     Ok(interference)
 }
 
-/// CSMA access, every `csma::SAMPLE_MS`: sample the channel and advance the
+/// CSMA access, at every `next_sample`: sample the channel and advance the
 /// access state of the head-of-queue frame. True = transmit now.
 async fn csma_step<RK: RadioKind, DLY: DelayNs>(
     lora: &mut LoRa<RK, DLY>,
@@ -749,9 +755,10 @@ async fn csma_step<RK: RadioKind, DLY: DelayNs>(
     receiving: bool,
 ) -> Result<bool, RadioError> {
     let now = Instant::now();
-    node.next_sample = Some(now + Duration::from_millis(csma::SAMPLE_MS));
     // Busy while a frame arrives (RNode: "carrier detected") or with interference.
     let busy = receiving || sample_rssi(lora, node, now).await?;
+    let next = node.noise.next_sample_ms(!node.queue.is_empty(), busy);
+    node.next_sample = Some(now + Duration::from_millis(next));
     // Contention band follows our airtime, also while nothing is queued.
     let band = csma::band(node.airtime.short_term(now));
     if band != node.cw_band {
@@ -771,7 +778,7 @@ async fn csma_step<RK: RadioKind, DLY: DelayNs>(
 /// RNode mode, every second: channel statistics (airtime, channel load,
 /// RSSI, noise floor); every 5 s also battery and temperature, like
 /// RNode_Firmware. With CAD access one RSSI sample per second feeds the
-/// noise floor (CSMA samples every 10 ms anyway); the channel load is the
+/// noise floor (CSMA takes its own samples); the channel load is the
 /// airtime of decoded frames (ours and received ones).
 async fn send_rnode_stats<RK: RadioKind, DLY: DelayNs, B: Board>(
     lora: &mut LoRa<RK, DLY>,
