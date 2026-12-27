@@ -4,14 +4,14 @@
 Talks KISS to the board: loratool's commands travel in KISS SetHardware
 (0x06) frames, see loratool-core/src/rnode.rs. Needs pyserial.
 
-  loratool.py PORT show
+  loratool.py PORT info
   loratool.py PORT set freq 869.618 bw 62.5 sf 8 cr 5
   loratool.py PORT preset                  (list)
   loratool.py PORT preset mc-eu-uk-narrow
   loratool.py PORT send hello
   loratool.py PORT bluetooth on | off | pair | unpair | status
   loratool.py PORT allow list | add ADDRESS | remove ADDRESS
-  loratool.py PORT clear | save | reboot | dfu | info
+  loratool.py PORT clear | save | reboot | dfu
 
 Changes are applied and saved unless --no-save is given.
 """
@@ -500,7 +500,6 @@ def main():
     p.add_argument("--timeout", type=float, default=5.0, help="reply timeout in seconds")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="version, uptime, battery, resets, counters, settings")
-    sub.add_parser("show", help="current settings")
     sp = sub.add_parser("set", help="change settings: set KEY VALUE [KEY VALUE ...]",
                         epilog=SET_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp.add_argument("pairs", nargs="+", metavar="KEY VALUE")
@@ -534,11 +533,6 @@ def main():
             s = decode(b.hw(HW_GET))
             print(fmt_info(b.hw(HW_INFO), s))
             print("settings    " + fmt(s))
-        elif a.cmd == "show":
-            s = decode(b.hw(HW_GET))
-            print(fmt(s))
-            if missing(s):
-                print("radio OFF, missing: " + " ".join(missing(s)))
         elif a.cmd == "set":
             # Kept with the node's own address, not with the radio settings.
             pairs = list(zip(a.pairs[::2], a.pairs[1::2]))

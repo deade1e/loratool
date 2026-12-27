@@ -264,8 +264,9 @@ set; a `preset` sets them in one go. Changes apply immediately (no reboot) and a
 so they survive reboots and firmware updates; `--no-save` (before the command) only applies them.
 
 ```
-$ tools/loratool.py /dev/ttyACM0 show
-freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 preamble=16 power=22 dBm ...
+$ tools/loratool.py /dev/ttyACM0 info
+...
+settings    freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 preamble=16 power=22 dBm ...
 $ tools/loratool.py /dev/ttyACM0 set announce on repeat on
 saved: ... announce=on repeat=on ...
 ```
@@ -273,7 +274,6 @@ saved: ... announce=on repeat=on ...
 | Command | |
 |---|---|
 | `info` | version, node id, uptime, radio state, battery, temperature, last reset, watchdog resets, low-battery shutdowns, radio errors, frame counters, airtime used in the last hour, settings |
-| `show` | current settings |
 | `set <key> <value> ...` | one or more settings, see the keys below (`set --help`) |
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` |
