@@ -303,10 +303,9 @@ loop.
 
 ### Reticulum settings
 
-`reticulum` alone prints the node's address, these settings and the allowed contacts.
-
 | `reticulum ...` | |
 |---|---|
+| `status` | the node's address, these settings, the allowed contacts and the time |
 | `transport <on\|off>` | Reticulum transport node, instead of `repeat` (experimental). Default **off** |
 | `announce <on\|off>` | announce the node's own address every 2 hours. Announces are public. Default **on**, but silent until its proof of work is calculated: `reticulum announce on` (or `allow`) does it, once per board |
 | `confirm <off\|contacts\|on>` | the node confirms messages sent to its own address, and apps show "delivered". `contacts`: only from the allowed ones (see `allow`). `on`: anything from anyone, at most one every 5 s. Default **off** |

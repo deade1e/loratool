@@ -10,8 +10,7 @@ Talks KISS to the board: loratool's commands travel in KISS SetHardware
   loratool.py PORT preset mc-eu-uk-narrow
   loratool.py PORT send hello
   loratool.py PORT bluetooth on | off | pair | unpair | status
-  loratool.py PORT reticulum               (status)
-  loratool.py PORT reticulum transport on | announce on | allow ADDRESS
+  loratool.py PORT reticulum status | transport on | announce on | allow ADDRESS
   loratool.py PORT clear | save | reboot | dfu
 
 Changes are applied and saved unless --no-save is given.
@@ -245,7 +244,8 @@ SET_HELP = """keys:
   access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA
 Reticulum settings are under: reticulum"""
 
-RETICULUM_HELP = """without an action: status of the node's own address
+RETICULUM_HELP = """actions:
+  status               the node's own address and these settings
   transport <on|off>   Reticulum transport node, instead of repeat
   announce <on|off>    announce the node's own address
   confirm <off|contacts|on>
@@ -529,18 +529,18 @@ def main():
     p.add_argument("port", help="serial port, e.g. /dev/ttyACM0")
     p.add_argument("--no-save", action="store_true", help="apply changes without saving them")
     p.add_argument("--timeout", type=float, default=5.0, help="reply timeout in seconds")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd")
     sub.add_parser("info", help="version, uptime, battery, resets, counters, settings")
     sp = sub.add_parser("set", help="change settings: set KEY VALUE [KEY VALUE ...]",
                         epilog=SET_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sp.add_argument("pairs", nargs="+", metavar="KEY VALUE")
+    sp.add_argument("pairs", nargs="*", metavar="KEY VALUE")
     pp = sub.add_parser("preset", help="list presets, or apply one")
     pp.add_argument("name", nargs="?")
     bt = sub.add_parser("bluetooth", help="Bluetooth on/off, pair a device, forget all devices")
-    bt.add_argument("action", choices=BLUETOOTH)
+    bt.add_argument("action", nargs="?", choices=BLUETOOTH)
     rp = sub.add_parser("reticulum", help="Reticulum: status, transport, announce, confirm, contacts",
                         epilog=RETICULUM_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
-    rp.add_argument("action", nargs="?", choices=RETICULUM)
+    rp.add_argument("action", nargs="?", choices=["status", *RETICULUM])
     rp.add_argument("value", nargs="?")
     sub.add_parser("clear", help="unset everything (radio off)")
     sub.add_parser("save", help="save the current settings")
@@ -550,6 +550,12 @@ def main():
     sub.add_parser("dfu", help="restart into the bootloader (nRF52 UF2)")
     a = p.parse_args()
 
+    # Incomplete command: help.
+    for cmd, parser, given in ((None, p, None), ("set", sp, "pairs"), ("bluetooth", bt, "action"),
+                               ("reticulum", rp, "action")):
+        if a.cmd == cmd and not (given and getattr(a, given)):
+            parser.print_help()
+            return
     if a.cmd == "preset" and not a.name:
         for n, label, f, bw, sf, cr, sync, _, duty in PRESETS:
             d = "?" if duty is None else "off" if duty == 0 else f"{duty}%"
@@ -557,7 +563,7 @@ def main():
         return
     if a.cmd == "set" and len(a.pairs) % 2:
         sys.exit("set needs KEY VALUE pairs (see: set --help)")
-    if a.cmd == "reticulum" and a.action:
+    if a.cmd == "reticulum" and a.action != "status":
         if a.value is None:
             sys.exit(f"{a.action} needs a value (see: reticulum --help)")
         try:
@@ -620,10 +626,10 @@ def main():
         elif a.cmd == "bluetooth":
             bluetooth(b, a.action)
         elif a.cmd == "reticulum":
-            if a.action:
-                reticulum(b, a.action, a.value, not a.no_save)
-            else:
+            if a.action == "status":
                 reticulum_status(b)
+            else:
+                reticulum(b, a.action, a.value, not a.no_save)
         elif a.cmd == "send":
             t = " ".join(a.text).encode()
             if len(t) > TEXT_MAX:
