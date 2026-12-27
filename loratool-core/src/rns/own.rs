@@ -4,13 +4,13 @@
 //! It works with or without transport. An announce carries the time it was
 //! sent, and others ignore one that isn't newer than the last. The board has
 //! no clock, so it takes the time from the announces of the contacts allowed
-//! over USB (`loratool.py allow`): they are signed, so nobody else can set a
+//! over USB (`loratool.py reticulum allow`): they are signed, so nobody else can set a
 //! wrong time. Until it hears one it uses the seconds since boot: enough for
 //! who doesn't know us yet, ignored by the others. Without a proof of work,
 //! which `loratool.py` calculates once, it doesn't announce.
 //!
 //! Messages from the contacts are read and logged, others are ignored; the
-//! text "status" gets an answer. Packets can be confirmed (`loratool.py set confirm`), the
+//! text "status" gets an answer. Packets can be confirmed (`reticulum confirm`), the
 //! "delivered" of messaging apps: only the contacts' messages, or anything
 //! from anyone, which works as a ping.
 
@@ -79,7 +79,7 @@ impl Confirm {
     }
 }
 
-/// What `loratool.py allow` and `set confirm` set.
+/// What `loratool.py reticulum allow` and `confirm` set.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Config {
     /// Proof of work for our announces, too slow to find on the board.
@@ -155,7 +155,7 @@ pub struct Own {
     name_hash: [u8; NAME_HASH_LEN],
     destination: Hash,
     config: Config,
-    /// Announce ourselves (`set announce`).
+    /// Announce ourselves (`reticulum announce`).
     on: bool,
     /// Same order as `config.contacts`.
     known: [Known; CONTACTS],

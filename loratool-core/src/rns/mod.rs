@@ -1,4 +1,4 @@
-//! Reticulum transport mode (`set transport on`): a node that learns paths
+//! Reticulum transport mode (`reticulum transport on`): a node that learns paths
 //! from announces and forwards packets along them, instead of blindly
 //! repeating everything.
 //!

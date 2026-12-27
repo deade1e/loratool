@@ -11,7 +11,7 @@ and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
 - **Blind repeater** (optional, `loratool.py PORT set repeat on`): forwards any LoRa protocol on the channel
   unchanged; tested with [MeshCore](https://github.com/meshcore-dev/MeshCore) and
   RNode / Reticulum.
-- **Reticulum transport** (experimental, `set transport on`): a standalone transport node with LoRa as its only
+- **Reticulum transport** (experimental, `reticulum transport on`): a standalone transport node with LoRa as its only
   interface. Learns paths from announces, answers path requests, forwards packets, links and proofs
 
 Built mainly for unattended solar nodes: low-battery cutoff with automatic recovery, a
@@ -109,7 +109,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 
 | | |
 |---|---|
-| **Announces** | Every 2 hours (and 60 s after boot) the board announces its own address, repeater or transport node alike, so apps list it with node id, battery and days up as its name. The announce also has version, temperature, reboot cause and a few counters ([format](#data-in-the-announce)). Needs `set announce on` or `allow add` once per board, to calculate its proof of work. |
+| **Announces** | Every 2 hours (and 60 s after boot) the board announces its own address, repeater or transport node alike, so apps list it with node id, battery and days up as its name. The announce also has version, temperature, reboot cause and a few counters ([format](#data-in-the-announce)). Needs `reticulum announce on` or `reticulum allow` once per board, to calculate its proof of work. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a last announce, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it, nor does any reading while on USB power (nRF52 boards only: the Heltec can't tell). A Faketec without the divider resistors reports the battery as unknown and has no cutoff. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
 | **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
@@ -267,8 +267,8 @@ so they survive reboots and firmware updates; `--no-save` (before the command) o
 $ tools/loratool.py /dev/ttyACM0 info
 ...
 settings    freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 preamble=16 power=22 dBm ...
-$ tools/loratool.py /dev/ttyACM0 set announce on repeat on
-saved: ... announce=on repeat=on ...
+$ tools/loratool.py /dev/ttyACM0 set repeat on access cad
+saved: ... repeat=on ... access=cad
 ```
 
 | Command | |
@@ -278,7 +278,7 @@ saved: ... announce=on repeat=on ...
 | `preset` | list named presets: MeshCore (`mc-*`) and Meshtastic EU_868 / US (`mt-*`) |
 | `preset <name>` | apply one, e.g. `preset mc-eu-uk-narrow` |
 | `send <text>` | transmit a text message (`LRT` + sender id + UTF-8 text, up to 248 bytes); a client on the receiving side shows the text |
-| `allow add <address>` / `remove <address>` / `list` | contacts (LXMF addresses) the node trusts for the time, and whose messages it reads. The board has no clock: until it hears an announce from one of them, its own announces carry the seconds since boot, and who still knows it from before ignores them. Write it `status` to get battery, uptime and all the counters; it can't answer apps that require a proof of work from senders. Long messages and attachments aren't received |
+| `reticulum ...` | the node's own address and transport mode, see [below](#reticulum-settings) |
 | `clear` | unset everything, radio off (and erase the stored settings) |
 | `save` | store the current settings in flash (page `0xF3000` on the Faketec) |
 | `reboot` | restart |
@@ -292,17 +292,25 @@ saved: ... announce=on repeat=on ...
 | `sync <byte>` | legacy sync word, e.g. `0x12` |
 | `preamble <n>` | preamble symbols the network uses: sent as is. When receiving the board expects at least 32, and at least what RNodes send, so shorter ones are fine too. Set it if your network uses more than that: a receiver that expects fewer than are sent can miss most frames. Default **16**. With `transport on` RNode's length is used instead |
 | `power <dBm>` | -9..22 |
-| `announce <on\|off>` | announce the node's own address every 2 hours. Announces are public. Default **on**, but silent until its proof of work is calculated: `set announce on` (or `allow add`) does it, once per board |
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
-| `transport <on\|off>` | Reticulum transport node, instead of `repeat` (experimental). Default **off** |
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms while there is something to send, else every second; DIFS + contention window growing with airtime; whole queue sent per access at low bitrates). Default **cad** |
-| `confirm <off\|contacts\|on>` | the node confirms messages sent to its own address, and apps show "delivered". `contacts`: only from the allowed ones (see `allow`). `on`: anything from anyone, at most one every 5 s. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS
 mode. Repeating, transport and announces pause, and frames arriving in that moment can be missed. Now and then is fine; don't poll a working repeater in a
 loop.
+
+### Reticulum settings
+
+`reticulum` alone prints the node's address, these settings and the allowed contacts.
+
+| `reticulum ...` | |
+|---|---|
+| `transport <on\|off>` | Reticulum transport node, instead of `repeat` (experimental). Default **off** |
+| `announce <on\|off>` | announce the node's own address every 2 hours. Announces are public. Default **on**, but silent until its proof of work is calculated: `reticulum announce on` (or `allow`) does it, once per board |
+| `confirm <off\|contacts\|on>` | the node confirms messages sent to its own address, and apps show "delivered". `contacts`: only from the allowed ones (see `allow`). `on`: anything from anyone, at most one every 5 s. Default **off** |
+| `allow <address>` / `remove <address>` | contacts (LXMF addresses) the node trusts for the time, and whose messages it reads. The board has no clock: until it hears an announce from one of them, its own announces carry the seconds since boot, and who still knows it from before ignores them. Write it `status` to get battery, uptime and all the counters; it can't answer apps that require a proof of work from senders. Long messages and attachments aren't received |
 
 ## Logs
 

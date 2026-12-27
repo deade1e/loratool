@@ -10,7 +10,8 @@ Talks KISS to the board: loratool's commands travel in KISS SetHardware
   loratool.py PORT preset mc-eu-uk-narrow
   loratool.py PORT send hello
   loratool.py PORT bluetooth on | off | pair | unpair | status
-  loratool.py PORT allow list | add ADDRESS | remove ADDRESS
+  loratool.py PORT reticulum               (status)
+  loratool.py PORT reticulum transport on | announce on | allow ADDRESS
   loratool.py PORT clear | save | reboot | dfu
 
 Changes are applied and saved unless --no-save is given.
@@ -222,9 +223,7 @@ SETTERS = {
     "sync": ("sync", lambda v: int(v, 0)),
     "preamble": ("preamble", int),
     "power": ("power", int),
-    "announce": ("announce", lambda v: ANNOUNCE * on_off(v)),
     "repeat": ("forward", lambda v: REPEAT * on_off(v)),
-    "transport": ("forward", lambda v: TRANSPORT * on_off(v)),
     "duty": ("duty", parse_duty),
     "presetduty": ("presetduty_off", lambda v: 1 - on_off(v)),
     "access": ("csma", parse_access),
@@ -239,15 +238,21 @@ SET_HELP = """keys:
   preamble <n>         preamble symbols the network uses, 6..1000 (automatic in
                        transport mode)
   power <dBm>          -9..22
-  announce <on|off>    announce the node's own Reticulum address
-  repeat <on|off>      retransmit received frames (blind repeater)
-  transport <on|off>   Reticulum transport node, instead of repeat
+  repeat <on|off>      retransmit received frames (blind repeater), instead of
+                       Reticulum transport
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
   access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA
+Reticulum settings are under: reticulum"""
+
+RETICULUM_HELP = """without an action: status of the node's own address
+  transport <on|off>   Reticulum transport node, instead of repeat
+  announce <on|off>    announce the node's own address
   confirm <off|contacts|on>
                        confirm ("delivered") messages sent to the node's own
-                       address by allowed contacts, or by anyone"""
+                       address by allowed contacts, or by anyone
+  allow <address>      trust this LXMF address for the time, and read its messages
+  remove <address>     stop trusting it"""
 
 
 # ---- KISS link to the board ----
@@ -448,45 +453,71 @@ def prepare_announce(b):
         own_address(b, (new, confirm, contacts))
 
 
-def set_confirm(b, value):
-    _, _, stamp, _, _, contacts = own_address(b)
-    own_address(b, (stamp, CONFIRM[value], contacts))
-    print(f"saved: confirm={value}")
-    if value == "contacts" and not contacts:
-        warn("nobody allowed yet: allow add ADDRESS")
+def parse_address(v):
+    try:
+        address = bytes.fromhex(v.strip("<>"))
+    except ValueError:
+        address = b""
+    if len(address) != 16:
+        raise ValueError("an address is 32 hex digits")
+    return address
 
 
-def allow(b, action, address):
-    public, own, stamp, clock, confirm, contacts = own_address(b)
-    if action != "list":
-        try:
-            address = bytes.fromhex((address or "").strip("<>"))
-        except ValueError:
-            address = b""
-        if len(address) != 16:
-            sys.exit(f"allow {action} needs an address: 32 hex digits")
-        if action == "add":
-            if address == own:
-                sys.exit("that's the node's own address")
-            if address not in contacts:
-                contacts.append(address)
-            if len(contacts) > CONTACTS_MAX:
-                sys.exit(f"at most {CONTACTS_MAX} contacts")
-            stamp = stamped(own, public, stamp)
-        elif address in contacts:
-            contacts.remove(address)
-        else:
+def parse_confirm(v):
+    if v not in CONFIRM:
+        raise ValueError("use off, on or contacts")
+    return CONFIRM[v]
+
+
+RETICULUM = {"transport": on_off, "announce": on_off, "confirm": parse_confirm,
+             "allow": parse_address, "remove": parse_address}
+
+
+def reticulum(b, action, value, save):
+    """Change one thing; `value` is already parsed (see RETICULUM)."""
+    if action in ("transport", "announce"):
+        s = decode(b.hw(HW_GET))
+        if action == "announce":
+            s["announce"] = ANNOUNCE * value
+        elif value or s["forward"] == TRANSPORT:  # off must not turn off repeat
+            s["forward"] = TRANSPORT * value
+        apply(b, s, save)
+        if action == "announce" and value:
+            prepare_announce(b)
+        return
+    public, own, stamp, _, confirm, contacts = own_address(b)
+    if action == "confirm":
+        confirm = value
+    elif action == "remove":
+        if value not in contacts:
             sys.exit("not in the list")
-        _, _, _, clock, confirm, contacts = own_address(b, (stamp, confirm, contacts))
+        contacts.remove(value)
+    else:
+        if value == own:
+            sys.exit("that's the node's own address")
+        if value not in contacts:
+            contacts.append(value)
+        if len(contacts) > CONTACTS_MAX:
+            sys.exit(f"at most {CONTACTS_MAX} contacts")
+        stamp = stamped(own, public, stamp)
+    own_address(b, (stamp, confirm, contacts))
+    print("saved")
+    reticulum_status(b)
+
+
+def reticulum_status(b):
+    s = decode(b.hw(HW_GET))
+    _, own, stamp, clock, confirm, contacts = own_address(b)
     print(f"node address  {own.hex()}")
+    print("transport     " + ("on" if s["forward"] == TRANSPORT else "off"))
+    print("announce      " + ("off" if not s["announce"] else "on" if any(stamp) else
+                              "on, but silent without its proof of work: reticulum announce on"))
     print("confirm       " + ["off", "on, from anyone", "only allowed contacts"][confirm])
     for c in contacts:
         print(f"allowed       {c.hex()}")
     if not contacts:
-        print("nobody allowed")
-    if not decode(b.hw(HW_GET))["announce"] or not any(stamp):
-        print("the node doesn't announce itself: set announce on")
-    elif clock:
+        print("allowed       nobody")
+    if clock:
         print("time          " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock)))
     else:
         print("time          unknown until it hears an announce from an allowed contact")
@@ -507,9 +538,10 @@ def main():
     pp.add_argument("name", nargs="?")
     bt = sub.add_parser("bluetooth", help="Bluetooth on/off, pair a device, forget all devices")
     bt.add_argument("action", choices=BLUETOOTH)
-    al = sub.add_parser("allow", help="contacts the node takes the time and messages from")
-    al.add_argument("action", choices=["list", "add", "remove"])
-    al.add_argument("address", nargs="?", help="LXMF address, 32 hex digits")
+    rp = sub.add_parser("reticulum", help="Reticulum: status, transport, announce, confirm, contacts",
+                        epilog=RETICULUM_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    rp.add_argument("action", nargs="?", choices=RETICULUM)
+    rp.add_argument("value", nargs="?")
     sub.add_parser("clear", help="unset everything (radio off)")
     sub.add_parser("save", help="save the current settings")
     tp = sub.add_parser("send", help="transmit a text message")
@@ -525,6 +557,15 @@ def main():
         return
     if a.cmd == "set" and len(a.pairs) % 2:
         sys.exit("set needs KEY VALUE pairs (see: set --help)")
+    if a.cmd == "reticulum" and a.action:
+        if a.value is None:
+            sys.exit(f"{a.action} needs a value (see: reticulum --help)")
+        try:
+            a.value = RETICULUM[a.action](a.value)
+        except ValueError as e:
+            sys.exit(f"{a.action}: {e}")
+        if a.no_save and a.action not in ("transport", "announce"):
+            sys.exit(f"{a.action} is always saved: leave out --no-save")
 
     b = Board(a.port, a.timeout)
     leave = True
@@ -534,20 +575,10 @@ def main():
             print(fmt_info(b.hw(HW_INFO), s))
             print("settings    " + fmt(s))
         elif a.cmd == "set":
-            # Kept with the node's own address, not with the radio settings.
-            pairs = list(zip(a.pairs[::2], a.pairs[1::2]))
-            confirm = [v for k, v in pairs if k == "confirm"]
-            pairs = [(k, v) for k, v in pairs if k != "confirm"]
-            if confirm:
-                if a.no_save:
-                    sys.exit("confirm is always saved: leave out --no-save")
-                if confirm[-1] not in CONFIRM:
-                    sys.exit("confirm must be off, on or contacts")
-                set_confirm(b, confirm[-1])
-                if not pairs:
-                    return
             s = decode(b.hw(HW_GET))
-            for k, v in pairs:
+            for k, v in zip(a.pairs[::2], a.pairs[1::2]):
+                if k in RETICULUM:
+                    sys.exit(f"{k} is under reticulum: reticulum {k} {v}")
                 if k not in SETTERS:
                     sys.exit(f"unknown key '{k}' (see: set --help)")
                 field, parse = SETTERS[k]
@@ -556,9 +587,8 @@ def main():
                     # 0 = unset, and saving that erases the stored settings.
                     if not new and field in ("freq", "bw", "sf", "cr"):
                         sys.exit(f"{k} can't be {v} (to unset everything: clear)")
-                    # Repeat and transport exclude each other: turning one
-                    # off must not turn off the other.
-                    if field == "forward" and not new and s[field] != parse("on"):
+                    # `repeat off` must not turn off transport.
+                    if field == "forward" and not new and s[field] != REPEAT:
                         continue
                     s[field] = new
                     encode(s)
@@ -567,8 +597,6 @@ def main():
                 except ValueError as e:
                     sys.exit(f"{k}: {e}" if str(e) and "literal" not in str(e) else f"{k}: bad value '{v}'")
             apply(b, s, not a.no_save)
-            if s["announce"] and any(k == "announce" for k, _ in pairs):
-                prepare_announce(b)
         elif a.cmd == "preset":
             pr = next((x for x in PRESETS if x[0] == a.name.lower()), None)
             if pr is None:
@@ -591,8 +619,11 @@ def main():
             print("saved" if not missing(s) else "stored settings erased: the board will boot unconfigured")
         elif a.cmd == "bluetooth":
             bluetooth(b, a.action)
-        elif a.cmd == "allow":
-            allow(b, a.action, a.address)
+        elif a.cmd == "reticulum":
+            if a.action:
+                reticulum(b, a.action, a.value, not a.no_save)
+            else:
+                reticulum_status(b)
         elif a.cmd == "send":
             t = " ".join(a.text).encode()
             if len(t) > TEXT_MAX:
