@@ -51,7 +51,7 @@ pub const IQ_INVERTED: bool = false;
 /// Preamble = run of plain up-chirps before the frame so a receiver can wake up,
 /// detect the signal and lock timing. Longer preamble = easier to catch, but
 /// more airtime.
-/// 16 is what MeshCore and Meshtastic use.
+/// 16 is what Meshtastic uses, and MeshCore from SF9 up (32 below).
 pub const DEFAULT_PREAMBLE: u16 = 16;
 /// What the SX1262 expects at least when receiving (see `Settings::rx_preamble`). Longer than what's sent is
 /// fine; frames whose preamble is 3 to 7 symbols longer than this are almost
