@@ -35,7 +35,11 @@ program that connects later gets the saved settings and raw frames.
 - **KISS program ↔ another KISS LoRa modem**: works (raw frames on both sides).
 - **RNode program (Reticulum) ↔ loratool or real RNode**: works (header on both sides).
 - **KISS program ↔ real RNode in TNC mode**: doesn't work. A real RNode always adds the
-  header, also in TNC mode.
+  header, also in TNC mode. Not needed so far. If a program ever does: a setting (e.g.
+  `rnodeheader on|off`, default off) that makes `raw()` in `rnode.rs` return false for plain
+  KISS too; the header, splitting and joining are already there. It fits in the top bit of
+  byte 19 of the saved settings: bytes 18..20 hold the old `rxpre` (at most 1000), which is
+  still written but not read.
 
 ## SetHardware commands
 
