@@ -40,6 +40,7 @@ use heapless::Deque;
 use log::{info, warn};
 use lora_phy::mod_params::{ModulationParams, PacketParams, RadioError};
 use lora_phy::mod_traits::{IrqState, RadioKind};
+use lora_phy::mod_params::DutyCycleParams;
 use lora_phy::{DelayNs, LoRa, RxMode};
 use static_cell::ConstStaticCell;
 
@@ -384,6 +385,9 @@ fn own_status(r: &Status, forwarded: u32) -> heapless::String<STATUS_MAX> {
     text
 }
 
+/// Radio state in INFO when it's on with `rxsleep` in use.
+const INFO_SLEEPING: u8 = 4;
+
 /// What the radio is doing, for [`serve`] and INFO.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Radio {
@@ -432,7 +436,10 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
         Request::Info => {
             let mut b = [0u8; host::INFO_LEN];
             b[..status::LEN].copy_from_slice(&n.status(board).await.encode());
-            b[status::LEN] = radio as u8;
+            // The host's session itself keeps the radio awake: say what
+            // happens outside it.
+            let sleeps = on && settings::get().rx_sleep_us(board.radio_wake_us()).is_some();
+            b[status::LEN] = if sleeps { INFO_SLEEPING } else { radio as u8 };
             b[status::LEN + 1..status::LEN + 5].copy_from_slice(&n.radio_errors.to_le_bytes());
             b[status::LEN + 5..].copy_from_slice(&(n.duty.used_ms(Instant::now()) as u32).to_le_bytes());
             let transport = settings::get().transport.then(|| {
@@ -493,11 +500,13 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
     rx_params: &PacketParams,
     buf: &mut [u8; 255],
 ) -> Result<Listen, RadioError> {
-    // Continuous RX: the chip keeps listening after each frame instead of
-    // returning to standby, so we never miss a frame between reads.
-    lora.prepare_for_rx(RxMode::Continuous, mdl, rx_params).await?;
-    lora.clear_irq_status().await?;
-    lora.start_rx().await?;
+    // `rxsleep`: while idle the chip listens and sleeps in turn by itself.
+    // Units of 15.625 us.
+    let sleeping = s.rx_sleep_us(board.radio_wake_us()).map(|(listen, sleep)| {
+        RxMode::DutyCycle(DutyCycleParams { rx_time: listen * 8 / 125, sleep_time: sleep * 8 / 125 })
+    });
+    // What the chip is doing. None: to be started (again).
+    let mut mode: Option<RxMode> = None;
 
     // When to stop listening and try to transmit (None = nothing queued).
     let mut deadline: Option<Instant> = (!s.csma && !node.queue.is_empty()).then(|| Instant::now() + node.rng.delay());
@@ -522,6 +531,27 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
             let soon = Instant::now() + Duration::from_millis(csma::SAMPLE_MS);
             node.next_sample = node.next_sample.map(|t| t.min(soon));
         }
+
+        // Continuous RX: the chip keeps listening after each frame instead of
+        // returning to standby, so we never miss a frame between reads. With
+        // `rxsleep` only while something is queued or the noise floor is due.
+        // Never changed while a frame arrives.
+        if in_flight_until.is_none() {
+            let now = Instant::now();
+            let measuring = node.next_sample.is_some_and(|t| t <= now + Duration::from_millis(50));
+            let want = sleeping.filter(|_| node.queue.is_empty() && !measuring).unwrap_or(RxMode::Continuous);
+            if mode != Some(want) {
+                lora.prepare_for_rx(want, mdl, rx_params).await?;
+                lora.clear_irq_status().await?;
+                lora.start_rx().await?;
+                mode = Some(want);
+                if s.csma && sleeping.is_some() {
+                    let ms = if want == RxMode::Continuous { csma::SETTLE_MS } else { csma::SLEEP_SAMPLE_MS };
+                    node.next_sample = Some(now + Duration::from_millis(ms));
+                }
+            }
+        }
+        let asleep = mode.is_some() && mode == sleeping;
 
         // Next moment we may be allowed to transmit...
         let tx_wake = match (deadline, in_flight_until) {
@@ -579,13 +609,21 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                     }
                     Err(e) => return Err(e),
                 }
+                // With `rxsleep` the chip stops after a frame.
+                if asleep && in_flight_until.is_none() {
+                    mode = None;
+                }
                 // First frame queued: start the random back-off.
                 if !s.csma && deadline.is_none() && !node.queue.is_empty() {
                     deadline = Some(Instant::now() + node.rng.delay());
                 }
             }
             Either4::Second(()) => {
-                if node.next_sample.is_some_and(|t| Instant::now() >= t)
+                let sample = node.next_sample.is_some_and(|t| Instant::now() >= t);
+                if sample && asleep {
+                    // Can't measure now: see above.
+                    node.next_sample = Some(Instant::now() + Duration::from_millis(csma::SAMPLE_MS));
+                } else if sample
                     && csma_step(lora, node, &csma::timing(s), in_flight_until.is_some()).await?
                 {
                     return Ok(Listen::Done);
@@ -596,6 +634,10 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                 // Battery check due (the radio keeps receiving meanwhile).
                 if node.battery.next_check().is_some_and(|b| Instant::now() >= b) {
                     node.check_battery(board).await;
+                    // Start it again now and then, in case it got stuck.
+                    if asleep {
+                        mode = None;
+                    }
                 }
                 if !s.csma && deadline.is_none() && !node.queue.is_empty() {
                     deadline = Some(Instant::now() + node.rng.delay());
@@ -604,6 +646,10 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                 if in_flight_until.is_some_and(|f| now >= f) {
                     // Preamble seen but frame never completed.
                     in_flight_until = None;
+                    // The chip stays awake after a preamble.
+                    if asleep {
+                        mode = None;
+                    }
                 }
                 if in_flight_until.is_none() && deadline.is_some_and(|d| now >= d) {
                     // RNode airtime lock: hold the queue, check again shortly.

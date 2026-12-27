@@ -123,6 +123,10 @@ impl loratool_core::Board for Faketec {
         Some(pac::POWER.usbregstatus().read().vbusdetect())
     }
 
+    fn radio_wake_us(&self) -> u32 {
+        if TCXO_1V8 { 11_000 } else { 1_000 }
+    }
+
     async fn temperature_quarter_c(&mut self) -> Option<i16> {
         // On-die sensor (±5 °C accuracy), 0.25 °C units. The chip barely
         // self-heats, so it tracks the inside of the box.

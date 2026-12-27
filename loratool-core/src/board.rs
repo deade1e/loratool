@@ -42,6 +42,12 @@ pub trait Board {
     /// board. Called at least every `WATCHDOG_FEED_S`. Default: no watchdog.
     fn feed_watchdog(&mut self) {}
 
+    /// Time the radio takes from sleep to receiving, in µs. Default: for one
+    /// with a TCXO, which the driver gives 10 ms to start.
+    fn radio_wake_us(&self) -> u32 {
+        11_000
+    }
+
     /// Store complete settings in non-volatile memory, or erase the stored
     /// settings when `s` is incomplete (the board then boots unconfigured).
     fn save_settings(&mut self, s: &Settings) -> impl Future<Output = Result<(), ()>>;

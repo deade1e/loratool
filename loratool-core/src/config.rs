@@ -124,6 +124,11 @@ pub const RADIO_RETRY_S: u64 = 60;
 /// Starting the radio takes well under a second. After this it's stuck.
 pub const RADIO_START_S: u64 = 5;
 
+/// `rxsleep`: symbols of preamble the radio needs to notice a frame.
+pub const RX_DETECT_SYMBOLS: u64 = 8;
+/// `rxsleep`: sleeping less than this isn't worth it.
+pub const RX_SLEEP_MIN_US: u64 = 1000;
+
 /// Longest time one frame may take to send. The watchdog (300 s) can't be fed
 /// meanwhile, so settings that need longer are refused.
 pub const MAX_FRAME_S: u64 = 280;

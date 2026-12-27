@@ -296,6 +296,7 @@ saved: ... repeat=on ... access=cad
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
 | `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms while there is something to send, else every second; DIFS + contention window growing with airtime; whole queue sent per access at low bitrates). Default **cad** |
+| `rxsleep <on\|off>` | save power: while idle the radio sleeps for as long as it can still catch a preamble of the length the network uses (`preamble`, or RNode's with `transport on`). Works only if that is long enough: with RNodes at SF8/250 kHz an RA-01SH sleeps almost half the time; boards whose radio has a TCXO (HT-RA62, Heltec) wake up too slowly for that and need faster settings, e.g. SF7/250 kHz. At slow settings there's little or no room. `info` tells if it's in use. Senders with a shorter preamble are missed, and so may be very weak ones. Not in RNode mode. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS
 mode. Repeating, transport and announces pause, and frames arriving in that moment can be missed. Now and then is fine; don't poll a working repeater in a

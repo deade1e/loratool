@@ -54,6 +54,9 @@ pub struct Settings {
     /// Channel access: false = random back-off + CAD (low power), true =
     /// RNode-style CSMA (samples the channel, see `csma`).
     pub csma: bool,
+    /// While idle, let the radio sleep for as long as it can still catch the
+    /// network's preamble; see [`Self::rx_sleep_us`].
+    pub rx_sleep: bool,
     /// LoRa header mode. 0 = explicit (default; MeshCore, Meshtastic and
     /// RNode use it): each frame starts with a small header holding payload
     /// length, coding rate and "has CRC". N = implicit: no header, every
@@ -78,6 +81,7 @@ impl Settings {
         duty_percent: DEFAULT_DUTY_PERCENT,
         preset_duty: true,
         csma: false,
+        rx_sleep: false,
         implicit_len: 0,
     };
 
@@ -180,6 +184,25 @@ impl Settings {
         self.preamble.max(rnode).max(MIN_RX_PREAMBLE)
     }
 
+    /// `rxsleep`: how long the radio may listen and sleep in turn (µs) without
+    /// missing a preamble, or `None` if it has to listen all the time.
+    ///
+    /// Worst case: a preamble starts when a listening window is a bit too
+    /// short to notice it. The radio then sleeps, wakes up (`wake_us`) and
+    /// needs a whole window before the preamble ends. So what's left to sleep
+    /// is the preamble minus two windows. Relies on senders using
+    /// [`Self::tx_preamble`].
+    pub fn rx_sleep_us(&self, wake_us: u32) -> Option<(u32, u32)> {
+        if !self.rx_sleep || !self.is_complete() {
+            return None;
+        }
+        let symbols = (self.tx_preamble() as u64).checked_sub(2 * RX_DETECT_SYMBOLS)?;
+        let sleep = (symbols * self.symbol_us()).checked_sub(wake_us as u64)?;
+        // One symbol more: windows don't start on a symbol's edge.
+        let listen = (RX_DETECT_SYMBOLS + 1) * self.symbol_us();
+        (sleep >= RX_SLEEP_MIN_US).then_some((listen as u32, sleep as u32))
+    }
+
     // ---- Airtime ----
 
     pub fn symbol_us(&self) -> u64 {
@@ -232,7 +255,7 @@ impl Settings {
         // Not read any more; older versions had a setting for it.
         b[18..20].copy_from_slice(&self.rx_preamble().to_le_bytes());
         b[20..24].copy_from_slice(&if self.announce { ANNOUNCE_ON } else { 0 }.to_le_bytes());
-        b[24] = self.repeat as u8 | (self.transport as u8) << 1;
+        b[24] = self.repeat as u8 | (self.transport as u8) << 1 | (self.rx_sleep as u8) << 2;
         b[25] = self.duty_percent;
         // Stored inverted so 0 (the old reserved value) means "on", the default.
         b[26] = !self.preset_duty as u8;
@@ -270,6 +293,7 @@ impl Settings {
             announce: u32_at(20) != 0,
             repeat: b[24] & 1 != 0,
             transport: b[24] & 2 != 0,
+            rx_sleep: b[24] & 4 != 0,
             duty_percent: b[25],
             preset_duty: b[26] == 0,
             csma: b[27] != 0,
@@ -315,6 +339,7 @@ impl core::fmt::Display for Settings {
         }
         write!(f, " presetduty={}", onoff(self.preset_duty))?;
         write!(f, " access={}", if self.csma { "csma" } else { "cad" })?;
+        write!(f, " rxsleep={}", onoff(self.rx_sleep))?;
         if self.implicit_len != 0 {
             write!(f, " implicit={}", self.implicit_len)?;
         }
@@ -389,6 +414,24 @@ mod tests {
         assert_eq!((fast.tx_preamble(), fast.rx_preamble()), (16, 47));
         let unset = Settings { transport: true, ..Settings::UNCONFIGURED };
         assert_eq!((unset.tx_preamble(), unset.rx_preamble()), (16, 32));
+    }
+
+    #[test]
+    fn rx_sleep_fits_the_preamble() {
+        let on = Settings { rx_sleep: true, bandwidth_hz: 250_000, transport: true, ..EU_NARROW };
+        // 24 symbols of 1024 us: 8 left to sleep, minus the wake-up.
+        assert_eq!(on.rx_sleep_us(1_000), Some((9 * 1024, 8 * 1024 - 1_000)));
+        // A TCXO takes longer than that to start.
+        assert_eq!(on.rx_sleep_us(11_000), None);
+        // SF7/500 kHz: 94 symbols of 256 us.
+        let fast = Settings { sf: 7, bandwidth_hz: 500_000, ..on };
+        assert_eq!(fast.rx_sleep_us(11_000), Some((9 * 256, 78 * 256 - 11_000)));
+        // 18 symbols of 4096 us, and 16 (not transport): nothing worth it.
+        assert_eq!(Settings { bandwidth_hz: 62_500, ..on }.rx_sleep_us(1_000), Some((9 * 4096, 2 * 4096 - 1_000)));
+        assert_eq!(Settings { transport: false, ..on }.rx_sleep_us(1_000), None);
+        assert_eq!(Settings { transport: false, preamble: 6, ..on }.rx_sleep_us(1_000), None);
+        assert_eq!(Settings { rx_sleep: false, ..on }.rx_sleep_us(1_000), None);
+        assert_eq!(Settings::from_bytes(&on.to_bytes()), Some(on));
     }
 
     /// Saved by a version that had a setting for the receive length.

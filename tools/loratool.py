@@ -94,6 +94,7 @@ PRESETS = [
 
 MAGIC, LAYOUT = b"LRS", 4
 REPEAT, TRANSPORT = 1, 2  # "forward"
+RXSLEEP = 4  # stored in the same byte
 ANNOUNCE = 1800  # "announce" on (0 = off)
 FIELDS = "<IIBBBbHHIBBBB"  # bytes 4..28
 NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "preamble",
@@ -111,10 +112,14 @@ def fnv1a(data):
 def decode(b):
     if len(b) != 32 or b[:3] != MAGIC or b[3] != LAYOUT:
         sys.exit("board uses another settings layout: update this tool")
-    return dict(zip(NAMES, struct.unpack(FIELDS, b[4:28])))
+    s = dict(zip(NAMES, struct.unpack(FIELDS, b[4:28])))
+    s["rxsleep"] = s["forward"] & RXSLEEP
+    s["forward"] &= ~RXSLEEP
+    return s
 
 
 def encode(s):
+    s = {**s, "forward": s["forward"] | s["rxsleep"]}
     body = MAGIC + bytes([LAYOUT]) + struct.pack(FIELDS, *(s[n] for n in NAMES))
     return body + struct.pack("<I", fnv1a(body))
 
@@ -134,6 +139,7 @@ def fmt(s):
         "duty=" + ("off" if s["duty"] == 0 else f"{s['duty']}%"),
         "presetduty=" + ("off" if s["presetduty_off"] else "on"),
         "access=" + ("csma" if s["csma"] else "cad"),
+        "rxsleep=" + ("on" if s["rxsleep"] else "off"),
     ])
 
 
@@ -142,7 +148,8 @@ def fmt(s):
 
 RESET = ["unknown", "power-on", "reset pin", "watchdog", "software", "lockup"]
 RADIO = ["on", "off (not configured)", "off (low battery)",
-         "FAILED: doesn't start, the board tries again every minute"]
+         "FAILED: doesn't start, the board tries again every minute",
+         "on, sleeping between listening windows"]
 
 
 def fmt_info(r, settings):
@@ -227,6 +234,7 @@ SETTERS = {
     "duty": ("duty", parse_duty),
     "presetduty": ("presetduty_off", lambda v: 1 - on_off(v)),
     "access": ("csma", parse_access),
+    "rxsleep": ("rxsleep", lambda v: RXSLEEP * on_off(v)),
 }
 
 SET_HELP = """keys:
@@ -243,6 +251,8 @@ SET_HELP = """keys:
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
   access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA
+  rxsleep <on|off>     let the radio sleep between checks for a preamble, if the
+                       network's is long enough (see `info`)
 Reticulum settings are under: reticulum"""
 
 RETICULUM_HELP = """actions:
@@ -618,7 +628,7 @@ def main():
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
             s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, preamble=16, power=22,
-                     announce=ANNOUNCE, forward=0, duty=10, presetduty_off=0, csma=0)
+                     announce=ANNOUNCE, forward=0, duty=10, presetduty_off=0, csma=0, rxsleep=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":
             s = decode(b.hw(HW_GET))

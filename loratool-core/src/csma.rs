@@ -23,6 +23,10 @@ use embassy_time::{Duration, Instant};
 pub(crate) const SAMPLE_MS: u64 = 10;
 /// The same with nothing to send: only keeps the noise floor up to date.
 const IDLE_SAMPLE_MS: u64 = 1000;
+/// The same with `rxsleep`: the radio has to stay awake for it.
+pub(crate) const SLEEP_SAMPLE_MS: u64 = 10_000;
+/// Time for the radio to start receiving before a sample.
+pub(crate) const SETTLE_MS: u64 = 15;
 /// RSSI this far above the noise floor counts as interference.
 pub(crate) const INTERFERENCE_DB: i16 = 11;
 /// Interference that lasts this long below `RECAL_LIMIT_DBM` is taken as a
