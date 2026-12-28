@@ -295,8 +295,7 @@ saved: ... repeat=on ... duty=5% ...
 | `preamble <n>` | preamble symbols the network uses: sent as is. When receiving the board expects at least 32, and at least what RNodes send, so shorter ones are fine too. Set it if your network uses more than that: a receiver that expects fewer than are sent can miss most frames. Default **16**. With `transport on` RNode's length is used instead |
 | `power <dBm>` | -9..22 |
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
-| `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
-| `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
+| `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit). `preset` sets the band's limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none): to use another, set `duty` after it |
 | `rxsleep <on\|off>` | save power: while idle the radio sleeps for as long as it can still catch a preamble of the length the network uses (`preamble`, or RNode's with `transport on`). Works only if that is long enough: with RNodes at SF8/250 kHz an RA-01SH sleeps almost half the time; boards whose radio has a TCXO (HT-RA62, Heltec) wake up too slowly for that and need faster settings, e.g. SF7/250 kHz. At slow settings there's little or no room. `info` tells if it's in use. Senders with a shorter preamble are missed, and so may be very weak ones. Not in RNode mode. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS

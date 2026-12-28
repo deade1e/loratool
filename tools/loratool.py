@@ -99,8 +99,8 @@ ANNOUNCE = 1800  # "announce" on (0 = off)
 FIELDS = "<IIBBBbHHIBBBB"  # bytes 4..28
 NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "preamble",
          "_rxpre",  # only read by older firmware
-         "announce", "forward", "duty", "presetduty_off",
-         "_access"]  # only read by older firmware
+         "announce", "forward", "duty",
+         "_presetduty", "_access"]  # only read by older firmware
 
 
 def fnv1a(data):
@@ -138,7 +138,6 @@ def fmt(s):
         "repeat=" + ("on" if s["forward"] == REPEAT else "off"),
         "transport=" + ("on" if s["forward"] == TRANSPORT else "off"),
         "duty=" + ("off" if s["duty"] == 0 else f"{s['duty']}%"),
-        "presetduty=" + ("off" if s["presetduty_off"] else "on"),
         "rxsleep=" + ("on" if s["rxsleep"] else "off"),
     ])
 
@@ -226,7 +225,6 @@ SETTERS = {
     "power": ("power", int),
     "repeat": ("forward", lambda v: REPEAT * on_off(v)),
     "duty": ("duty", parse_duty),
-    "presetduty": ("presetduty_off", lambda v: 1 - on_off(v)),
     "rxsleep": ("rxsleep", lambda v: RXSLEEP * on_off(v)),
 }
 
@@ -242,7 +240,6 @@ SET_HELP = """keys:
   repeat <on|off>      retransmit received frames (blind repeater), instead of
                        Reticulum transport
   duty <percent|off>   max share of each hour spent transmitting
-  presetduty <on|off>  `preset` also sets the band's duty limit
   rxsleep <on|off>     let the radio sleep between checks for a preamble, if the
                        network's is long enough (see `info`)
 Reticulum settings are under: reticulum"""
@@ -598,14 +595,14 @@ def main():
             s = decode(b.hw(HW_GET))
             _, label, s["freq"], s["bw"], s["sf"], s["cr"], s["sync"], pre, duty = pr
             s["preamble"] = pre
-            if not s["presetduty_off"] and duty is not None:
+            if duty is not None:
                 s["duty"] = duty
             print(label)
             apply(b, s, not a.no_save)
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
             s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, preamble=16, power=22,
-                     announce=ANNOUNCE, forward=0, duty=10, presetduty_off=0, rxsleep=0)
+                     announce=ANNOUNCE, forward=0, duty=10, rxsleep=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":
             s = decode(b.hw(HW_GET))

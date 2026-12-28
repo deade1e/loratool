@@ -49,8 +49,6 @@ pub struct Settings {
     pub transport: bool,
     /// Max percent of each hour spent transmitting (1..=100); 0 = no limit.
     pub duty_percent: u8,
-    /// `preset` also sets `duty_percent` to the preset band's limit.
-    pub preset_duty: bool,
     /// While idle, let the radio sleep for as long as it can still catch the
     /// network's preamble; see [`Self::rx_sleep_us`].
     pub rx_sleep: bool,
@@ -76,7 +74,6 @@ impl Settings {
         repeat: false,
         transport: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
-        preset_duty: true,
         rx_sleep: false,
         implicit_len: 0,
     };
@@ -263,9 +260,7 @@ impl Settings {
         b[20..24].copy_from_slice(&if self.announce { ANNOUNCE_ON } else { 0 }.to_le_bytes());
         b[24] = self.repeat as u8 | (self.transport as u8) << 1 | (self.rx_sleep as u8) << 2;
         b[25] = self.duty_percent;
-        // Stored inverted so 0 (the old reserved value) means "on", the default.
-        b[26] = !self.preset_duty as u8;
-        // b[27] is unused; older versions had a setting for the channel access.
+        // b[26] and b[27] are unused; older versions had settings there.
         let sum = crate::hash(&b[..28]);
         b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
@@ -301,7 +296,6 @@ impl Settings {
             transport: b[24] & 2 != 0,
             rx_sleep: b[24] & 4 != 0,
             duty_percent: b[25],
-            preset_duty: b[26] == 0,
             implicit_len: 0,
         };
         s.validate()?;
@@ -342,7 +336,6 @@ impl core::fmt::Display for Settings {
             0 => write!(f, "off")?,
             p => write!(f, "{}%", p)?,
         }
-        write!(f, " presetduty={}", onoff(self.preset_duty))?;
         write!(f, " rxsleep={}", onoff(self.rx_sleep))?;
         if self.implicit_len != 0 {
             write!(f, " implicit={}", self.implicit_len)?;
@@ -497,7 +490,6 @@ mod tests {
             bandwidth_hz: 250_000,
             tx_power_dbm: -3,
             duty_percent: 1,
-            preset_duty: false,
             ..EU_NARROW
         };
         let b = s.to_bytes();
