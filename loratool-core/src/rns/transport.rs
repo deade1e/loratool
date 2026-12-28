@@ -24,7 +24,7 @@
 
 use super::announce::{self, Announce, Keys};
 use super::identity::{self, SIGNATURE_LEN};
-use super::own::{Config, Own};
+use super::lxmf_service::{Config, LxmfService};
 use super::packet::{DestinationType, Packet, PacketType};
 use super::stamp::{self, STAMP_LEN};
 use super::{HASH_LEN, Hash, truncated_hash};
@@ -138,7 +138,7 @@ pub struct Transport {
     /// Off: only our own address works, nothing is passed on for others.
     routing: bool,
     /// Our own address.
-    own: Option<Own>,
+    lxmf: Option<LxmfService>,
     paths: Vec<Path, PATHS>,
     /// Ring of (hashed) path requests seen.
     requests: [Hash; REQUESTS],
@@ -166,7 +166,7 @@ impl Transport {
         Self {
             id: None,
             routing: true,
-            own: None,
+            lxmf: None,
             paths: Vec::new(),
             requests: [[0; HASH_LEN]; REQUESTS],
             next_request: 0,
@@ -184,8 +184,8 @@ impl Transport {
         self.id = Some(id);
     }
 
-    pub fn set_own(&mut self, own: Own) {
-        self.own = Some(own);
+    pub fn set_lxmf(&mut self, lxmf: LxmfService) {
+        self.lxmf = Some(lxmf);
     }
 
     pub fn set_routing(&mut self, on: bool) {
@@ -199,34 +199,34 @@ impl Transport {
 
     /// Announce our own address, or not.
     pub fn set_announce(&mut self, on: bool, now: Instant) {
-        if let Some(own) = &mut self.own {
-            own.set_on(on, now);
+        if let Some(lxmf) = &mut self.lxmf {
+            lxmf.set_on(on, now);
         }
     }
 
     /// Next announce of our own address at `at`.
     pub fn plan_announce(&mut self, at: Instant) {
-        if let Some(own) = &mut self.own {
-            own.plan(at);
+        if let Some(lxmf) = &mut self.lxmf {
+            lxmf.plan(at);
         }
     }
 
     /// Our announce, right now.
     pub fn announce_now(&mut self, now: Instant, random: u32, name: &str, info: &[u8]) -> Option<Vec<u8, MTU>> {
-        self.own.as_mut()?.announce_now(now, random, name, info, false)
+        self.lxmf.as_mut()?.announce_now(now, random, name, info, false)
     }
 
-    pub fn own(&self) -> Option<&Own> {
-        self.own.as_ref()
+    pub fn lxmf(&self) -> Option<&LxmfService> {
+        self.lxmf.as_ref()
     }
 
     /// Other contacts to take the time from; we may have heard them already.
     pub fn set_contacts(&mut self, config: Config, now: Instant) {
-        let Some(own) = &mut self.own else { return };
-        own.set_config(config, now);
+        let Some(lxmf) = &mut self.lxmf else { return };
+        lxmf.set_config(config, now);
         for x in &self.paths {
             if let Some(keys) = Keys::of(&x.announce, x.context_flag) {
-                own.heard(&x.destination, keys, x.emitted, x.updated);
+                lxmf.heard(&x.destination, keys, x.emitted, x.updated);
             }
         }
     }
@@ -279,13 +279,13 @@ impl Transport {
         } else if p.packet_type == PacketType::Data
             && p.destination_type == DestinationType::Single
             && p.transport_id.is_none_or(|t| *t == id)
-            && let Some(own) = &mut self.own
-            && own.destination() == p.destination
+            && let Some(lxmf) = &mut self.lxmf
+            && lxmf.destination() == p.destination
         {
-            return own.receive(&p, now);
+            return lxmf.receive(&p, now);
         } else if p.packet_type == PacketType::Proof
-            && let Some(own) = &mut self.own
-            && own.is_reply_proof(&p)
+            && let Some(lxmf) = &mut self.lxmf
+            && lxmf.is_reply_proof(&p)
         {
             return None;
         } else if self.routing {
@@ -459,7 +459,7 @@ impl Transport {
     }
 
     fn on_announce(&mut self, p: &Packet, now: Instant, random: u32) {
-        if self.own.as_ref().is_some_and(|o| o.destination() == p.destination) {
+        if self.lxmf.as_ref().is_some_and(|o| o.destination() == p.destination) {
             return; // ours, sent on by another node
         }
         let known = self.paths.iter().position(|x| x.destination == *p.destination);
@@ -473,10 +473,10 @@ impl Transport {
         }
         let Ok(a) = Announce::verify(p, true) else { return };
         let hops = p.hops + 1;
-        if let Some(own) = &mut self.own
+        if let Some(lxmf) = &mut self.lxmf
             && let Some(keys) = Keys::of(p.data, p.context_flag)
         {
-            own.heard(a.destination, keys, a.emitted(), now);
+            lxmf.heard(a.destination, keys, a.emitted(), now);
         }
 
         if let Some(i) = known {
@@ -530,7 +530,7 @@ impl Transport {
         let (wanted, rest) = data.split_at(HASH_LEN);
         let (requester, rest) = rest.split_at(HASH_LEN);
         let (tag, ext) = rest.split_at(HASH_LEN);
-        let ours = self.own.as_ref().is_some_and(|o| o.destination() == wanted);
+        let ours = self.lxmf.as_ref().is_some_and(|o| o.destination() == wanted);
         let path = self.paths.iter().position(|x| self.routing && x.destination == wanted);
         if !ours && path.is_none() {
             return;
@@ -548,8 +548,8 @@ impl Transport {
         self.requests[self.next_request] = request;
         self.next_request = (self.next_request + 1) % REQUESTS;
 
-        if ours && let Some(own) = &mut self.own {
-            own.requested(now);
+        if ours && let Some(lxmf) = &mut self.lxmf {
+            lxmf.requested(now);
         }
         let Some(path) = path.map(|i| &mut self.paths[i]) else { return };
         // Our path goes through the node that asks: no use to it.
@@ -562,16 +562,16 @@ impl Transport {
         path.pending = Some(Pending { due: now + ANSWER_GRACE, sent: 1, heard: 0, answer: true });
     }
 
-    /// When [`Transport::poll_own`] has something to send next.
-    pub fn next_own(&self) -> Option<Instant> {
-        self.own.as_ref().and_then(Own::next)
+    /// When [`Transport::poll_lxmf`] has something to send next.
+    pub fn next_lxmf(&self) -> Option<Instant> {
+        self.lxmf.as_ref().and_then(LxmfService::next)
     }
 
     /// The next packet of our own address, if one is due: its announce, or a
     /// reply. `name`: shown in apps; `info`: more about the node, one
     /// msgpack value; `status`: the reply to "status".
-    pub fn poll_own(&mut self, now: Instant, random: u32, name: &str, info: &[u8], status: &str) -> Option<Vec<u8, MTU>> {
-        let packet = self.own.as_mut()?.poll(now, random, name, info, status)?;
+    pub fn poll_lxmf(&mut self, now: Instant, random: u32, name: &str, info: &[u8], status: &str) -> Option<Vec<u8, MTU>> {
+        let packet = self.lxmf.as_mut()?.poll(now, random, name, info, status)?;
         let p = Packet::parse(&packet).ok()?;
         // A reply to somebody further away goes through the next node.
         match self.paths.iter_mut().find(|x| x.destination == *p.destination) {
@@ -672,7 +672,7 @@ const _: () = assert!(RNS_MTU <= MTU);
 mod tests {
     use super::*;
     use crate::rns::identity::Identity;
-    use crate::rns::own::Confirm;
+    use crate::rns::lxmf_service::Confirm;
     use crate::rns::sha256;
 
     const ME: Hash = [0xAA; HASH_LEN];
@@ -761,15 +761,15 @@ mod tests {
     fn replies_take_the_known_path() {
         let us = Identity::from_secret(&core::array::from_fn(|i| i as u8));
         let mut stamp = [0; STAMP_LEN];
-        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see own.rs
+        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see lxmf_service.rs
         for hops in [0, 2] {
             let (mut t, d) = (node(), dest(0));
             let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: Confirm::Contacts };
-            t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
-            let to = *t.own().unwrap().destination();
+            t.set_lxmf(LxmfService::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
+            let to = *t.lxmf().unwrap().destination();
             let announce = d.announce(1000, true);
             t.on_packet(&if hops == 0 { announce } else { relayed(&announce, &OTHER, hops) }, at(0), 0, air);
-            assert!(t.poll_own(at(15_000), 1, "n", &[0xC0], "").is_some());
+            assert!(t.poll_lxmf(at(15_000), 1, "n", &[0xC0], "").is_some());
 
             let m: Vec<u8, MTU> = crate::rns::lxmf::compose(&d.identity, &d.hash, &to, 1010, "status").unwrap();
             let mut raw: Vec<u8, MTU> = Vec::from_slice(&[0, hops]).unwrap();
@@ -780,7 +780,7 @@ mod tests {
             raw.extend_from_slice(&identity::encrypt::<MTU>(&m, public, us.hash(), once).unwrap()).unwrap();
             assert!(t.on_packet(&raw, at(20_000), 0, air).is_some()); // confirmed
 
-            let reply = t.poll_own(at(21_500), 1, "n", &[0xC0], "fine").unwrap();
+            let reply = t.poll_lxmf(at(21_500), 1, "n", &[0xC0], "fine").unwrap();
             let p = Packet::parse(&reply).unwrap();
             assert_eq!((p.destination, p.transport_id), (&d.hash, (hops > 0).then_some(&OTHER)));
             assert!(d.identity.decrypt::<MTU>(p.data).unwrap().windows(4).any(|w| w == b"fine"));
@@ -792,15 +792,15 @@ mod tests {
             proof.push(0).unwrap();
             proof.extend_from_slice(&d.identity.sign(&hash)).unwrap();
             assert!(t.on_packet(&proof, at(22_000), 0, air).is_none());
-            assert!(t.next_own().is_some_and(|n| n > at(1_000_000)));
+            assert!(t.next_lxmf().is_some_and(|n| n > at(1_000_000)));
         }
     }
 
     #[test]
     fn confirms_packets_sent_to_us() {
         let mut t = node();
-        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
-        let us = *t.own().unwrap().destination();
+        t.set_lxmf(LxmfService::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
+        let us = *t.lxmf().unwrap().destination();
         let packet = |dest: &Hash, len: usize, fill: u8| {
             let mut raw: Vec<u8, MTU> = Vec::new();
             raw.extend_from_slice(&[0x00, 0]).unwrap();
@@ -838,17 +838,17 @@ mod tests {
     fn own_address() {
         let (mut t, d) = (node(), dest(0));
         let mut stamp = [0; STAMP_LEN];
-        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see own.rs
+        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see lxmf_service.rs
         let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: Confirm::None };
-        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
-        let us = *t.own().unwrap().destination();
+        t.set_lxmf(LxmfService::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), Config::default()));
+        let us = *t.lxmf().unwrap().destination();
 
         // Heard before it became a contact.
         t.on_packet(&d.announce(1000, true), at(2000), 0, air);
-        assert_eq!(t.next_own(), None);
+        assert_eq!(t.next_lxmf(), None);
         t.set_contacts(config.clone(), at(3000));
-        assert_eq!(t.next_own(), Some(at(17_000)));
-        let raw = t.poll_own(at(17_000), 1, "n", &[0xC0], "").unwrap();
+        assert_eq!(t.next_lxmf(), Some(at(17_000)));
+        let raw = t.poll_lxmf(at(17_000), 1, "n", &[0xC0], "").unwrap();
         assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), true).unwrap().emitted(), 1015);
 
         // Our announce coming back isn't a path.
@@ -857,18 +857,18 @@ mod tests {
 
         // Unstamped requests are ignored, the same one is answered once.
         t.on_packet(&request(&us, &REQUESTER, 1, false), at(60_000), 0, air);
-        assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
+        assert_eq!(t.next_lxmf(), Some(at(17_000 + 7_200_000)));
         t.on_packet(&request(&us, &REQUESTER, 1, true), at(60_000), 0, air);
-        assert_eq!(t.next_own(), Some(at(60_000)));
-        assert_eq!(Packet::parse(&t.poll_own(at(60_000), 1, "n", &[0xC0], "").unwrap()).unwrap().context, 0x0B);
+        assert_eq!(t.next_lxmf(), Some(at(60_000)));
+        assert_eq!(Packet::parse(&t.poll_lxmf(at(60_000), 1, "n", &[0xC0], "").unwrap()).unwrap().context, 0x0B);
         t.on_packet(&request(&us, &REQUESTER, 1, true), at(120_000), 0, air);
-        assert_eq!(t.next_own(), Some(at(17_000 + 7_200_000)));
+        assert_eq!(t.next_lxmf(), Some(at(17_000 + 7_200_000)));
 
         // From the announce itself, after a boot.
         let mut t = node();
-        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
+        t.set_lxmf(LxmfService::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
         t.on_packet(&d.announce(2000, true), at(1000), 0, air);
-        assert_eq!(t.next_own(), Some(at(16_000)));
+        assert_eq!(t.next_lxmf(), Some(at(16_000)));
     }
 
     /// Transport off: our own address works, nothing is passed on.
@@ -876,10 +876,10 @@ mod tests {
     fn without_routing() {
         let (mut t, d) = (node(), dest(0));
         let mut stamp = [0; STAMP_LEN];
-        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see own.rs
+        stamp[..8].copy_from_slice(&5_031_398u64.to_le_bytes()); // see lxmf_service.rs
         let config = Config { stamp, contacts: Vec::from_slice(&[d.hash]).unwrap(), confirm: Confirm::All };
-        t.set_own(Own::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
-        let us = *t.own().unwrap().destination();
+        t.set_lxmf(LxmfService::new(Identity::from_secret(&core::array::from_fn(|i| i as u8)), config));
+        let us = *t.lxmf().unwrap().destination();
         t.on_packet(&d.announce(1000, true), at(1000), 0, air);
         assert!(t.next().is_some()); // to pass on
         t.set_routing(false);
@@ -893,10 +893,10 @@ mod tests {
         assert!(t.on_packet(&relayed(&data, &ME, 0), at(4000), 0, air).is_none());
 
         // The time from the contact, path requests and packets for us.
-        let raw = t.poll_own(at(16_000), 1, "n", &[0xC0], "").unwrap();
+        let raw = t.poll_lxmf(at(16_000), 1, "n", &[0xC0], "").unwrap();
         assert_eq!(Announce::verify(&Packet::parse(&raw).unwrap(), true).unwrap().emitted(), 2014);
         t.on_packet(&request(&us, &REQUESTER, 2, true), at(60_000), 0, air);
-        assert_eq!(t.next_own(), Some(at(60_000)));
+        assert_eq!(t.next_lxmf(), Some(at(60_000)));
         data[2..18].copy_from_slice(&us);
         assert!(t.on_packet(&data, at(61_000), 0, air).is_some());
     }

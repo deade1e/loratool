@@ -150,7 +150,7 @@ struct Reply {
     due: Instant,
 }
 
-pub struct Own {
+pub struct LxmfService {
     identity: Identity,
     name_hash: [u8; NAME_HASH_LEN],
     destination: Hash,
@@ -174,7 +174,7 @@ pub struct Own {
     reply: Option<Reply>,
 }
 
-impl Own {
+impl LxmfService {
     pub fn new(identity: Identity, config: Config) -> Self {
         let mut name_hash = [0; NAME_HASH_LEN];
         name_hash.copy_from_slice(&sha256(&[b"lxmf.delivery"])[..NAME_HASH_LEN]);
@@ -360,7 +360,7 @@ impl Own {
         }
     }
 
-    /// When [`Own::poll`] has something to send next.
+    /// When [`LxmfService::poll`] has something to send next.
     pub(super) fn next(&self) -> Option<Instant> {
         let question = self.question.map(|(_, t)| t);
         [self.next, self.answer, question, self.reply.as_ref().map(|r| r.due)].into_iter().flatten().min()
@@ -472,10 +472,10 @@ mod tests {
         Config { stamp, contacts: Vec::from_slice(&[FRIEND]).unwrap(), confirm: Confirm::None }
     }
 
-    fn own() -> Own {
+    fn own() -> LxmfService {
         let identity = Identity::from_secret(&core::array::from_fn(|i| i as u8));
         assert_eq!(identity.public(), &unhex::<64>(PUBLIC));
-        Own::new(identity, config())
+        LxmfService::new(identity, config())
     }
 
     fn emitted(raw: &[u8]) -> u64 {
@@ -633,7 +633,7 @@ mod tests {
         let _ = o.poll(at(15), 7, "n", NIL, ""); // the announce
 
         let ours = Keys::of(o.identity.public(), false).unwrap();
-        let ask = |o: &mut Own, time: u64, text: &str, now: Instant| {
+        let ask = |o: &mut LxmfService, time: u64, text: &str, now: Instant| {
             let m: Vec<u8, MTU> = lxmf::compose(&phone, &address, &us, time, text).unwrap();
             let data: Vec<u8, 400> =
                 identity::encrypt(&m, &ours.encryption, &ours.identity, phone.one_time(&[&m])).unwrap();

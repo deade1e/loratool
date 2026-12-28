@@ -3,7 +3,7 @@
 //! record checks itself (magic and checksum), so erased flash or leftovers of
 //! another firmware count as nothing saved.
 
-use crate::rns::{identity, own};
+use crate::rns::{identity, lxmf_service};
 use crate::settings::{self, Settings};
 use crate::ble;
 use core::future::Future;
@@ -66,11 +66,11 @@ pub(crate) async fn save_bluetooth(flash: &mut impl Storage) -> Result<(), ()> {
     save(flash, Record::Bluetooth, &ble::to_bytes()).await
 }
 
-pub(crate) fn load_contacts(flash: &mut impl Storage) -> Option<own::Config> {
-    own::Config::from_stored(&flash.read(Record::Contacts)?)
+pub(crate) fn load_contacts(flash: &mut impl Storage) -> Option<lxmf_service::Config> {
+    lxmf_service::Config::from_stored(&flash.read(Record::Contacts)?)
 }
 
-pub(crate) async fn save_contacts(flash: &mut impl Storage, c: &own::Config) -> Result<(), ()> {
+pub(crate) async fn save_contacts(flash: &mut impl Storage, c: &lxmf_service::Config) -> Result<(), ()> {
     save(flash, Record::Contacts, &c.to_stored()).await
 }
 
@@ -162,7 +162,7 @@ pub(crate) mod tests {
     fn contacts_come_back() {
         let mut f = Ram::ERASED;
         assert_eq!(load_contacts(&mut f), None);
-        let c = own::Config { contacts: heapless::Vec::from_slice(&[[7; 16]]).unwrap(), ..Default::default() };
+        let c = lxmf_service::Config { contacts: heapless::Vec::from_slice(&[[7; 16]]).unwrap(), ..Default::default() };
         assert_eq!(block_on(save_contacts(&mut f, &c)), Ok(()));
         assert_eq!(load_contacts(&mut f), Some(c));
     }

@@ -8,7 +8,7 @@
 pub mod announce;
 pub mod identity;
 mod lxmf;
-pub mod own;
+pub mod lxmf_service;
 pub mod packet;
 mod stamp;
 pub mod transport;

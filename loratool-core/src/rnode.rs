@@ -24,7 +24,7 @@
 //! DETECT, `0x06` is RNode's RADIO_STATE.
 
 use crate::ble::Command;
-use crate::rns::own;
+use crate::rns::lxmf_service;
 use crate::rom;
 use crate::settings::{self, Settings};
 use core::cell::RefCell;
@@ -415,7 +415,7 @@ pub(crate) enum HostAction {
     /// SetHardware INFO: ask the node for its status, then [`hw_reply_data`].
     HwInfo,
     /// SetHardware ALLOW: set (if given) and report our own address' contacts.
-    HwAllow(Option<own::Config>),
+    HwAllow(Option<lxmf_service::Config>),
     /// SetHardware SAVE: save `settings::get()`, then [`hw_reply`].
     HwSave,
     /// SetHardware SEND: queue a text message, then [`hw_reply`].
@@ -734,7 +734,7 @@ const HW_BOOTLOADER: u8 = 0x07;
 pub(crate) const HW_BLUETOOTH: u8 = 0x08;
 /// Sent unasked while pairing: PIN (u32 BE), then nothing = paired, or an error.
 const HW_PAIRING: u8 = 0x09;
-/// Our own Reticulum address and its contacts (`rns::own`): no data = report
+/// Our own Reticulum address and its contacts (`rns::lxmf_service`): no data = report
 /// them, stamp + confirm + contacts = set and save them first. Only over USB.
 pub(crate) const HW_ALLOW: u8 = 0x0A;
 
@@ -804,7 +804,7 @@ async fn hw(link: Link, p: &[u8]) -> HostAction {
             return HostAction::Ble { cmd, hw: true };
         }
         HW_ALLOW if data.is_empty() => return HostAction::HwAllow(None),
-        HW_ALLOW => match own::Config::from_host(data) {
+        HW_ALLOW => match lxmf_service::Config::from_host(data) {
             Some(c) => return HostAction::HwAllow(Some(c)),
             None => hw_reply(op, Err("bad contact list")).await,
         },
@@ -827,7 +827,7 @@ async fn hw(link: Link, p: &[u8]) -> HostAction {
 
 /// Successful reply to a SetHardware command, with data.
 pub(crate) async fn hw_reply_data(op: u8, data: &[u8]) {
-    let mut out: heapless::Vec<u8, { 2 + own::REPORT_LEN }> = heapless::Vec::new();
+    let mut out: heapless::Vec<u8, { 2 + lxmf_service::REPORT_LEN }> = heapless::Vec::new();
     let _ = out.extend_from_slice(&[op, 0]);
     let _ = out.extend_from_slice(data);
     send(CMD_RADIO_STATE, &out).await;

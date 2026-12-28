@@ -41,7 +41,7 @@ pub struct Settings {
     pub preamble: u16,
     /// SX1262 output power, -9..=22 dBm.
     pub tx_power_dbm: i8,
-    /// Announce our own Reticulum address (see `rns::own`).
+    /// Announce our own Reticulum address (see `rns::lxmf_service`).
     pub announce: bool,
     /// Retransmit received frames (blind repeater). Off = listen and log only.
     pub repeat: bool,

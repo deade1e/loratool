@@ -380,7 +380,7 @@ def bluetooth(b, action):
         print(f"PIN: {int.from_bytes(r, 'big'):06}")
 
 
-# ---- The node's own Reticulum address (rns/own.rs) ----
+# ---- The node's own Reticulum address (rns/lxmf_service.rs) ----
 
 CONTACTS_MAX = 8
 STAMP_LEN = 14
@@ -421,7 +421,7 @@ def own_address(b, new=None):
     return r[:64], r[64:80], r[80:n], int.from_bytes(r[n:n + 4], "little"), r[n + 4], contacts
 
 
-CONFIRM = {"off": 0, "on": 1, "contacts": 2}  # own.rs: Confirm
+CONFIRM = {"off": 0, "on": 1, "contacts": 2}  # lxmf_service.rs: Confirm
 
 
 def stamped(own, public, stamp):

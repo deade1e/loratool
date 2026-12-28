@@ -6,7 +6,7 @@
 //! - `repeat on`: forward frames ([`crate::repeater`])
 //! - `transport on`: Reticulum transport node ([`crate::rns::transport`])
 //! - `announce on`: announce our own Reticulum address, answer its messages
-//!   ([`crate::rns::own`]), with or without transport
+//!   ([`crate::rns::lxmf_service`]), with or without transport
 //! - low-battery cutoff ([`crate::battery`])
 //! - duty-cycle limit on everything we transmit ([`crate::airtime`])
 //! - RNode modem mode: a host on the console drives the radio
@@ -27,7 +27,7 @@ use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
 use crate::rns::identity::{Identity, SECRET_LEN};
-use crate::rns::own::{NAME_MAX, Own, STATUS_MAX};
+use crate::rns::lxmf_service::{NAME_MAX, LxmfService, STATUS_MAX};
 use crate::rns::transport::Transport;
 use crate::settings::{self, Settings};
 use crate::storage;
@@ -160,7 +160,7 @@ impl Node {
         if let Some(secret) = identity {
             let identity = Identity::from_secret(&secret);
             transport.set_id(*identity.hash());
-            transport.set_own(Own::new(identity, storage::load_contacts(board.storage()).unwrap_or_default()));
+            transport.set_lxmf(LxmfService::new(identity, storage::load_contacts(board.storage()).unwrap_or_default()));
         }
         // rnodeconf shows the node id as the device serial number.
         rnode::set_serial(board.node_id());
@@ -204,11 +204,11 @@ impl Node {
 
     /// Queue what our own address and transport mode want to send by now.
     async fn run_reticulum<B: Board>(&mut self, board: &mut B, s: &Settings) {
-        if self.can_queue() && self.transport.next_own().is_some_and(|t| Instant::now() >= t) {
+        if self.can_queue() && self.transport.next_lxmf().is_some_and(|t| Instant::now() >= t) {
             let record = self.status(board).await;
             let (name, text) = (own_name(&record), own_status(&record, self.transport.forwarded()));
             let random = self.rng.next();
-            if let Some(p) = self.transport.poll_own(Instant::now(), random, &name, &record.announce_info(), &text) {
+            if let Some(p) = self.transport.poll_lxmf(Instant::now(), random, &name, &record.announce_info(), &text) {
                 self.queue_packet(&p, false, None);
             }
         }
@@ -420,9 +420,9 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
             }
         }
         Request::Allow(config) => {
-            let r = match (config, n.transport.own()) {
+            let r = match (config, n.transport.lxmf()) {
                 (_, None) => Err("no Reticulum identity"),
-                (Some(c), Some(own)) if !c.contacts.is_empty() && !own.stamp_valid(&c.stamp) => Err("bad stamp"),
+                (Some(c), Some(lxmf)) if !c.contacts.is_empty() && !lxmf.stamp_valid(&c.stamp) => Err("bad stamp"),
                 (Some(c), _) if storage::save_contacts(board.storage(), &c).await.is_err() => Err("saving failed"),
                 (Some(c), _) => {
                     n.transport.set_contacts(c, Instant::now());
@@ -431,7 +431,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
                 (None, _) => Ok(()),
             };
             let now = Instant::now();
-            host::ALLOW_REPLY.signal(r.map(|()| n.transport.own().map(|o| o.report(now)).unwrap_or_default()));
+            host::ALLOW_REPLY.signal(r.map(|()| n.transport.lxmf().map(|o| o.report(now)).unwrap_or_default()));
         }
         Request::Send(t) => host::REPLY.signal(match on {
             true => n.queue_text(board, &t),
@@ -554,8 +554,8 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // Wake up for the next channel sample, battery check, announce or
         // transport packet, or when a frame should have arrived by now.
         let transport = if s.transport && node.can_queue() { node.transport.next() } else { None };
-        let own = if node.can_queue() { node.transport.next_own() } else { None };
-        let wake = [own, in_flight_until, node.battery.next_check(), node.next_stats, Some(node.next_sample), transport]
+        let lxmf = if node.can_queue() { node.transport.next_lxmf() } else { None };
+        let wake = [lxmf, in_flight_until, node.battery.next_check(), node.next_stats, Some(node.next_sample), transport]
             .into_iter()
             .flatten()
             .min();

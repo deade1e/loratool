@@ -11,7 +11,7 @@
 
 use crate::ble;
 use crate::rnode::{self, HostAction, Link};
-use crate::rns::own;
+use crate::rns::lxmf_service;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -25,7 +25,7 @@ pub(crate) enum Request {
     SaveBle { reply: bool },
     /// Set the contacts of our own address if given; the state comes back on
     /// [`ALLOW_REPLY`].
-    Allow(Option<own::Config>),
+    Allow(Option<lxmf_service::Config>),
     /// Queue a text message; the result comes back on [`REPLY`].
     Send(Text),
     /// Status for the host; the answer comes back on [`INFO_REPLY`].
@@ -49,7 +49,7 @@ pub(crate) static REQUESTS: Channel<CriticalSectionRawMutex, Request, 1> = Chann
 /// The node's answer to `Save` / `Send`: `Err` carries the reason.
 pub(crate) static REPLY: Signal<CriticalSectionRawMutex, Result<(), &'static str>> = Signal::new();
 
-pub(crate) static ALLOW_REPLY: Signal<CriticalSectionRawMutex, Result<own::Report, &'static str>> = Signal::new();
+pub(crate) static ALLOW_REPLY: Signal<CriticalSectionRawMutex, Result<lxmf_service::Report, &'static str>> = Signal::new();
 
 /// INFO data from the node: the status record (`status.rs` layout), the
 /// radio state (0 on, 1 off, 2 low battery, 3 failed, 4 on with `rxsleep`), radio errors since boot (u32
