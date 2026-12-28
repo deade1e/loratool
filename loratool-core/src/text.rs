@@ -1,10 +1,8 @@
 //! Plain text messages: `loratool.py send`.
 //!
 //! Frame: magic `b"LRT"` (LoRa Text), sender node id (4 bytes, little
-//! endian), then the message as UTF-8. Receivers log it as a normal `FRAME`
-//! line; showing it as text is the client's job (`decode` is here for that
-//! and for tests). Repeaters forward it like any other frame; other LoRa
-//! software just sees an unknown packet.
+//! endian), then the message as UTF-8. Repeaters forward it like any other
+//! frame; other LoRa software just sees an unknown packet.
 
 pub const MAGIC: [u8; 3] = *b"LRT";
 const HEADER: usize = 7;
@@ -23,26 +21,18 @@ pub fn encode(node_id: u32, text: &str) -> Option<([u8; 255], usize)> {
     Some((b, HEADER + text.len()))
 }
 
-/// `(sender node id, message)` if `buf` is a text frame with valid UTF-8.
-pub fn decode(buf: &[u8]) -> Option<(u32, &str)> {
-    if buf.len() <= HEADER || buf[0..3] != MAGIC {
-        return None;
-    }
-    let id = u32::from_le_bytes([buf[3], buf[4], buf[5], buf[6]]);
-    core::str::from_utf8(&buf[HEADER..]).ok().map(|t| (id, t))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip() {
-        let (b, n) = encode(0x3de3_70a2, "ciao da Palermo").unwrap();
-        assert_eq!(&b[..3], b"LRT");
-        assert_eq!(decode(&b[..n]), Some((0x3de3_70a2, "ciao da Palermo")));
+    fn layout() {
+        let (b, n) = encode(0x3de3_70a2, "ciao").unwrap();
+        assert_eq!(&b[..n], b"LRT\xa2\x70\xe3\x3dciao");
         assert!(encode(1, "").is_none());
-        assert!(decode(b"LRT\x01\x00\x00\x00").is_none()); // no text
-        assert!(decode(b"LRB\x01\x00\x00\x00hi").is_none()); // other magic
+        let long = [b'a'; MAX_LEN + 1];
+        let long = core::str::from_utf8(&long).unwrap();
+        assert!(encode(1, long).is_none());
+        assert_eq!(encode(1, &long[1..]).unwrap().1, 255);
     }
 }

@@ -215,10 +215,6 @@ impl Own {
         &self.destination
     }
 
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
     /// Is this stamp good for our address?
     pub fn stamp_valid(&self, stamp: &[u8; STAMP_LEN]) -> bool {
         let material: [&[u8]; 3] = [&self.destination, self.identity.public(), &self.name_hash];
