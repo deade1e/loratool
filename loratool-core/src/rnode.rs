@@ -25,7 +25,7 @@
 
 use crate::ble::Command;
 use crate::rns::own;
-use crate::rom::{ROM_LEN, Rom, TncConfig};
+use crate::rom;
 use crate::settings::{self, Settings};
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -663,9 +663,7 @@ async fn handle(link: Link, cmd: u8, p: &[u8]) -> HostAction {
         // Device info + TNC config for rnodeconf, built from the node id and
         // the saved settings (see rom.rs).
         CMD_ROM_READ => {
-            let rom = Rom { serial: SERIAL.load(Ordering::Relaxed), tnc: TncConfig::try_from(&settings::get()).ok() };
-            let image: [u8; ROM_LEN] = (&rom).into();
-            send(CMD_ROM_READ, &image).await
+            send(CMD_ROM_READ, &rom::image(SERIAL.load(Ordering::Relaxed), &settings::get())).await
         }
         // `rnodeconf -N`: like `loratool.py clear` (+ save): stored settings
         // erased, radio off once RNode mode ends.

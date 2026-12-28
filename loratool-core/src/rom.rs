@@ -40,67 +40,30 @@ const ADDR_CONF_OK: usize = 0xA7;
 /// display, WiFi options) reads as erased (0xFF = defaults).
 pub(crate) const ROM_LEN: usize = 0xC8;
 
-/// The radio settings a TNC-mode RNode starts with.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct TncConfig {
-    pub(crate) frequency_hz: u32,
-    pub(crate) bandwidth_hz: u32,
-    pub(crate) sf: u8,
-    pub(crate) cr: u8,
-    pub(crate) tx_power_dbm: i8,
-}
-
-/// Settings missing a network parameter have no TNC config.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Incomplete;
-
-impl TryFrom<&Settings> for TncConfig {
-    type Error = Incomplete;
-
-    fn try_from(s: &Settings) -> Result<Self, Incomplete> {
-        s.is_complete()
-            .then_some(Self {
-                frequency_hz: s.frequency_hz,
-                bandwidth_hz: s.bandwidth_hz,
-                sf: s.sf,
-                cr: s.cr,
-                tx_power_dbm: s.tx_power_dbm,
-            })
-            .ok_or(Incomplete)
+/// Device info and TNC config (the radio settings a TNC-mode RNode starts
+/// with), if `s` is complete.
+pub(crate) fn image(serial: u32, s: &Settings) -> [u8; ROM_LEN] {
+    let mut b = [0xFF; ROM_LEN];
+    b[ADDR_PRODUCT] = PRODUCT_HOMEBREW;
+    b[ADDR_MODEL] = MODEL_UNKNOWN_BAND;
+    b[ADDR_HW_REV] = HW_REV;
+    b[ADDR_SERIAL..ADDR_SERIAL + 4].copy_from_slice(&serial.to_be_bytes());
+    // Manufacturing time (unix seconds): unknown.
+    b[ADDR_MADE..ADDR_MADE + 4].copy_from_slice(&[0; 4]);
+    // MD5 over product, model, hw rev, serial and made: rnodeconf only
+    // accepts the info when this matches.
+    let sum = Md5::digest(&b[ADDR_PRODUCT..ADDR_CHKSUM]);
+    b[ADDR_CHKSUM..ADDR_CHKSUM + 16].copy_from_slice(&sum);
+    b[ADDR_INFO_LOCK] = INFO_LOCK;
+    if s.is_complete() {
+        b[ADDR_CONF_SF] = s.sf;
+        b[ADDR_CONF_CR] = s.cr;
+        b[ADDR_CONF_TXP] = s.tx_power_dbm as u8;
+        b[ADDR_CONF_BW..ADDR_CONF_BW + 4].copy_from_slice(&s.bandwidth_hz.to_be_bytes());
+        b[ADDR_CONF_FREQ..ADDR_CONF_FREQ + 4].copy_from_slice(&s.frequency_hz.to_be_bytes());
+        b[ADDR_CONF_OK] = CONF_OK;
     }
-}
-
-/// Device info + TNC config, i.e. what an RNode's EEPROM holds.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Rom {
-    pub(crate) serial: u32,
-    pub(crate) tnc: Option<TncConfig>,
-}
-
-impl From<&Rom> for [u8; ROM_LEN] {
-    fn from(r: &Rom) -> Self {
-        let mut b = [0xFF; ROM_LEN];
-        b[ADDR_PRODUCT] = PRODUCT_HOMEBREW;
-        b[ADDR_MODEL] = MODEL_UNKNOWN_BAND;
-        b[ADDR_HW_REV] = HW_REV;
-        b[ADDR_SERIAL..ADDR_SERIAL + 4].copy_from_slice(&r.serial.to_be_bytes());
-        // Manufacturing time (unix seconds): unknown.
-        b[ADDR_MADE..ADDR_MADE + 4].copy_from_slice(&[0; 4]);
-        // MD5 over product, model, hw rev, serial and made: rnodeconf only
-        // accepts the info when this matches.
-        let sum = Md5::digest(&b[ADDR_PRODUCT..ADDR_CHKSUM]);
-        b[ADDR_CHKSUM..ADDR_CHKSUM + 16].copy_from_slice(&sum);
-        b[ADDR_INFO_LOCK] = INFO_LOCK;
-        if let Some(t) = r.tnc {
-            b[ADDR_CONF_SF] = t.sf;
-            b[ADDR_CONF_CR] = t.cr;
-            b[ADDR_CONF_TXP] = t.tx_power_dbm as u8;
-            b[ADDR_CONF_BW..ADDR_CONF_BW + 4].copy_from_slice(&t.bandwidth_hz.to_be_bytes());
-            b[ADDR_CONF_FREQ..ADDR_CONF_FREQ + 4].copy_from_slice(&t.frequency_hz.to_be_bytes());
-            b[ADDR_CONF_OK] = CONF_OK;
-        }
-        b
-    }
+    b
 }
 
 #[cfg(test)]
@@ -110,8 +73,7 @@ mod tests {
     #[test]
     fn image_like_rnodeconf_expects() {
         let s = Settings { frequency_hz: 869_618_000, bandwidth_hz: 62_500, sf: 8, cr: 5, tx_power_dbm: 14, ..Settings::UNCONFIGURED };
-        let r = Rom { serial: 0x0102_0304, tnc: TncConfig::try_from(&s).ok() };
-        let b: [u8; ROM_LEN] = (&r).into();
+        let b = image(0x0102_0304, &s);
         assert_eq!(&b[..7], &[0xF0, 0xFE, 0x01, 1, 2, 3, 4]);
         // MD5 of F0 FE 01 01020304 00000000, computed with Python's hashlib.
         let expected = [0x0c, 0x94, 0xb1, 0x22, 0xe0, 0xb6, 0xaf, 0xde, 0x4f, 0x54, 0xe8, 0xd1, 0xf5, 0x05, 0xb2, 0xb9];
@@ -119,8 +81,7 @@ mod tests {
         assert_eq!(b[ADDR_INFO_LOCK], 0x73);
         assert_eq!(&b[ADDR_CONF_SF..=ADDR_CONF_OK], &[8, 5, 14, 0, 0, 0xF4, 0x24, 0x33, 0xD5, 0x51, 0x50, 0x73]);
         // No complete settings: config marked invalid.
-        assert_eq!(TncConfig::try_from(&Settings::UNCONFIGURED), Err(Incomplete));
-        let b: [u8; ROM_LEN] = (&Rom { serial: 0, tnc: None }).into();
+        let b = image(0, &Settings::UNCONFIGURED);
         assert_eq!(b[ADDR_CONF_OK], 0xFF);
     }
 }
