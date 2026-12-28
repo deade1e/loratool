@@ -62,9 +62,7 @@ pub struct Faketec {
     pub wdt: Option<WatchdogHandle>,
     /// From `reset_info_at_boot`.
     pub reset: ResetInfo,
-    /// For the saved settings and Bluetooth state.
-    pub flash: Flash<'static>,
-    pub identity: Option<[u8; identity::SECRET_LEN]>,
+    pub flash: BoardFlash,
 }
 
 impl loratool_core::Board for Faketec {
@@ -72,31 +70,8 @@ impl loratool_core::Board for Faketec {
         self.reset
     }
 
-    async fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
-        save_settings(&mut self.flash, s).await
-    }
-
-    fn identity_secret(&mut self) -> Option<[u8; identity::SECRET_LEN]> {
-        self.identity
-    }
-
-    async fn save_ble(&mut self, b: &[u8; ble::STORED_LEN]) -> Result<(), ()> {
-        write_page(&mut self.flash, BLE_ADDR, b).await?;
-        if load_ble(&mut self.flash).as_ref() == Some(b) { Ok(()) } else { Err(()) }
-    }
-
-    fn load_contacts(&mut self) -> Option<own::Config> {
-        let mut b = [0u8; own::STORED_LEN];
-        self.flash.read(CONTACTS_ADDR, &mut b).ok()?;
-        own::Config::from_stored(&b)
-    }
-
-    async fn save_contacts(&mut self, c: &own::Config) -> Result<(), ()> {
-        if self.load_contacts().as_ref() == Some(c) {
-            return Ok(()); // spare the flash
-        }
-        write_page(&mut self.flash, CONTACTS_ADDR, &c.to_stored()).await?;
-        if self.load_contacts().as_ref() == Some(c) { Ok(()) } else { Err(()) }
+    fn storage(&mut self) -> &mut impl Storage {
+        &mut self.flash
     }
 
     fn reboot(&mut self) -> ! {
@@ -162,27 +137,10 @@ pub fn node_id() -> u32 {
 
 use loratool_core::status::{ResetInfo, ResetReason};
 
-/// Kept in RAM the startup code does not clear (`.uninit` section), so it
-/// survives watchdog and software resets. Power loss scrambles RAM: the magic
-/// and check fields detect that, and the count restarts from 0. Something
-/// else (e.g. the bootloader) could also overwrite it; same outcome.
-#[repr(C)]
-struct Persist {
-    magic: u32,
-    watchdog_resets: u32,
-    check: u32,
-}
-
-const PERSIST_MAGIC: u32 = 0x4C52_4250; // "LRBP"
-
-impl Persist {
-    fn checksum(&self) -> u32 {
-        self.magic ^ self.watchdog_resets ^ 0xA5A5_A5A5
-    }
-}
-
+/// Watchdog resets (see `ResetInfo::at_boot`), in RAM the startup code does
+/// not clear (`.uninit` section), so it survives watchdog and software resets.
 #[unsafe(link_section = ".uninit.persist")]
-static mut PERSIST: core::mem::MaybeUninit<Persist> = core::mem::MaybeUninit::uninit();
+static mut PERSIST: core::mem::MaybeUninit<[u32; 3]> = core::mem::MaybeUninit::uninit();
 
 /// Decode the nRF52840 RESETREAS register value (read once at boot) and
 /// update the persistent watchdog counter. Call once, before any task runs.
@@ -206,103 +164,52 @@ pub fn reset_info_at_boot(resetreas: u32) -> ResetInfo {
     // SAFETY: called once at boot from `main` before anything else touches
     // PERSIST; raw-pointer volatile access, no references to the static mut.
     unsafe {
-        let p = &raw mut PERSIST as *mut Persist;
-        let mut v = core::ptr::read_volatile(p);
-        if reason == ResetReason::PowerOn || v.magic != PERSIST_MAGIC || v.check != v.checksum() {
-            v = Persist { magic: PERSIST_MAGIC, watchdog_resets: 0, check: 0 };
-        }
-        if reason == ResetReason::Watchdog {
-            v.watchdog_resets = v.watchdog_resets.saturating_add(1);
-        }
-        v.check = v.checksum();
-        core::ptr::write_volatile(p, Persist { ..v });
-        ResetInfo { reason, watchdog_resets: v.watchdog_resets.min(u16::MAX as u32) as u16 }
+        let p = &raw mut PERSIST as *mut [u32; 3];
+        let mut kept = core::ptr::read_volatile(p);
+        let info = ResetInfo::at_boot(reason, &mut kept);
+        core::ptr::write_volatile(p, kept);
+        info
     }
 }
 
-// ---- Settings storage in flash ----
+// ---- Flash storage ----
 
-use embassy_nrf::rng::Rng;
-use loratool_core::ble;
-use loratool_core::rns::identity;
-use loratool_core::rns::own;
+use loratool_core::storage::{Record, Storage};
 use nrf_mpsl::{Flash, MultiprotocolServiceLayer};
-use loratool_core::settings::Settings;
 
-/// One 4 KB flash page just below the UF2 bootloader (0xF4000), excluded
-/// from the application in `memory.x`. Flashing a UF2 only writes the pages
-/// the file contains, so saved settings survive firmware updates.
-const SETTINGS_ADDR: u32 = 0xF3000;
-/// The page below it: Bluetooth on/off and paired devices.
-const BLE_ADDR: u32 = 0xF2000;
-/// And below that: the secret of our Reticulum identity.
-const IDENTITY_ADDR: u32 = 0xF1000;
-/// And the contacts our own address takes the time from.
-const CONTACTS_ADDR: u32 = 0xF0000;
+/// One 4 KB flash page per record, just below the UF2 bootloader (0xF4000),
+/// excluded from the application in `memory.x`. Flashing a UF2 only writes the
+/// pages the file contains, so they survive firmware updates.
 const PAGE_SIZE: u32 = 4096;
 
-/// Settings saved with `loratool.py`, or `None` (erased page,
-/// leftovers from another firmware, invalid values) -> use the defaults.
-pub fn load_settings(flash: &mut Flash<'static>) -> Option<Settings> {
-    let mut b = [0u8; Settings::STORED_LEN];
-    flash.read(SETTINGS_ADDR, &mut b).ok()?;
-    Settings::from_bytes(&b)
-}
-
-/// Raw Bluetooth state (`ble::init` checks it).
-pub fn load_ble(flash: &mut Flash<'static>) -> Option<[u8; ble::STORED_LEN]> {
-    let mut b = [0u8; ble::STORED_LEN];
-    flash.read(BLE_ADDR, &mut b).ok()?;
-    Some(b)
-}
-
-/// Our Reticulum identity's secret; at the first boot it's made with the
-/// hardware RNG and saved. `None` if saving failed (try again next boot).
-pub async fn load_or_make_identity(
-    flash: &mut Flash<'static>,
-    rng: &mut Rng<'static, embassy_nrf::mode::Blocking>,
-) -> Option<[u8; identity::SECRET_LEN]> {
-    let mut b = [0u8; identity::STORED_LEN];
-    flash.read(IDENTITY_ADDR, &mut b).ok()?;
-    if let Some(secret) = identity::from_stored(&b) {
-        return Some(secret);
+fn page(r: Record) -> u32 {
+    match r {
+        Record::Settings => 0xF3000,
+        Record::Bluetooth => 0xF2000,
+        Record::Identity => 0xF1000,
+        Record::Contacts => 0xF0000,
     }
-    let mut secret = [0u8; identity::SECRET_LEN];
-    rng.blocking_fill_bytes(&mut secret);
-    write_page(flash, IDENTITY_ADDR, &identity::to_stored(&secret)).await.ok()?;
-    flash.read(IDENTITY_ADDR, &mut b).ok()?;
-    identity::from_stored(&b)
 }
 
-/// Erase a page and write `b` at its start. MPSL runs this in slices between
-/// Bluetooth radio events, so connections survive it.
-async fn write_page<const N: usize>(flash: &mut Flash<'static>, addr: u32, b: &[u8; N]) -> Result<(), ()> {
-    // The driver copies whole words from the buffer: it must be aligned.
-    #[repr(C, align(4))]
-    struct Aligned<const N: usize>([u8; N]);
-    let b = Aligned(*b);
-    flash.erase(addr, addr + PAGE_SIZE).await.map_err(|_| ())?;
-    flash.write(addr, &b.0).await.map_err(|_| ())
-}
+pub struct BoardFlash(pub Flash<'static>);
 
-/// Erase the page and write the settings; incomplete settings (e.g. after
-/// `clear`) just erase it, so the board boots unconfigured. Skipped if
-/// nothing would change, to spare the flash (rated ~10,000 erase cycles).
-async fn save_settings(flash: &mut Flash<'static>, s: &Settings) -> Result<(), ()> {
-    let stored = load_settings(flash);
-    if !s.is_complete() {
-        if stored.is_some() {
-            flash.erase(SETTINGS_ADDR, SETTINGS_ADDR + PAGE_SIZE).await.map_err(|_| ())?;
-        }
-        return if load_settings(flash).is_none() { Ok(()) } else { Err(()) };
+impl Storage for BoardFlash {
+    fn read<const N: usize>(&mut self, r: Record) -> Option<[u8; N]> {
+        let mut b = [0; N];
+        self.0.read(page(r), &mut b).ok()?;
+        Some(b)
     }
-    // Compare what would be stored (session-only fields like `sniff` aren't).
-    if stored.map(|x| x.to_bytes()) == Some(s.to_bytes()) {
-        return Ok(());
+
+    /// MPSL runs this in slices between Bluetooth radio events, so
+    /// connections survive it.
+    async fn write<const N: usize>(&mut self, r: Record, b: &[u8; N]) -> Result<(), ()> {
+        // The driver copies whole words from the buffer: it must be aligned.
+        #[repr(C, align(4))]
+        struct Aligned<const N: usize>([u8; N]);
+        let (at, b) = (page(r), Aligned(*b));
+        self.0.erase(at, at + PAGE_SIZE).await.map_err(|_| ())?;
+        self.0.write(at, &b.0).await.map_err(|_| ())
     }
-    write_page(flash, SETTINGS_ADDR, &s.to_bytes()).await?;
-    // Read back to be sure.
-    if load_settings(flash).map(|x| x.to_bytes()) == Some(s.to_bytes()) { Ok(()) } else { Err(()) }
 }
 
 // ---- Reboots ----

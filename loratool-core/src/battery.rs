@@ -103,8 +103,10 @@ pub(crate) fn charge_state(mv: u16, usb: Option<bool>) -> ChargeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::tests::Ram;
 
     struct TestBoard {
+        flash: Ram,
         mv: u16,
         usb: Option<bool>,
     }
@@ -120,8 +122,8 @@ mod tests {
             self.usb
         }
         fn feed_watchdog(&mut self) {}
-        async fn save_settings(&mut self, _: &crate::settings::Settings) -> Result<(), ()> {
-            Ok(())
+        fn storage(&mut self) -> &mut impl crate::storage::Storage {
+            &mut self.flash
         }
         fn reboot(&mut self) -> ! {
             unreachable!()
@@ -134,7 +136,7 @@ mod tests {
     /// Does the cutoff trigger within `n` checks?
     fn cuts_off(mv: u16, usb: Option<bool>, n: u8) -> bool {
         let mut b = Battery::new();
-        let mut board = TestBoard { mv, usb };
+        let mut board = TestBoard { flash: Ram::ERASED, mv, usb };
         (0..n).any(|_| embassy_futures::block_on(b.check(&mut board)))
     }
 

@@ -32,7 +32,7 @@ use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use loratool_core::config::RADIO_START_S;
-use loratool_core::{Node, ble, settings};
+use loratool_core::{Node, ble, settings, storage};
 use nrf_mpsl::MultiprotocolServiceLayer;
 use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
@@ -151,15 +151,8 @@ async fn main(spawner: Spawner) {
     );
     spawner.spawn(mpsl_task(mpsl).unwrap());
 
-    // Radio settings saved with `loratool.py`, else defaults.
-    let mut flash = nrf_mpsl::Flash::take(mpsl, p.NVMC);
-    let saved = load_settings(&mut flash);
-    if let Some(s) = saved {
-        let _ = settings::init(s);
-    }
-    if let Some(b) = load_ble(&mut flash) {
-        ble::init(&b);
-    }
+    let mut flash = BoardFlash(nrf_mpsl::Flash::take(mpsl, p.NVMC));
+    storage::load(&mut flash);
 
     // USB serial for logs. VBUS detection = notice the cable being plugged.
     usblog::init();
@@ -176,7 +169,11 @@ async fn main(spawner: Spawner) {
     let hwrng = RNG.init(rng::Rng::new_blocking(p.RNG));
     let mut seed = [0u8; 4];
     hwrng.blocking_fill_bytes(&mut seed);
-    let identity = load_or_make_identity(&mut flash, hwrng).await;
+    let identity = storage::load_or_make_identity(&mut flash, |secret| {
+        hwrng.blocking_fill_bytes(secret);
+        Some(())
+    })
+    .await;
 
     // Bluetooth, which takes the RNG from here on. Silent unless enabled.
     let sdc_p = nrf_sdc::Peripherals::new(
@@ -197,7 +194,7 @@ async fn main(spawner: Spawner) {
     ch.time = saadc::Time::_40US;
     let adc = saadc::Saadc::new(p.SAADC, Irqs, adc_cfg, [ch]);
     adc.calibrate().await;
-    let mut board = Faketec { adc, mpsl, wdt: wdt_handle, reset: reset_info, flash, identity };
+    let mut board = Faketec { adc, mpsl, wdt: wdt_handle, reset: reset_info, flash };
 
     // ProMicro: P0.13 switches the external 3V3 rail. Turn it on and give the
     // radio a moment to power up. Kept in a variable so the pin isn't released.
@@ -226,7 +223,7 @@ async fn main(spawner: Spawner) {
         rx_boost: RX_BOOST,
     };
 
-    let mut node = Node::start(&mut board, u32::from_le_bytes(seed));
+    let mut node = Node::start(&mut board, u32::from_le_bytes(seed), identity);
     loop {
         // RXEN is given as the RX antenna-switch pin; TX switching is done by the
         // chip itself through DIO2, so no TX pin.

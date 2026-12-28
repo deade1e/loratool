@@ -1,80 +1,29 @@
 //! USB serial (CDC-ACM, shows up as /dev/ttyACM* on Linux): logs out, KISS
 //! in (configuration with tools/loratool.py, KISS / RNode modem).
 //!
-//! Logs: this module is the backend for the standard `log` crate facade, so
-//! `log::info!()` etc. work from any crate (including `loratool-core`). A call
-//! never blocks: it formats into a stack buffer and pushes the bytes into a
-//! global `Pipe` (a fixed-size byte ring buffer). The USB task drains the pipe
-//! to the host. If nobody is reading, the pipe fills and new lines are
-//! dropped, so the radio loop is never slowed down by logging.
+//! Logs: `loratool_core::console`; the USB task sends them to the host.
 //!
 //! Input: received bytes are passed to `loratool_core::host::Input`.
 
 use core::cell::Cell;
-use core::fmt::Write as _;
 use embassy_futures::join::join3;
 use embassy_futures::select::{Either3, select3};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::{HardwareVbusDetect, VbusDetect};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::pipe::Pipe;
 use embassy_time::Timer;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::{Builder, Config};
+use loratool_core::console::{LOG_OUT, Logger};
 use loratool_core::rnode;
 use loratool_core::host::Input;
 use nrf_mpsl::{Hfclk, MultiprotocolServiceLayer};
 use static_cell::StaticCell;
 
-// `CriticalSectionRawMutex` = safe to touch from any task or interrupt
-// (briefly disables interrupts while accessing the buffer).
-pub static LOG_PIPE: Pipe<CriticalSectionRawMutex, 4096> = Pipe::new();
-
-fn write_line(args: core::fmt::Arguments) {
-    // In RNode mode the port carries only binary KISS frames.
-    if rnode::console_active() {
-        return;
-    }
-    // Fixed-capacity string on the stack (no heap in no_std). Lines longer
-    // than 640 bytes (a full 255-byte FRAME line is ~580) are truncated.
-    let mut s: heapless::String<640> = heapless::String::new();
-    let ms = embassy_time::Instant::now().as_millis();
-    let _ = write!(s, "[{:>8}.{:03}] ", ms / 1000, ms % 1000);
-    let _ = s.write_fmt(args);
-    let _ = s.push_str("\r\n");
-    // Whole line or nothing: a partial write would leave a cut-off line.
-    // (Dropped when the host isn't reading and the pipe is full.)
-    if LOG_PIPE.free_capacity() >= s.len() {
-        // `try_write_all`: `try_write` stops at the ring buffer's wrap point.
-        let _ = LOG_PIPE.try_write_all(s.as_bytes());
-    }
-}
-
-/// `log` crate backend. Info lines are printed as-is; other levels get a
-/// prefix such as `WARN `.
-struct UsbLogger;
-
-impl log::Log for UsbLogger {
-    fn enabled(&self, _: &log::Metadata) -> bool {
-        true
-    }
-    fn log(&self, r: &log::Record) {
-        if r.level() == log::Level::Info {
-            write_line(*r.args());
-        } else {
-            write_line(format_args!("{} {}", r.level(), r.args()));
-        }
-    }
-    fn flush(&self) {}
-}
-
-static LOGGER: UsbLogger = UsbLogger;
+static LOGGER: Logger = Logger::new(|_| true);
 
 /// Install the logger. Call once, before the first `log::info!`.
 pub fn init() {
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
+    LOGGER.init();
 }
 
 /// USB cable detection that also runs the 32 MHz crystal: USB needs it, and
@@ -174,7 +123,7 @@ pub async fn usb_task(driver: UsbDriver) {
             }
             loop {
                 let text = async {
-                    if text_ok { LOG_PIPE.read(&mut buf).await } else { core::future::pending().await }
+                    if text_ok { LOG_OUT.read(&mut buf).await } else { core::future::pending().await }
                 };
                 let n = match select3(text, rnode::HOST_OUT.read(&mut kiss), ctrl.control_changed()).await {
                     // In RNode mode the port carries only KISS frames.

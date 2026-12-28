@@ -3,8 +3,7 @@
 //! are MCU-specific); the node owns the board and is the only caller.
 
 use crate::status;
-use crate::rns::own::Config;
-use crate::settings::Settings;
+use crate::storage::Storage;
 use core::future::Future;
 
 pub trait Board {
@@ -48,32 +47,8 @@ pub trait Board {
         11_000
     }
 
-    /// Store complete settings in non-volatile memory, or erase the stored
-    /// settings when `s` is incomplete (the board then boots unconfigured).
-    fn save_settings(&mut self, s: &Settings) -> impl Future<Output = Result<(), ()>>;
-
-    /// Store the Bluetooth state (on/off, paired devices); the board passes
-    /// it to [`crate::ble::init`] at boot. Default: no Bluetooth, fails.
-    fn save_ble(&mut self, _b: &[u8; crate::ble::STORED_LEN]) -> impl Future<Output = Result<(), ()>> {
-        async { Err(()) }
-    }
-
-    /// The secret of this node's Reticulum identity, needed for transport
-    /// mode: made once with a true random generator, then kept in
-    /// non-volatile memory. Default: none, so no transport mode.
-    fn identity_secret(&mut self) -> Option<[u8; crate::rns::identity::SECRET_LEN]> {
-        None
-    }
-
-    /// The contacts our own announces take the time from (`rns::own`).
-    /// Default: none, so no announces.
-    fn load_contacts(&mut self) -> Option<Config> {
-        None
-    }
-
-    fn save_contacts(&mut self, _c: &Config) -> impl Future<Output = Result<(), ()>> {
-        async { Err(()) }
-    }
+    /// The board's non-volatile memory.
+    fn storage(&mut self) -> &mut impl Storage;
 
     /// Restart the board.
     fn reboot(&mut self) -> !;

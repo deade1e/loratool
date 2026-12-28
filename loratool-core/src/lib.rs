@@ -11,7 +11,8 @@
 //! - build a `lora_phy::LoRa` for its radio chip and pins ([`Node::radio_failed`]
 //!   if that fails),
 //! - provide an `embassy-time` time driver (comes with the HAL's embassy feature),
-//! - install a `log` backend (USB serial, UART, RTT...),
+//! - install the logger and send out its text ([`console`]),
+//! - give access to its flash ([`storage::Storage`]) and load what's saved there,
 //! - pass a random seed (hardware RNG),
 //! - implement [`Board`] (node id, battery, watchdog, low power, flash,
 //!   reboots),
@@ -45,6 +46,7 @@ mod battery;
 pub mod ble;
 mod board;
 pub mod config;
+pub mod console;
 mod csma;
 mod dutycycle;
 pub mod host;
@@ -55,6 +57,7 @@ pub mod rns;
 mod rom;
 pub mod settings;
 pub mod status;
+pub mod storage;
 pub mod text;
 
 pub use board::Board;

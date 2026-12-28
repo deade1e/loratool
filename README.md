@@ -183,17 +183,19 @@ loratool-core/              portable no_std library
   src/host.rs               console input: KISS frames from the host, requests to the node
   src/rnode.rs              KISS / RNode modem, loratool's SetHardware commands
   src/settings.rs           runtime radio settings, flash format
+  src/storage.rs            what's kept in flash: settings, Bluetooth, identity, contacts
+  src/console.rs            text logs
   src/config.rs             compile-time constants
 boards/faketec-nrf52840/    firmware for the Faketec
   src/main.rs               clocks, pins, SPI, watchdog, startup
   src/board.rs              module options, battery ADC, temperature, low power
-  src/usblog.rs             USB serial: log backend + KISS input
+  src/usblog.rs             USB serial: logs out, KISS in
   memory.x                  flash layout for the UF2 bootloader (app at 0x26000)
   tools/uf2conv.py          Microsoft's UF2 converter
 boards/heltec-v3/           firmware for the Heltec V3 (ESP32-S3)
   src/main.rs               clocks/runtime (esp-rtos), pins, SPI, watchdog, startup
-  src/board.rs              battery ADC, temperature, flash settings, reset reason
-  src/console.rs            UART console: log backend + KISS input
+  src/board.rs              battery ADC, temperature, flash, reset reason
+  src/console.rs            UART console: logs out, KISS in
   fhs.nix / shell.nix       FHS environment for the Xtensa Rust toolchain on NixOS
 tools/loratool.py           host tool: configure a board over its serial port
 ```

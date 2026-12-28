@@ -9,17 +9,12 @@
 
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcPin};
 use esp_hal::gpio::{Level, Output};
-use esp_hal::peripherals::{ADC1, GPIO1, RNG};
-use esp_hal::rng::{Trng, TrngSource};
+use esp_hal::peripherals::{ADC1, GPIO1};
 use esp_hal::rtc_cntl::{Rtc, SocResetReason};
 use esp_hal::tsens::TemperatureSensor;
 use esp_storage::FlashStorage;
-use loratool_core::ble;
 use loratool_core::status::{ResetInfo, ResetReason};
-use loratool_core::rns::identity;
-use loratool_core::rns::own;
-use loratool_core::settings::Settings;
-
+use loratool_core::storage::{Record, Storage};
 
 /// Hardware watchdog timeout; must be well above `WATCHDOG_FEED_S` (60 s).
 pub const WATCHDOG_TIMEOUT_S: u64 = 300;
@@ -27,20 +22,6 @@ pub const WATCHDOG_TIMEOUT_S: u64 = 300;
 /// Battery divider ratio from Meshtastic's `heltec_v3` variant (4.9, with a
 /// 1.045 correction). Calibrate against a multimeter if the reading is off.
 const VBAT_MULTIPLIER_X1000: u32 = 5120;
-
-/// Saved Bluetooth state: the next sector of the same partition.
-const BLE_ADDR: u32 = 0xA000;
-
-/// The secret of our Reticulum identity: the sector after that.
-const IDENTITY_ADDR: u32 = 0xB000;
-
-/// The contacts our own address takes the time from: the next one.
-const CONTACTS_ADDR: u32 = 0xC000;
-
-/// Saved settings: first 4 KB sector of the `nvs` partition (0x9000) in the
-/// default partition table espflash writes. Nothing else uses it: this
-/// firmware doesn't use ESP-IDF's NVS. Flashing a new firmware leaves it alone.
-const SETTINGS_ADDR: u32 = 0x9000;
 
 type BattPin = AdcPin<GPIO1<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>;
 
@@ -55,9 +36,8 @@ pub struct Heltec {
     pub adc_ctrl_on: Level,
     pub temp: TemperatureSensor<'static>,
     pub rtc: Rtc<'static>,
-    pub flash: FlashStorage<'static>,
+    pub flash: BoardFlash,
     pub reset: ResetInfo,
-    pub identity: Option<[u8; identity::SECRET_LEN]>,
 }
 
 /// The divider-enable pin has a pull-up on V3.0/3.1 (enable = LOW) and a
@@ -113,43 +93,8 @@ impl loratool_core::Board for Heltec {
         self.rtc.rwdt.feed();
     }
 
-    async fn save_settings(&mut self, s: &Settings) -> Result<(), ()> {
-        let stored = load_settings(&mut self.flash);
-        if !s.is_complete() {
-            if stored.is_some() {
-                // Overwrite with an invalid record = erased.
-                self.flash.write(SETTINGS_ADDR, &[0xFF; Settings::STORED_LEN]).map_err(|_| ())?;
-            }
-            return if load_settings(&mut self.flash).is_none() { Ok(()) } else { Err(()) };
-        }
-        if stored.map(|x| x.to_bytes()) == Some(s.to_bytes()) {
-            return Ok(());
-        }
-        // `FlashStorage::write` does the read-modify-erase-write of the sector.
-        self.flash.write(SETTINGS_ADDR, &s.to_bytes()).map_err(|_| ())?;
-        if load_settings(&mut self.flash).map(|x| x.to_bytes()) == Some(s.to_bytes()) { Ok(()) } else { Err(()) }
-    }
-
-    fn identity_secret(&mut self) -> Option<[u8; identity::SECRET_LEN]> {
-        self.identity
-    }
-
-    async fn save_ble(&mut self, b: &[u8; ble::STORED_LEN]) -> Result<(), ()> {
-        self.flash.write(BLE_ADDR, b).map_err(|_| ())?;
-        if load_ble(&mut self.flash).as_ref() == Some(b) { Ok(()) } else { Err(()) }
-    }
-
-    fn load_contacts(&mut self) -> Option<own::Config> {
-        let mut b = [0u8; own::STORED_LEN];
-        self.flash.read(CONTACTS_ADDR, &mut b).ok()?;
-        own::Config::from_stored(&b)
-    }
-
-    async fn save_contacts(&mut self, c: &own::Config) -> Result<(), ()> {
-        if self.load_contacts().as_ref() != Some(c) {
-            self.flash.write(CONTACTS_ADDR, &c.to_stored()).map_err(|_| ())?;
-        }
-        if self.load_contacts().as_ref() == Some(c) { Ok(()) } else { Err(()) }
+    fn storage(&mut self) -> &mut impl Storage {
+        &mut self.flash
     }
 
     fn reboot(&mut self) -> ! {
@@ -164,54 +109,41 @@ impl loratool_core::Board for Heltec {
     }
 }
 
-/// Settings saved with `loratool.py`, or `None` -> unconfigured.
-pub fn load_settings(flash: &mut FlashStorage<'static>) -> Option<Settings> {
-    let mut b = [0u8; Settings::STORED_LEN];
-    flash.read(SETTINGS_ADDR, &mut b).ok()?;
-    Settings::from_bytes(&b)
+// ---- Flash storage ----
+
+/// One 4 KB sector per record, in the `nvs` partition (0x9000) of the default
+/// partition table espflash writes. Nothing else uses it: this firmware
+/// doesn't use ESP-IDF's NVS. Flashing a new firmware leaves it alone.
+fn sector(r: Record) -> u32 {
+    match r {
+        Record::Settings => 0x9000,
+        Record::Bluetooth => 0xA000,
+        Record::Identity => 0xB000,
+        Record::Contacts => 0xC000,
+    }
 }
 
-/// Raw Bluetooth state (`ble::init` checks it).
-pub fn load_ble(flash: &mut FlashStorage<'static>) -> Option<[u8; ble::STORED_LEN]> {
-    let mut b = [0u8; ble::STORED_LEN];
-    flash.read(BLE_ADDR, &mut b).ok()?;
-    Some(b)
-}
+pub struct BoardFlash(pub FlashStorage<'static>);
 
-/// Our Reticulum identity's secret; at the first boot it's made with the
-/// hardware RNG and saved. `None` if that failed (try again next boot).
-/// The RNG is only truly random with an entropy source: the ADC, borrowed
-/// for this before the battery reading needs it.
-pub fn load_or_make_identity(
-    flash: &mut FlashStorage<'static>,
-    rng: RNG<'_>,
-    adc: ADC1<'_>,
-) -> Option<[u8; identity::SECRET_LEN]> {
-    let mut b = [0u8; identity::STORED_LEN];
-    flash.read(IDENTITY_ADDR, &mut b).ok()?;
-    if let Some(secret) = identity::from_stored(&b) {
-        return Some(secret);
+impl Storage for BoardFlash {
+    fn read<const N: usize>(&mut self, r: Record) -> Option<[u8; N]> {
+        let mut b = [0; N];
+        self.0.read(sector(r), &mut b).ok()?;
+        Some(b)
     }
-    let mut secret = [0u8; identity::SECRET_LEN];
-    {
-        let _source = TrngSource::new(rng, adc);
-        let trng = Trng::try_new().ok()?;
-        trng.read(&mut secret);
-        // `trng` must go before `_source`: dropped in reverse order.
+
+    async fn write<const N: usize>(&mut self, r: Record, b: &[u8; N]) -> Result<(), ()> {
+        // Does the read-modify-erase-write of the sector.
+        self.0.write(sector(r), b).map_err(|_| ())
     }
-    flash.write(IDENTITY_ADDR, &identity::to_stored(&secret)).ok()?;
-    flash.read(IDENTITY_ADDR, &mut b).ok()?;
-    identity::from_stored(&b)
 }
 
 // ---- Reset reason and watchdog-reset counter ----
 
-/// Kept in RTC fast memory, which survives software and watchdog resets but
-/// not power loss. Magic + check detect garbage (e.g. after power-on).
+/// Watchdog resets (see `ResetInfo::at_boot`), in RTC fast memory, which
+/// survives software and watchdog resets but not power loss.
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut PERSIST: [u32; 3] = [0; 3];
-
-const PERSIST_MAGIC: u32 = 0x4C52_4250; // "LRBP"
 
 /// Map the ESP32-S3 reset cause and update the persistent watchdog counter.
 /// Call once at boot, before anything else touches `PERSIST`.
@@ -235,16 +167,9 @@ pub fn reset_info_at_boot(cause: Option<SocResetReason>) -> ResetInfo {
     // pointer access, no references to the `static mut`.
     unsafe {
         let p = &raw mut PERSIST;
-        let mut v = core::ptr::read_volatile(p);
-        let valid = v[0] == PERSIST_MAGIC && v[2] == (v[0] ^ v[1] ^ 0xA5A5_A5A5);
-        if reason == ResetReason::PowerOn || !valid {
-            v = [PERSIST_MAGIC, 0, 0];
-        }
-        if reason == ResetReason::Watchdog {
-            v[1] = v[1].saturating_add(1);
-        }
-        v[2] = v[0] ^ v[1] ^ 0xA5A5_A5A5;
-        core::ptr::write_volatile(p, v);
-        ResetInfo { reason, watchdog_resets: v[1].min(u16::MAX as u32) as u16 }
+        let mut kept = core::ptr::read_volatile(p);
+        let info = ResetInfo::at_boot(reason, &mut kept);
+        core::ptr::write_volatile(p, kept);
+        info
     }
 }

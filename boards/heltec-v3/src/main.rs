@@ -21,6 +21,7 @@ use embassy_time::{Delay, with_timeout};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::rng::{Trng, TrngSource};
 use esp_hal::rtc_cntl::{Rtc, RwdtStage};
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::system::Cpu;
@@ -33,7 +34,7 @@ use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
 use loratool_core::config::RADIO_START_S;
-use loratool_core::{Node, ble, settings};
+use loratool_core::{Node, ble, settings, storage};
 use esp_radio::ble::controller::BleConnector;
 use trouble_host::prelude::ExternalController;
 
@@ -93,18 +94,20 @@ async fn main(spawner: Spawner) {
         .into_async();
     spawner.spawn(console::uart_task(uart).unwrap());
 
-    // Saved radio settings, else unconfigured (radio off until set).
-    let mut flash = FlashStorage::new(p.FLASH);
-    let saved = load_settings(&mut flash);
-    if let Some(s) = saved {
-        let _ = settings::init(s);
-    }
-    if let Some(b) = load_ble(&mut flash) {
-        ble::init(&b);
-    }
+    let mut flash = BoardFlash(FlashStorage::new(p.FLASH));
+    storage::load(&mut flash);
     spawner.spawn(ble_task(p.BT).unwrap());
 
-    let identity = load_or_make_identity(&mut flash, p.RNG.reborrow(), p.ADC1.reborrow());
+    // The RNG is only truly random with an entropy source: the ADC, borrowed
+    // for this before the battery reading needs it.
+    let identity = storage::load_or_make_identity(&mut flash, |secret| {
+        let _source = TrngSource::new(p.RNG.reborrow(), p.ADC1.reborrow());
+        // Must go before `_source`: dropped in reverse order.
+        let trng = Trng::try_new().ok()?;
+        trng.read(secret);
+        Some(())
+    })
+    .await;
 
     // Random seed for the node's random delays.
     let seed = esp_hal::rng::Rng::new().random();
@@ -122,7 +125,7 @@ async fn main(spawner: Spawner) {
     let adc = Adc::new(p.ADC1, adc_cfg).unwrap();
     let temp = esp_hal::tsens::TemperatureSensor::new(p.TSENS, Default::default()).unwrap();
 
-    let mut board = Heltec { adc, batt, adc_ctrl, adc_ctrl_on, temp, rtc, flash, reset: reset_info, identity };
+    let mut board = Heltec { adc, batt, adc_ctrl, adc_ctrl_on, temp, rtc, flash, reset: reset_info };
 
     // SX1262 control pins. NSS and RESET idle high (active low); DIO1 is the
     // interrupt line, pulled down until the chip drives it.
@@ -147,7 +150,7 @@ async fn main(spawner: Spawner) {
         rx_boost: true,
     };
 
-    let mut node = Node::start(&mut board, seed);
+    let mut node = Node::start(&mut board, seed, identity);
     loop {
         // No separate antenna-switch pins: the SX1262 drives the switch via DIO2.
         let iv = GenericSx126xInterfaceVariant::new(&mut reset, &mut dio1, &mut busy, None, None).unwrap();

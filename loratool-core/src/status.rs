@@ -88,6 +88,25 @@ pub struct ResetInfo {
     pub watchdog_resets: u16,
 }
 
+impl ResetInfo {
+    /// Count watchdog resets. Call once at boot; `kept`: memory that survives
+    /// a reset but not power loss (magic, count, check). Garbage in it, e.g.
+    /// after power-on or from the bootloader, restarts the count.
+    pub fn at_boot(reason: ResetReason, kept: &mut [u32; 3]) -> Self {
+        const MAGIC: u32 = 0x4C52_4250; // "LRBP"
+        let check = |count: u32| MAGIC ^ count ^ 0xA5A5_A5A5;
+        let [magic, mut count, sum] = *kept;
+        if reason == ResetReason::PowerOn || magic != MAGIC || sum != check(count) {
+            count = 0;
+        }
+        if reason == ResetReason::Watchdog {
+            count = count.saturating_add(1);
+        }
+        *kept = [MAGIC, count, check(count)];
+        Self { reason, watchdog_resets: count.min(u16::MAX as u32) as u16 }
+    }
+}
+
 pub struct Status {
     /// Firmware version (major, minor, patch).
     pub firmware: [u8; 3],
@@ -200,6 +219,16 @@ mod tests {
                 duty_drops: 4,
             },
         }
+    }
+
+    #[test]
+    fn watchdog_resets_counted_until_power_on() {
+        let mut kept = [0x1234, 5, 6]; // garbage
+        let mut boot = |r| ResetInfo::at_boot(r, &mut kept).watchdog_resets;
+        assert_eq!(boot(ResetReason::Watchdog), 1);
+        assert_eq!(boot(ResetReason::Software), 1);
+        assert_eq!(boot(ResetReason::Watchdog), 2);
+        assert_eq!(boot(ResetReason::PowerOn), 0);
     }
 
     /// Fields at their documented offsets.

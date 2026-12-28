@@ -85,7 +85,7 @@ struct Store {
 }
 
 /// Stored size; a multiple of 4 so it can be written to NOR flash as is.
-pub const STORED_LEN: usize = 8 + MAX_BONDS * Bond::LEN + 4;
+pub(crate) const STORED_LEN: usize = 8 + MAX_BONDS * Bond::LEN + 4;
 /// Last byte = layout version.
 const MAGIC: [u8; 4] = *b"LRB\x01";
 
@@ -149,14 +149,14 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.lock(|s| f(&mut s.borrow_mut()))
 }
 
-/// Install the state loaded from flash. Call at boot, before [`run`].
-pub fn init(b: &[u8; STORED_LEN]) {
+/// Install the state loaded from flash. Called at boot, before [`run`].
+pub(crate) fn init(b: &[u8; STORED_LEN]) {
     if let Some(s) = Store::from_bytes(b) {
         with(|st| st.store = s);
     }
 }
 
-/// The state to store (for `Board::save_ble`).
+/// The state to store (see `storage`).
 pub(crate) fn to_bytes() -> [u8; STORED_LEN] {
     with(|s| s.store.to_bytes())
 }

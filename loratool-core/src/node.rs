@@ -27,10 +27,11 @@ use crate::dutycycle::DutyCycle;
 use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
-use crate::rns::identity::Identity;
+use crate::rns::identity::{Identity, SECRET_LEN};
 use crate::rns::own::{NAME_MAX, Own, STATUS_MAX};
 use crate::rns::transport::Transport;
 use crate::settings::{self, Settings};
+use crate::storage;
 use crate::host::{self, Request};
 use crate::text;
 use core::fmt::Write;
@@ -150,13 +151,15 @@ impl Node {
     }
 
     /// Get ready, before starting the radio. Only once. `seed` should come
-    /// from a hardware RNG (random delays).
-    pub fn start<B: Board>(board: &mut B, seed: u32) -> Self {
+    /// from a hardware RNG (random delays), `identity` from
+    /// [`storage::load_or_make_identity`]; without one there's no transport
+    /// mode and no address of our own.
+    pub fn start<B: Board>(board: &mut B, seed: u32, identity: Option<[u8; SECRET_LEN]>) -> Self {
         let transport = TRANSPORT.take();
-        if let Some(secret) = board.identity_secret() {
+        if let Some(secret) = identity {
             let identity = Identity::from_secret(&secret);
             transport.set_id(*identity.hash());
-            transport.set_own(Own::new(identity, board.load_contacts().unwrap_or_default()));
+            transport.set_own(Own::new(identity, storage::load_contacts(board.storage()).unwrap_or_default()));
         }
         // rnodeconf shows the node id as the device serial number.
         rnode::set_serial(board.node_id());
@@ -393,10 +396,10 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
     let on = radio == Radio::On;
     match req {
         Request::Save => {
-            host::REPLY.signal(board.save_settings(&settings::get()).await.map_err(|_| "saving failed"))
+            host::REPLY.signal(storage::save_settings(board.storage(), &settings::get()).await.map_err(|_| "saving failed"))
         }
         Request::SaveBle { reply } => {
-            let r = board.save_ble(&crate::ble::to_bytes()).await.map_err(|_| "saving failed");
+            let r = storage::save_bluetooth(board.storage()).await.map_err(|_| "saving failed");
             if reply {
                 host::REPLY.signal(r);
             }
@@ -405,7 +408,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
             let r = match (config, n.transport.own()) {
                 (_, None) => Err("no Reticulum identity"),
                 (Some(c), Some(own)) if !c.contacts.is_empty() && !own.stamp_valid(&c.stamp) => Err("bad stamp"),
-                (Some(c), _) if board.save_contacts(&c).await.is_err() => Err("saving failed"),
+                (Some(c), _) if storage::save_contacts(board.storage(), &c).await.is_err() => Err("saving failed"),
                 (Some(c), _) => {
                     n.transport.set_contacts(c, Instant::now());
                     Ok(())
@@ -455,7 +458,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
         // muted in RNode mode.
         Request::HostSave(s) => {
             if settings::set(s).is_ok() {
-                let _ = board.save_settings(&s).await;
+                let _ = storage::save_settings(board.storage(), &s).await;
             }
         }
         Request::Reboot => board.reboot(),
