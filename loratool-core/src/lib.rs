@@ -48,7 +48,6 @@ mod board;
 pub mod config;
 pub mod console;
 mod csma;
-mod dutycycle;
 pub mod host;
 mod node;
 mod repeater;

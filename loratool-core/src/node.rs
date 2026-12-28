@@ -8,7 +8,7 @@
 //! - `announce on`: announce our own Reticulum address, answer its messages
 //!   ([`crate::rns::own`]), with or without transport
 //! - low-battery cutoff ([`crate::battery`])
-//! - duty-cycle limit on everything we transmit ([`crate::dutycycle`])
+//! - duty-cycle limit on everything we transmit ([`crate::airtime`])
 //! - RNode modem mode: a host on the console drives the radio
 //!   ([`crate::rnode`]); all of the above pauses meanwhile
 //! - hardware requests from the host: save settings, send text, reboot, bootloader
@@ -23,7 +23,6 @@ use crate::board::Board;
 use crate::config::*;
 use crate::csma::{self, NoiseFloor};
 use crate::airtime::Airtime;
-use crate::dutycycle::DutyCycle;
 use crate::hash;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
@@ -81,8 +80,7 @@ pub struct Node {
     radio_errors: u32,
     repeater: Repeater,
     battery: Battery,
-    duty: DutyCycle,
-    /// RNode airtime locks (frames wait while locked).
+    /// Sent airtime, for the duty cycle and the RNode airtime locks.
     airtime: Airtime,
     /// Received airtime, for the RNode channel-load statistics.
     rx_air: Airtime,
@@ -134,7 +132,6 @@ impl Node {
             },
             repeater: Repeater::new(),
             battery: Battery::new(),
-            duty: DutyCycle::new(),
             airtime: Airtime::new(),
             rx_air: Airtime::new(),
             next_stats: None,
@@ -432,7 +429,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
             let sleeps = on && settings::get().rx_sleep_us(board.radio_wake_us()).is_some();
             b[status::LEN] = if sleeps { INFO_SLEEPING } else { radio as u8 };
             b[status::LEN + 1..status::LEN + 5].copy_from_slice(&n.radio_errors.to_le_bytes());
-            b[status::LEN + 5..].copy_from_slice(&(n.duty.used_ms(Instant::now()) as u32).to_le_bytes());
+            b[status::LEN + 5..].copy_from_slice(&(n.airtime.used_ms(Instant::now()) as u32).to_le_bytes());
             let transport = settings::get().transport.then(|| {
                 let mut t = [0u8; host::TRANSPORT_INFO_LEN];
                 t[1..17].copy_from_slice(n.transport.id().unwrap_or(&[0; 16]));
@@ -692,14 +689,13 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             // hourly airtime budget (computed airtime, not measured).
             let airtime_ms = s.airtime_us(f.len as u32, s.tx_preamble()).div_ceil(1000);
             let now = Instant::now();
-            if !node.duty.allows(now, airtime_ms, s.duty_percent) {
+            if !node.airtime.allows(now, airtime_ms, s.duty_percent) {
                 node.stats.duty_drops += 1;
                 if rnode::active() {
                     node.say_ready();
                 }
                 continue;
             }
-            node.duty.record(now, airtime_ms);
             node.airtime.record(now, airtime_ms);
             // Load payload into the chip's buffer, set power, then transmit
             // and wait for the "TX done" interrupt. The bytes are unchanged.
