@@ -261,7 +261,8 @@ fn enter(link: Link) -> Enter {
 }
 
 /// The board's settings as KISS mode uses them. RNode framing: sync word
-/// 0x12, RNode preamble, no repeating or announces (see `normalize`).
+/// 0x12, no repeating or announces (see `normalize`). The preamble stays the
+/// board's until an RNode host shows up: receivers with `rxsleep` count on it.
 fn from_base(base: &Settings) -> Settings {
     Settings {
         frequency_hz: base.frequency_hz,
@@ -271,6 +272,7 @@ fn from_base(base: &Settings) -> Settings {
         tx_power_dbm: base.tx_power_dbm,
         duty_percent: base.duty_percent,
         csma: base.csma,
+        preamble: base.tx_preamble(),
         ..Settings::UNCONFIGURED
     }
 }
@@ -530,7 +532,7 @@ fn normalize(s: &mut State) {
     s.settings.sync_word = 0x12;
     s.settings.repeat = false;
     s.settings.announce = false;
-    if s.settings.is_complete() {
+    if s.detected && s.settings.is_complete() {
         s.settings.preamble = rnode_preamble(&s.settings);
     }
 }
@@ -547,7 +549,9 @@ async fn handle(link: Link, cmd: u8, p: &[u8]) -> HostAction {
             return HostAction::Data(v);
         }
         CMD_DETECT if arg == Some(DETECT_REQ) => {
-            STATE.lock(|s| s.borrow_mut().detected = true);
+            if !STATE.lock(|s| s.borrow().detected) {
+                update(|s| s.detected = true); // RNode's preamble from now on
+            }
             send(CMD_DETECT, &[DETECT_RESP]).await
         }
         // Plain KISS (no DETECT): 0x06 is KISS SetHardware, loratool's
@@ -1193,6 +1197,27 @@ mod tests {
         assert_eq!(session(), None);
         assert_ne!(detected(), first);
         host_disconnected();
+    }
+
+    /// Plain KISS programs and `loratool.py send` use the board's preamble.
+    #[test]
+    fn preamble_until_detect() {
+        let base = Settings {
+            frequency_hz: 869_618_000,
+            bandwidth_hz: 62_500,
+            sf: 8,
+            cr: 5,
+            preamble: 32,
+            ..Settings::UNCONFIGURED
+        };
+        let mut st = State { settings: from_base(&base), radio_on: true, detected: false, ..STATE.lock(|s| *s.borrow()) };
+        normalize(&mut st);
+        assert_eq!(st.settings.tx_preamble(), 32);
+        st.detected = true;
+        normalize(&mut st);
+        assert_eq!(st.settings.tx_preamble(), 18);
+        // A transport node already uses RNode's.
+        assert_eq!(from_base(&Settings { transport: true, ..base }).tx_preamble(), 18);
     }
 
     #[test]
