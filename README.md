@@ -49,8 +49,8 @@ can use them as their radio. Point an `RNodeInterface` at the board's serial por
   Promiscuous mode (`CMD_PROMISC`) passes raw LoRa frames both ways, like an RNode.
   Statistics like an RNode: airtime, channel load, RSSI, noise floor (every second),
   radio timing, battery and temperature, packet counters.
-  With `access csma` (set before entering RNode mode) the board also transmits like an
-  RNode and reports its contention window (`CMD_STAT_CSMA`).
+  The board also transmits like an RNode and reports its contention window
+  (`CMD_STAT_CSMA`).
 - Reported as firmware 1.86 on nRF52 / ESP32. KISS mode starts with the saved radio settings and the radio on, so plain KISS programs
   work without configuring anything (like RNode's TNC mode). Radio commands from the host
   apply only after RNode's DETECT (Reticulum sends it first); without it, those command
@@ -89,10 +89,10 @@ settings.
         ┌─────────────── continuous RX ───────────────┐
 frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
         └──────────────────────┬──────────────────────┘
-                               │ random back-off (20–300 ms), still receiving
+                               │ still receiving
                                ▼
-                        CAD: channel busy? ── yes ─► back off again
-                               │ no
+              channel free for a random time? ── no ─► keep waiting
+                               │ yes
                                ▼
                   transmit frame unchanged ─► back to RX
 ```
@@ -100,7 +100,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 - Frames with CRC or header errors are dropped.
 - The last 64 frame hashes (FNV-1a over the whole payload) are remembered for 60 s, so a
   frame echoed back by another repeater is not sent twice.
-- Anything received during the back-off is queued too, so back-to-back frames (e.g. RNode
+- Anything received while waiting is queued too, so back-to-back frames (e.g. RNode
   splitting a large packet in two) are forwarded in order.
 - If the radio reports a preamble, the repeater waits for the frame to finish before
   transmitting over it.
@@ -112,7 +112,7 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 | **Announces** | Every 2 hours (and 60 s after boot) the board announces its own address, repeater or transport node alike, so apps list it with node id, battery and days up as its name. The announce also has version, temperature, reboot cause and a few counters ([format](#data-in-the-announce)). Needs `reticulum announce on` or `reticulum allow` once per board, to calculate its proof of work. |
 | **Low-battery cutoff** | Below 3.3 V (3 readings in a row) it sends a last announce, puts the radio to sleep and idles; wakes every 30 min and resumes at ≥ 3.6 V. Implausible readings (< 2 V) never trigger it, nor does any reading while on USB power (nRF52 boards only: the Heltec can't tell). A Faketec without the divider resistors reports the battery as unknown and has no cutoff. |
 | **Duty-cycle limit** | Airtime over a rolling hour is capped (default 10%, the EU 869.4–869.65 MHz limit); frames that would exceed it are dropped and counted. |
-| **Channel access** | Random back-off + CAD (default), or RNode-style CSMA (`access csma`). |
+| **Channel access** | CSMA like an RNode: it transmits once no frame is arriving and the signal level (RSSI) has stayed low for a fixed time (DIFS) plus a random one, which grows with its own airtime. The RSSI is sampled every 10 ms while there is something to send, else every second. At low bitrates the whole queue is sent at once. |
 | **Watchdog** | 300 s hardware watchdog, fed only by the main radio loop: a hang reboots the board. The reset reason is in `loratool.py info` and the announce. |
 | **Dead radio** | If the radio doesn't start, the board stays on and tries again every minute. `loratool.py` keeps working, so `info` says it and `dfu` can flash another build. |
 | **USB logging** | Failures (radio init, radio errors, panics) and battery events, over USB serial. Non-blocking: nothing slows the radio when no one is reading. |
@@ -174,7 +174,7 @@ reset it; programs that clear them one at a time do.
 
 ```
 loratool-core/              portable no_std library
-  src/node.rs               main loop: owns radio + board, listen → back-off → CAD → TX
+  src/node.rs               main loop: owns radio + board, listen → channel free → TX
   src/repeater.rs           blind repeater: dedup, forward or not
   src/rns/                  Reticulum transport mode: packets, identities, announces, paths
   src/status.rs             status record for the host, short version for announces
@@ -267,8 +267,8 @@ so they survive reboots and firmware updates; `--no-save` (before the command) o
 $ tools/loratool.py /dev/ttyACM0 info
 ...
 settings    freq=869.618 MHz bw=62.5 kHz sf=8 cr=4/8 sync=0x12 preamble=16 power=22 dBm ...
-$ tools/loratool.py /dev/ttyACM0 set repeat on access cad
-saved: ... repeat=on ... access=cad
+$ tools/loratool.py /dev/ttyACM0 set repeat on duty 5
+saved: ... repeat=on ... duty=5% ...
 ```
 
 | Command | |
@@ -295,7 +295,6 @@ saved: ... repeat=on ... access=cad
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit) |
 | `presetduty <on\|off>` | `preset` also sets the band's duty limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none). Default on |
-| `access <cad\|csma>` | channel access. `cad`: random back-off + CAD, low power. `csma`: RNode-style (RSSI sampled every 10 ms while there is something to send, else every second; DIFS + contention window growing with airtime; whole queue sent per access at low bitrates). Default **cad** |
 | `rxsleep <on\|off>` | save power: while idle the radio sleeps for as long as it can still catch a preamble of the length the network uses (`preamble`, or RNode's with `transport on`). Works only if that is long enough: with RNodes at SF8/250 kHz an RA-01SH sleeps almost half the time; boards whose radio has a TCXO (HT-RA62, Heltec) wake up too slowly for that and need faster settings, e.g. SF7/250 kHz. At slow settings there's little or no room. `info` tells if it's in use. Senders with a shorter preamble are missed, and so may be very weak ones. Not in RNode mode. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS
@@ -322,7 +321,7 @@ Outside a KISS session the console prints only failures (radio doesn't start, ra
 watchdog not started, panics) and battery events; a healthy board is silent. Status is in
 `loratool.py info`. Frames are not logged: a KISS program on the port gets the received ones (see
 [RNode mode](#rnode-mode-reticulum)), and `loratool.py info` shows the counters (received,
-sent, CRC/header errors, duplicates, CAD back-offs, duty-cycle drops, airtime...).
+sent, CRC/header errors, duplicates, duty-cycle drops, airtime...).
 
 ## Data in the announce
 

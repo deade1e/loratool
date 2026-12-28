@@ -13,9 +13,9 @@
 //!   ([`crate::rnode`]); all of the above pauses meanwhile
 //! - hardware requests from the host: save settings, send text, reboot, bootloader
 //!
-//! Radio cycle: listen -> (random back-off) -> CAD -> transmit -> listen ...
+//! Radio cycle: listen -> channel free for a random time -> transmit ...
 //! Everything we transmit, forwarded frames and our own, goes through
-//! one queue and the same back-off + CAD.
+//! one queue and the same channel access ([`crate::csma`]).
 
 use crate::battery::{self, Battery};
 use crate::status::{self, Stats, Status};
@@ -44,9 +44,6 @@ use lora_phy::mod_params::DutyCycleParams;
 use lora_phy::{DelayNs, LoRa, RxMode};
 use static_cell::ConstStaticCell;
 
-/// While an RNode airtime lock holds the queue, re-check this often.
-const AIRTIME_RECHECK_MS: u64 = 500;
-
 /// One frame waiting to be transmitted. LoRa payloads are at most 255
 /// bytes, so a fixed array avoids any allocation.
 struct Frame {
@@ -58,7 +55,7 @@ struct Frame {
 }
 
 /// Tiny xorshift32 PRNG, seeded once by the board (from a hardware RNG).
-/// Only used for random back-off delays.
+/// Only used for random delays.
 struct Prng(u32);
 
 impl Prng {
@@ -69,13 +66,6 @@ impl Prng {
         x ^= x << 5;
         self.0 = x;
         x
-    }
-
-    /// Random wait before transmitting, so several nodes that heard the same
-    /// frame don't all transmit at the same instant.
-    fn delay(&mut self) -> Duration {
-        let span = RANDOM_DELAY_MAX_MS - RANDOM_DELAY_MIN_MS + 1;
-        Duration::from_millis(RANDOM_DELAY_MIN_MS + (self.next() as u64 % span))
     }
 }
 
@@ -101,9 +91,9 @@ pub struct Node {
     /// Last valid RSSI sample (dBm) and the noise floor.
     rssi: i16,
     noise: NoiseFloor,
-    /// CSMA access (`set access csma`): next channel sample (None with
-    /// CAD access), state for the head-of-queue frame, contention band.
-    next_sample: Option<Instant>,
+    /// Channel access: next channel sample, state for the head-of-queue
+    /// frame, contention band.
+    next_sample: Instant,
     access: csma::Access,
     cw_band: u8,
     /// RNode and transport mode: halves of split packets.
@@ -117,7 +107,7 @@ static TRANSPORT: ConstStaticCell<Transport> = ConstStaticCell::new(Transport::n
 
 /// Why the listen phase ended.
 enum Listen {
-    /// Time to run CAD and transmit, or to power down.
+    /// Time to transmit, or to power down.
     Done,
     /// Settings changed: re-configure the radio.
     SettingsChanged,
@@ -125,7 +115,7 @@ enum Listen {
 
 impl Node {
     /// `seed` should come from a hardware RNG so that several nodes powered
-    /// up together don't pick identical back-off delays.
+    /// up together don't pick identical delays.
     const fn new(seed: u32, transport: &'static mut Transport) -> Self {
         Self {
             queue: Deque::new(),
@@ -137,7 +127,6 @@ impl Node {
                 crc_err: 0,
                 header_err: 0,
                 queue_full: 0,
-                cad_busy: 0,
                 lowbatt_shutdowns: 0,
                 lowbatt_s: 0,
                 duty_drops: 0,
@@ -152,7 +141,7 @@ impl Node {
             radio_errors: 0,
             rssi: -128,
             noise: NoiseFloor::new(),
-            next_sample: None,
+            next_sample: Instant::from_ticks(0),
             access: csma::Access::new(),
             cw_band: 1,
             rnode_rx: Reassembler::new(),
@@ -161,7 +150,7 @@ impl Node {
     }
 
     /// Get ready, before starting the radio. Only once. `seed` should come
-    /// from a hardware RNG (random back-off delays).
+    /// from a hardware RNG (random delays).
     pub fn start<B: Board>(board: &mut B, seed: u32) -> Self {
         let transport = TRANSPORT.take();
         if let Some(secret) = board.identity_secret() {
@@ -315,9 +304,9 @@ impl Node {
         }
     }
 
-    /// `send` from the host tool: queue a text message (same back-off, CAD
-    /// and duty cycle as the rest), remembering its hash so an echo from a
-    /// repeater isn't forwarded back.
+    /// `send` from the host tool: queue a text message (same channel
+    /// access and duty cycle as the rest), remembering its hash so an echo
+    /// from a repeater isn't forwarded back.
     fn queue_text<B: Board>(&mut self, board: &mut B, msg: &str) -> Result<(), &'static str> {
         if self.battery.shutdown_pending {
             return Err("low battery: shutting down");
@@ -380,7 +369,6 @@ fn own_status(r: &Status, forwarded: u32) -> heapless::String<STATUS_MAX> {
     let _ = write!(text, "\nreceived {}, sent {}, forwarded {forwarded}", s.rx_ok, s.tx);
     let _ = write!(text, "\nbad: CRC {}, header {}, duplicate {}", s.crc_err, s.header_err, s.dup);
     let _ = write!(text, "\ndropped: queue {}, duty {}", s.queue_full, s.duty_drops);
-    let _ = write!(text, "\nchannel busy {}", s.cad_busy);
     let _ = write!(text, "\nlow battery {}, off {} s", s.lowbatt_shutdowns, s.lowbatt_s);
     text
 }
@@ -477,8 +465,7 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
 
 /// Listen phase. Stays in receive mode until:
 /// - at least one frame is queued, AND
-/// - the random back-off has expired, AND
-/// - no frame is currently being received
+/// - the channel has been free long enough (see [`crate::csma`])
 ///
 /// (or the low-battery shutdown is due, or the settings changed).
 ///
@@ -508,8 +495,6 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
     // What the chip is doing. None: to be started (again).
     let mut mode: Option<RxMode> = None;
 
-    // When to stop listening and try to transmit (None = nothing queued).
-    let mut deadline: Option<Instant> = (!s.csma && !node.queue.is_empty()).then(|| Instant::now() + node.rng.delay());
     // Set when the chip saw a preamble: a frame is arriving, don't transmit
     // over it. Cleared when it completes, fails, or the guard time runs out.
     let mut in_flight_until: Option<Instant> = None;
@@ -521,15 +506,10 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         check_host(board);
         node.run_reticulum(board, s).await;
 
-        // Something queued (received, ours, `send`): start the back-off.
-        if !s.csma && deadline.is_none() && !node.queue.is_empty() {
-            deadline = Some(Instant::now() + node.rng.delay());
-        }
-
-        // Same with CSMA: back to sampling the channel quickly.
-        if s.csma && !node.queue.is_empty() {
-            let soon = Instant::now() + Duration::from_millis(csma::SAMPLE_MS);
-            node.next_sample = node.next_sample.map(|t| t.min(soon));
+        // Something queued (received, ours, `send`): back to sampling the
+        // channel quickly.
+        if !node.queue.is_empty() {
+            node.next_sample = node.next_sample.min(Instant::now() + Duration::from_millis(csma::SAMPLE_MS));
         }
 
         // Continuous RX: the chip keeps listening after each frame instead of
@@ -538,32 +518,26 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         // Never changed while a frame arrives.
         if in_flight_until.is_none() {
             let now = Instant::now();
-            let measuring = node.next_sample.is_some_and(|t| t <= now + Duration::from_millis(50));
+            let measuring = node.next_sample <= now + Duration::from_millis(50);
             let want = sleeping.filter(|_| node.queue.is_empty() && !measuring).unwrap_or(RxMode::Continuous);
             if mode != Some(want) {
                 lora.prepare_for_rx(want, mdl, rx_params).await?;
                 lora.clear_irq_status().await?;
                 lora.start_rx().await?;
                 mode = Some(want);
-                if s.csma && sleeping.is_some() {
+                if sleeping.is_some() {
                     let ms = if want == RxMode::Continuous { csma::SETTLE_MS } else { csma::SLEEP_SAMPLE_MS };
-                    node.next_sample = Some(now + Duration::from_millis(ms));
+                    node.next_sample = now + Duration::from_millis(ms);
                 }
             }
         }
         let asleep = mode.is_some() && mode == sleeping;
 
-        // Next moment we may be allowed to transmit...
-        let tx_wake = match (deadline, in_flight_until) {
-            (Some(d), Some(f)) => Some(d.max(f)),
-            (Some(d), None) => Some(d),
-            (None, f) => f,
-        };
-        // ...or the next battery check, announce or transport packet,
-        // whichever comes first.
+        // Wake up for the next channel sample, battery check, announce or
+        // transport packet, or when a frame should have arrived by now.
         let transport = if s.transport && node.can_queue() { node.transport.next() } else { None };
         let own = if node.can_queue() { node.transport.next_own() } else { None };
-        let wake = [own, tx_wake, node.battery.next_check(), node.next_stats, node.next_sample, transport]
+        let wake = [own, in_flight_until, node.battery.next_check(), node.next_stats, Some(node.next_sample), transport]
             .into_iter()
             .flatten()
             .min();
@@ -613,23 +587,19 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                 if asleep && in_flight_until.is_none() {
                     mode = None;
                 }
-                // First frame queued: start the random back-off.
-                if !s.csma && deadline.is_none() && !node.queue.is_empty() {
-                    deadline = Some(Instant::now() + node.rng.delay());
-                }
             }
             Either4::Second(()) => {
-                let sample = node.next_sample.is_some_and(|t| Instant::now() >= t);
+                let sample = Instant::now() >= node.next_sample;
                 if sample && asleep {
                     // Can't measure now: see above.
-                    node.next_sample = Some(Instant::now() + Duration::from_millis(csma::SAMPLE_MS));
+                    node.next_sample = Instant::now() + Duration::from_millis(csma::SAMPLE_MS);
                 } else if sample
                     && csma_step(lora, node, &csma::timing(s), in_flight_until.is_some()).await?
                 {
                     return Ok(Listen::Done);
                 }
                 if node.next_stats.is_some_and(|t| Instant::now() >= t) {
-                    send_rnode_stats(lora, node, board, in_flight_until.is_some() || s.csma).await?;
+                    send_rnode_stats(node, board).await;
                 }
                 // Battery check due (the radio keeps receiving meanwhile).
                 if node.battery.next_check().is_some_and(|b| Instant::now() >= b) {
@@ -639,25 +609,12 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
                         mode = None;
                     }
                 }
-                if !s.csma && deadline.is_none() && !node.queue.is_empty() {
-                    deadline = Some(Instant::now() + node.rng.delay());
-                }
-                let now = Instant::now();
-                if in_flight_until.is_some_and(|f| now >= f) {
+                if in_flight_until.is_some_and(|f| Instant::now() >= f) {
                     // Preamble seen but frame never completed.
                     in_flight_until = None;
                     // The chip stays awake after a preamble.
                     if asleep {
                         mode = None;
-                    }
-                }
-                if in_flight_until.is_none() && deadline.is_some_and(|d| now >= d) {
-                    // RNode airtime lock: hold the queue, check again shortly.
-                    let (st, lt) = rnode::airtime_limits();
-                    if node.airtime.locked(now, st, lt) {
-                        deadline = Some(now + Duration::from_millis(AIRTIME_RECHECK_MS));
-                    } else {
-                        return Ok(Listen::Done);
                     }
                 }
                 // Cutoff armed and everything sent: power down.
@@ -670,7 +627,7 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
 }
 
 /// One radio session with fixed settings: configure the radio, then cycle
-/// listen -> CAD -> transmit. Returns `Ok` when the settings changed (the
+/// listen -> transmit. Returns `Ok` when the settings changed (the
 /// caller starts a new session) or `Err` on a radio error (the caller
 /// re-initialises the chip).
 async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
@@ -701,13 +658,11 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
     node.next_stats = rnode::active().then(Instant::now);
     node.noise.reset();
     node.rssi = -128;
-    node.next_sample = s.csma.then(Instant::now);
+    node.next_sample = Instant::now();
     node.access = csma::Access::new();
     if rnode::active() {
         rnode::send_phy_stats(&s);
-        if s.csma {
-            rnode::send_csma_stats(node.cw_band);
-        }
+        rnode::send_csma_stats(node.cw_band);
     }
 
     loop {
@@ -724,23 +679,9 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
             continue; // listen ended only to power down (see top of loop)
         }
 
-        // CAD = Channel Activity Detection: the SX1262 listens for a few
-        // symbols and reports whether it sees LoRa chirps. Plain RSSI
-        // ("is there energy?") is useless for LoRa, which works below the
-        // noise floor. If busy, go back to listening with a fresh random delay.
-        // (With CSMA access, listen already made sure the channel is free.)
-        if !s.csma {
-            lora.prepare_for_cad(&mdl).await?;
-            lora.clear_irq_status().await?;
-            if lora.cad(&mdl).await? {
-                node.stats.cad_busy += 1;
-                continue;
-            }
-        }
-
-        // One frame per access; CSMA at low bitrates sends the whole queue
-        // (RNode `flush_queue`).
-        let burst = if s.csma && csma::timing(&s).flush { node.queue.len() } else { 1 };
+        // One frame per access; at low bitrates the whole queue (RNode
+        // `flush_queue`).
+        let burst = if csma::timing(&s).flush { node.queue.len() } else { 1 };
         for _ in 0..burst {
             let Some(f) = node.queue.pop_front() else { break };
             let data = &f.data[..f.len as usize];
@@ -792,7 +733,7 @@ async fn sample_rssi<RK: RadioKind, DLY: DelayNs>(
     Ok(interference)
 }
 
-/// CSMA access, at every `next_sample`: sample the channel and advance the
+/// Channel access, at every `next_sample`: sample the channel and advance the
 /// access state of the head-of-queue frame. True = transmit now.
 async fn csma_step<RK: RadioKind, DLY: DelayNs>(
     lora: &mut LoRa<RK, DLY>,
@@ -804,7 +745,7 @@ async fn csma_step<RK: RadioKind, DLY: DelayNs>(
     // Busy while a frame arrives (RNode: "carrier detected") or with interference.
     let busy = receiving || sample_rssi(lora, node, now).await?;
     let next = node.noise.next_sample_ms(!node.queue.is_empty(), busy);
-    node.next_sample = Some(now + Duration::from_millis(next));
+    node.next_sample = now + Duration::from_millis(next);
     // Contention band follows our airtime, also while nothing is queued.
     let band = csma::band(node.airtime.short_term(now));
     if band != node.cw_band {
@@ -823,21 +764,12 @@ async fn csma_step<RK: RadioKind, DLY: DelayNs>(
 
 /// RNode mode, every second: channel statistics (airtime, channel load,
 /// RSSI, noise floor); every 5 s also battery and temperature, like
-/// RNode_Firmware. With CAD access one RSSI sample per second feeds the
-/// noise floor (CSMA takes its own samples); the channel load is the
-/// airtime of decoded frames (ours and received ones).
-async fn send_rnode_stats<RK: RadioKind, DLY: DelayNs, B: Board>(
-    lora: &mut LoRa<RK, DLY>,
-    node: &mut Node,
-    board: &mut B,
-    skip_sample: bool,
-) -> Result<(), RadioError> {
+/// RNode_Firmware. The channel load is the airtime of decoded frames (ours
+/// and received ones).
+async fn send_rnode_stats<B: Board>(node: &mut Node, board: &mut B) {
     let now = Instant::now();
     node.next_stats = Some(now + Duration::from_secs(1));
     node.stats_sent = node.stats_sent.wrapping_add(1);
-    if !skip_sample {
-        sample_rssi(lora, node, now).await?;
-    }
     let nf = node.noise.get().unwrap_or(node.rssi);
     let pct = |v: u64| v.min(10_000) as u16;
     let (ats, atl) = (node.airtime.short_term(now), node.airtime.long_term(now));
@@ -854,7 +786,6 @@ async fn send_rnode_stats<RK: RadioKind, DLY: DelayNs, B: Board>(
         rnode::send_battery(battery::plausible_mv(board.battery_mv().await), board.usb_powered());
         rnode::send_temperature(board.temperature_quarter_c().await);
     }
-    Ok(())
 }
 
 /// No network chosen yet (fresh board, or `clear`): keep the radio in
@@ -985,7 +916,6 @@ mod tests {
             crc_err: n,
             header_err: n,
             queue_full: n,
-            cad_busy: n,
             lowbatt_shutdowns: n,
             lowbatt_s: n,
             duty_drops: n,
@@ -1001,7 +931,7 @@ mod tests {
         assert_eq!(
             own_status(&Status { temp_quarter_c: None, ..record(1, None, 93_784, 0) }, 5).as_str(),
             "battery unknown\nup 1d 2h 3m\nreset: unknown, 0 by watchdog\nreceived 0, sent 0, forwarded 5\n\
-             bad: CRC 0, header 0, duplicate 0\ndropped: queue 0, duty 0\nchannel busy 0\nlow battery 0, off 0 s"
+             bad: CRC 0, header 0, duplicate 0\ndropped: queue 0, duty 0\nlow battery 0, off 0 s"
         );
         // The longest one isn't cut short.
         let r = record(1, Some(u16::MAX), u32::MAX, 99_999_999);

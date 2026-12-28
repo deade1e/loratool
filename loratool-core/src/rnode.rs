@@ -271,7 +271,6 @@ fn from_base(base: &Settings) -> Settings {
         cr: base.cr,
         tx_power_dbm: base.tx_power_dbm,
         duty_percent: base.duty_percent,
-        csma: base.csma,
         preamble: base.tx_preamble(),
         ..Settings::UNCONFIGURED
     }
@@ -953,8 +952,8 @@ pub(crate) fn count_tx() {
 }
 
 /// Radio timing, sent when the radio (re)starts with new settings
-/// (RNode: `kiss_indicate_phy_stats`, `updateBitrate`). CSMA slot and DIFS
-/// are those of `set access csma` (also reported with CAD access).
+/// (RNode: `kiss_indicate_phy_stats`, `updateBitrate`). CSMA slot and DIFS:
+/// see `csma`.
 pub(crate) fn send_phy_stats(s: &Settings) {
     try_send(CMD_STAT_PHYPRM, &phy_stats(s));
 }
@@ -977,7 +976,7 @@ fn phy_stats(s: &Settings) -> [u8; 12] {
 }
 
 /// CSMA contention window: band and its first/last slot (sent when the
-/// band changes, in CSMA mode).
+/// band changes).
 pub(crate) fn send_csma_stats(band: u8) {
     let (lo, hi) = crate::csma::window(band);
     try_send(CMD_STAT_CSMA, &[band, lo, hi]);

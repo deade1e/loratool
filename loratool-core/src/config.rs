@@ -73,11 +73,6 @@ pub const DEDUP_EXPIRY_MS: u64 = 60_000;
 /// Max frames waiting to be transmitted (forwarded, our own, RNode host
 /// packets). Each slot is ~260 bytes of RAM.
 pub const QUEUE_LEN: usize = 32;
-/// Random wait before checking the channel and transmitting. The randomness
-/// keeps several repeaters that heard the same frame from all transmitting at
-/// the same instant and colliding. (One symbol at SF8/62.5k is ~4.1 ms.)
-pub const RANDOM_DELAY_MIN_MS: u64 = 20;
-pub const RANDOM_DELAY_MAX_MS: u64 = 300;
 
 /// First announce of our own address this long after boot.
 pub const ANNOUNCE_FIRST_S: u64 = 60;

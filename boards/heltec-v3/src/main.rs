@@ -106,7 +106,7 @@ async fn main(spawner: Spawner) {
 
     let identity = load_or_make_identity(&mut flash, p.RNG.reborrow(), p.ADC1.reborrow());
 
-    // Random seed for the back-off delays.
+    // Random seed for the node's random delays.
     let seed = esp_hal::rng::Rng::new().random();
 
     // Battery: ADC1 on GPIO1 with the curve calibration (reads mV), divider

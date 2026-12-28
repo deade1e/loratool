@@ -16,7 +16,7 @@
 //! | 28     | 4    | dropped: CRC error                      |
 //! | 32     | 4    | dropped: header error                   |
 //! | 36     | 4    | dropped: queue full                     |
-//! | 40     | 4    | CAD found channel busy (back-offs)      |
+//! | 40     | 4    | unused, 0 (was: CAD found channel busy) |
 //! | 44     | 2    | temperature, 0.25 °C units, signed (`0x7FFF` = unknown) |
 //! | 46     | 1    | cause of the last reboot ([`ResetReason`])               |
 //! | 47     | 2    | watchdog resets since power-on                           |
@@ -41,7 +41,6 @@ pub struct Stats {
     pub crc_err: u32,
     pub header_err: u32,
     pub queue_full: u32,
-    pub cad_busy: u32,
     /// Times the low-battery cutoff shut the repeater down.
     pub lowbatt_shutdowns: u32,
     /// Total seconds spent shut down by the cutoff (counted on resume).
@@ -135,7 +134,7 @@ impl Status {
         put_u32(&mut b, 6, self.node_id);
         put_u32(&mut b, 10, self.uptime_s);
         b[14..16].copy_from_slice(&self.battery_mv.unwrap_or(0xFFFF).to_le_bytes());
-        let counters = [s.rx_ok, s.tx, s.dup, s.crc_err, s.header_err, s.queue_full, s.cad_busy];
+        let counters = [s.rx_ok, s.tx, s.dup, s.crc_err, s.header_err, s.queue_full, 0];
         for (i, c) in counters.iter().enumerate() {
             put_u32(&mut b, 16 + i * 4, *c);
         }
@@ -196,7 +195,6 @@ mod tests {
                 crc_err: 0,
                 header_err: 2,
                 queue_full: 0,
-                cad_busy: 1,
                 lowbatt_shutdowns: 1,
                 lowbatt_s: 3600,
                 duty_drops: 4,

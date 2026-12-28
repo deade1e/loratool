@@ -99,7 +99,8 @@ ANNOUNCE = 1800  # "announce" on (0 = off)
 FIELDS = "<IIBBBbHHIBBBB"  # bytes 4..28
 NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "preamble",
          "_rxpre",  # only read by older firmware
-         "announce", "forward", "duty", "presetduty_off", "csma"]
+         "announce", "forward", "duty", "presetduty_off",
+         "_access"]  # only read by older firmware
 
 
 def fnv1a(data):
@@ -138,7 +139,6 @@ def fmt(s):
         "transport=" + ("on" if s["forward"] == TRANSPORT else "off"),
         "duty=" + ("off" if s["duty"] == 0 else f"{s['duty']}%"),
         "presetduty=" + ("off" if s["presetduty_off"] else "on"),
-        "access=" + ("csma" if s["csma"] else "cad"),
         "rxsleep=" + ("on" if s["rxsleep"] else "off"),
     ])
 
@@ -153,7 +153,7 @@ RADIO = ["on", "off (not configured)", "off (low battery)",
 
 
 def fmt_info(r, settings):
-    (_, fw, node, up, mv, rx, txc, dup, crc, hdr, qfull, cad, temp, rst, wdt,
+    (_, fw, node, up, mv, rx, txc, dup, crc, hdr, qfull, _, temp, rst, wdt,
      lbs, lbt, duty_drops) = struct.unpack("<3s3sIIH7IhBHIII", r[:61])
     radio = r[61]
     errs, air_ms = struct.unpack("<II", r[62:70])
@@ -172,7 +172,7 @@ def fmt_info(r, settings):
         f"low battery {lbs} shutdowns, {lbt} s off",
         f"radio errs  {errs} (re-inits)",
         f"received    {rx} ok, {crc} CRC errors, {hdr} header errors, {dup} duplicates",
-        f"sent        {txc}, {cad} CAD busy back-offs",
+        f"sent        {txc}",
         f"dropped     {qfull} queue full, {duty_drops} duty-cycle limit",
         f"airtime     {air_ms / 1000:.1f} s in the last hour, {budget}",
     ] + ([f"transport   id {transport[:16].hex()}, {transport[16]} paths, {transport[17]} links, "
@@ -216,12 +216,6 @@ def parse_duty(v):
     return 0 if v == "off" else int(v)
 
 
-def parse_access(v):
-    if v not in ("cad", "csma"):
-        raise ValueError("access must be cad or csma")
-    return int(v == "csma")
-
-
 SETTERS = {
     "freq": ("freq", parse_freq),
     "bw": ("bw", parse_bw),
@@ -233,7 +227,6 @@ SETTERS = {
     "repeat": ("forward", lambda v: REPEAT * on_off(v)),
     "duty": ("duty", parse_duty),
     "presetduty": ("presetduty_off", lambda v: 1 - on_off(v)),
-    "access": ("csma", parse_access),
     "rxsleep": ("rxsleep", lambda v: RXSLEEP * on_off(v)),
 }
 
@@ -250,7 +243,6 @@ SET_HELP = """keys:
                        Reticulum transport
   duty <percent|off>   max share of each hour spent transmitting
   presetduty <on|off>  `preset` also sets the band's duty limit
-  access <cad|csma>    channel access: back-off + CAD, or RNode-style CSMA
   rxsleep <on|off>     let the radio sleep between checks for a preamble, if the
                        network's is long enough (see `info`)
 Reticulum settings are under: reticulum"""
@@ -363,18 +355,6 @@ def warn(text):
     print("WARNING: " + text, file=sys.stderr)
 
 
-def warn_cad(s, mode):
-    if not s["csma"]:
-        warn(f"access=cad can lose packets that arrive just before sending; RNodes use CSMA. "
-             f"For {mode}: set access csma (uses more power)")
-
-
-def warn_forward(s):
-    """Settings that lose RNode packets."""
-    if s["forward"] == TRANSPORT and not missing(s):
-        warn_cad(s, "transport mode")
-
-
 def apply(b, s, save):
     b.hw(HW_SET, encode(s))
     m = missing(s)
@@ -387,14 +367,11 @@ def apply(b, s, save):
             print("(incomplete settings: the stored ones were erased)")
     else:
         print(f"{state}: {fmt(s)}")
-    warn_forward(s)
 
 
 def bluetooth(b, action):
     on, bonds = b.hw(HW_BLUETOOTH, BLUETOOTH[action])
     print(f"bluetooth {'on' if on else 'off'}, {bonds} paired")
-    if action in ("on", "pair"):
-        warn_cad(decode(b.hw(HW_GET)), "RNode mode")
     if action != "pair":
         return
     print("now pair with \"RNode XXXX\" from the phone or PC (Ctrl-C to cancel)")
@@ -628,7 +605,7 @@ def main():
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
             s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, preamble=16, power=22,
-                     announce=ANNOUNCE, forward=0, duty=10, presetduty_off=0, csma=0, rxsleep=0)
+                     announce=ANNOUNCE, forward=0, duty=10, presetduty_off=0, rxsleep=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":
             s = decode(b.hw(HW_GET))
@@ -646,7 +623,7 @@ def main():
             if len(t) > TEXT_MAX:
                 sys.exit(f"text too long ({len(t)} > {TEXT_MAX} bytes)")
             b.hw(HW_SEND, t)
-            print("queued, sent after the usual back-off")
+            print("queued, sent when the channel is free")
         elif a.cmd in ("reboot", "dfu"):
             b.hw(HW_REBOOT if a.cmd == "reboot" else HW_BOOTLOADER)
             leave = False

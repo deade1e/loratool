@@ -41,7 +41,6 @@ duplicated in `tools/loratool.py`: change both sides.
 - **Preamble:** a receiver set to fewer symbols than the sender uses silently misses some
   frames. RNodes' length depends on SF and bandwidth (`rnode_preamble` in `rnode.rs`).
   We always expect at least that and 32 (`Settings::rx_preamble`).
-- **`access`:** RNodes use CSMA. `cad` can lose frames that arrive just before sending.
 - **Bluetooth:** a connected Bluetooth host takes the board over and USB stops answering.
   A paired phone can reconnect seconds after a reset.
 - **Heltec serial port:** opening it with DTR/RTS changed one at a time resets the board.

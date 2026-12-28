@@ -5,7 +5,7 @@
 //!   NSS  P1.13 -> SPI chip select (active low)
 //!   RESET P0.09 -> radio reset (active low)
 //!   BUSY P0.29 -> radio says "I'm still processing the last command, wait"
-//!   DIO1 P0.10 -> radio interrupt line (RX done, TX done, CAD done, ...)
+//!   DIO1 P0.10 -> radio interrupt line (RX done, TX done, ...)
 //!   RXEN P0.17 -> antenna switch "receive" enable (harmless if unconnected)
 //!   P0.13      -> ProMicro external 3V3 rail switch (HIGH = on)
 //! The pins themselves are wired up in `main.rs` (Embassy hands them out as

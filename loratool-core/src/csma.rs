@@ -1,5 +1,4 @@
-//! RNode-style channel access (`set access csma`), the alternative to the
-//! default random back-off + CAD.
+//! Channel access: when the node may transmit.
 //!
 //! Same rules as RNode_Firmware (`tx_queue_handler`, `update_csma_parameters`,
 //! `updateBitrate`, `medium_free`):

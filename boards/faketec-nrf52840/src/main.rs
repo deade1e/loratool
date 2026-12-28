@@ -171,7 +171,7 @@ async fn main(spawner: Spawner) {
         warn!("boot: watchdog NOT started (left running by the previous firmware), it will reboot us once");
     }
 
-    // Seed for the repeater's random back-off, from the hardware RNG.
+    // Seed for the node's random delays, from the hardware RNG.
     static RNG: StaticCell<rng::Rng<'static, embassy_nrf::mode::Blocking>> = StaticCell::new();
     let hwrng = RNG.init(rng::Rng::new_blocking(p.RNG));
     let mut seed = [0u8; 4];

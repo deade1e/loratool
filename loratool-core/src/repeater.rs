@@ -2,8 +2,8 @@
 //!
 //! "Blind" = payloads are never parsed. A frame is forwarded unchanged unless
 //! its hash was seen in the last `DEDUP_EXPIRY_MS` (e.g. another repeater
-//! echoing it back). The node does the actual queueing, back-off, CAD and
-//! transmission, which it shares with our own packets.
+//! echoing it back). The node does the actual queueing, channel access
+//! and transmission, which it shares with our own packets.
 
 use crate::config::*;
 use embassy_time::{Duration, Instant};

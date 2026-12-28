@@ -51,9 +51,6 @@ pub struct Settings {
     pub duty_percent: u8,
     /// `preset` also sets `duty_percent` to the preset band's limit.
     pub preset_duty: bool,
-    /// Channel access: false = random back-off + CAD (low power), true =
-    /// RNode-style CSMA (samples the channel, see `csma`).
-    pub csma: bool,
     /// While idle, let the radio sleep for as long as it can still catch the
     /// network's preamble; see [`Self::rx_sleep_us`].
     pub rx_sleep: bool,
@@ -80,7 +77,6 @@ impl Settings {
         transport: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
         preset_duty: true,
-        csma: false,
         rx_sleep: false,
         implicit_len: 0,
     };
@@ -259,7 +255,7 @@ impl Settings {
         b[25] = self.duty_percent;
         // Stored inverted so 0 (the old reserved value) means "on", the default.
         b[26] = !self.preset_duty as u8;
-        b[27] = self.csma as u8;
+        // b[27] is unused; older versions had a setting for the channel access.
         let sum = crate::hash(&b[..28]);
         b[28..32].copy_from_slice(&sum.to_le_bytes());
         b
@@ -296,7 +292,6 @@ impl Settings {
             rx_sleep: b[24] & 4 != 0,
             duty_percent: b[25],
             preset_duty: b[26] == 0,
-            csma: b[27] != 0,
             implicit_len: 0,
         };
         s.validate()?;
@@ -338,7 +333,6 @@ impl core::fmt::Display for Settings {
             p => write!(f, "{}%", p)?,
         }
         write!(f, " presetduty={}", onoff(self.preset_duty))?;
-        write!(f, " access={}", if self.csma { "csma" } else { "cad" })?;
         write!(f, " rxsleep={}", onoff(self.rx_sleep))?;
         if self.implicit_len != 0 {
             write!(f, " implicit={}", self.implicit_len)?;
