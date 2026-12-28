@@ -3,7 +3,7 @@
 //! Everything nRF52840-specific lives here: clocks, pins, SPI, USB logging,
 //! hardware RNG, panic handling. The repeater itself is `loratool-core`.
 //! To port to another MCU (e.g. ESP32), write a new board crate that does the
-//! same setup with that chip's HAL and calls `loratool_core::run`.
+//! same setup with that chip's HAL and calls `Node::start_radio`.
 //!
 //! Embedded notes: hardware blocks (pins, SPI, USB, RNG) are singleton values
 //! handed out once by `embassy_nrf::init()`. Owning `p.P0_13` is what lets you
@@ -25,14 +25,12 @@ use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::{bind_interrupts, pac, peripherals, rng, saadc, spim, usb, wdt};
-use embassy_time::{Delay, Duration, Timer, with_timeout};
+use embassy_time::{Delay, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use log::{error, warn};
-use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use loratool_core::config::RADIO_START_S;
-use loratool_core::{Node, ble, settings, storage};
+use loratool_core::{Node, ble, storage};
 use nrf_mpsl::MultiprotocolServiceLayer;
 use nrf_sdc::SoftdeviceController;
 use static_cell::StaticCell;
@@ -228,14 +226,7 @@ async fn main(spawner: Spawner) {
         // RXEN is given as the RX antenna-switch pin; TX switching is done by the
         // chip itself through DIO2, so no TX pin.
         let iv = GenericSx126xInterfaceVariant::new(&mut reset, &mut dio1, &mut busy, Some(&mut rxen), None).unwrap();
-        // Reset the chip, start the TCXO, calibrate, set the sync word.
-        let start = LoRa::with_syncword(Sx126x::new(&mut spi, iv, radio_cfg()), settings::get().sync_word, Delay);
-        let error = match with_timeout(Duration::from_secs(RADIO_START_S), start).await {
-            // From here on the node owns the radio and the board.
-            Ok(Ok(mut lora)) => loratool_core::run(&mut lora, &mut board, &mut node).await,
-            Ok(Err(e)) => Some(e),
-            Err(_) => None,
-        };
-        node.radio_failed(&mut board, error).await;
+        // Returns only if the radio doesn't start.
+        node.start_radio(Sx126x::new(&mut spi, iv, radio_cfg()), &mut board).await;
     }
 }

@@ -17,7 +17,7 @@ mod console;
 
 use board::*;
 use embassy_executor::Spawner;
-use embassy_time::{Delay, with_timeout};
+use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
@@ -30,11 +30,9 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_storage::FlashStorage;
 use log::error;
-use lora_phy::LoRa;
 use lora_phy::iv::GenericSx126xInterfaceVariant;
 use lora_phy::sx126x::{self, Sx1262, Sx126x, TcxoCtrlVoltage};
-use loratool_core::config::RADIO_START_S;
-use loratool_core::{Node, ble, settings, storage};
+use loratool_core::{Node, ble, storage};
 use esp_radio::ble::controller::BleConnector;
 use trouble_host::prelude::ExternalController;
 
@@ -154,14 +152,7 @@ async fn main(spawner: Spawner) {
     loop {
         // No separate antenna-switch pins: the SX1262 drives the switch via DIO2.
         let iv = GenericSx126xInterfaceVariant::new(&mut reset, &mut dio1, &mut busy, None, None).unwrap();
-        // Reset the chip, start the TCXO, calibrate, set the sync word.
-        let start = LoRa::with_syncword(Sx126x::new(&mut spi, iv, radio_cfg()), settings::get().sync_word, Delay);
-        let error = match with_timeout(embassy_time::Duration::from_secs(RADIO_START_S), start).await {
-            // From here on the node owns the radio and the board.
-            Ok(Ok(mut lora)) => loratool_core::run(&mut lora, &mut board, &mut node).await,
-            Ok(Err(e)) => Some(e),
-            Err(_) => None,
-        };
-        node.radio_failed(&mut board, error).await;
+        // Returns only if the radio doesn't start.
+        node.start_radio(Sx126x::new(&mut spi, iv, radio_cfg()), &mut board).await;
     }
 }

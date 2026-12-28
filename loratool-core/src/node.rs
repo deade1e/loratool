@@ -35,7 +35,7 @@ use crate::host::{self, Request};
 use crate::text;
 use core::fmt::Write;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Delay, Duration, Instant, Timer, with_timeout};
 use heapless::Deque;
 use log::{info, warn};
 use lora_phy::mod_params::{ModulationParams, PacketParams, RadioError};
@@ -70,7 +70,11 @@ impl Prng {
 }
 
 /// Node state that survives radio re-initialisations and settings changes.
-/// Made by [`Node::start`], then used by [`run`].
+/// Made by [`Node::start`], then used by [`Node::start_radio`].
+///
+/// The board and the radio are passed in rather than kept here. The board so
+/// that `Node` stays a plain type, which tests can make without a fake board;
+/// the radio because it's built again after every failed start.
 pub struct Node {
     /// Frames to transmit: forwarded ones and our own.
     queue: Deque<Frame, QUEUE_LEN>,
@@ -163,9 +167,23 @@ impl Node {
         Self::new(seed, transport)
     }
 
+    /// Start the radio and run the node on it, forever. Returns only if the
+    /// radio doesn't start, when it's time to try again with a new `chip`
+    /// (the lora-phy driver; any will do).
+    pub async fn start_radio<RK: RadioKind, B: Board>(&mut self, chip: RK, board: &mut B) {
+        // Reset the chip, start the TCXO, calibrate, set the sync word.
+        let start = LoRa::with_syncword(chip, settings::get().sync_word, Delay);
+        let error = match with_timeout(Duration::from_secs(RADIO_START_S), start).await {
+            Ok(Ok(mut lora)) => run(&mut lora, board, self).await,
+            Ok(Err(e)) => Some(e),
+            Err(_) => None,
+        };
+        self.radio_failed(board, error).await;
+    }
+
     /// The radio doesn't start (`None`: it never got ready): serve the host
     /// for `RADIO_RETRY_S`, then it's time to try again.
-    pub async fn radio_failed<B: Board>(&mut self, board: &mut B, error: Option<RadioError>) {
+    async fn radio_failed<B: Board>(&mut self, board: &mut B, error: Option<RadioError>) {
         match error {
             Some(e) => warn!("radio doesn't start: {:?}, trying again in {} s", e, RADIO_RETRY_S),
             None => warn!("radio doesn't start: always busy, trying again in {} s", RADIO_RETRY_S),
@@ -873,18 +891,12 @@ fn effective() -> Option<Settings> {
     }
 }
 
-/// Entry point for board crates: runs the node forever. Takes an
-/// already-initialised radio and the board, which the node owns from now on.
-///
-/// Generic over the radio: `RK` is the lora-phy chip driver (SX1262, SX1276,
-/// LR1110...), `DLY` the delay provider. Any board that can build a
-/// `lora_phy::LoRa` can use this unchanged. If the radio doesn't start, call
-/// [`Node::radio_failed`] and try again.
+/// Runs the node forever on a started radio.
 ///
 /// On a radio error it logs, re-initialises the chip and resumes; the queue,
 /// dedup table and counters survive. Settings changed from the host are
 /// applied without a reboot.
-pub async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, node: &mut Node) -> ! {
+async fn run<RK: RadioKind, DLY: DelayNs, B: Board>(lora: &mut LoRa<RK, DLY>, board: &mut B, node: &mut Node) -> ! {
     node.battery.start(Instant::now());
     loop {
         if effective().is_none() {

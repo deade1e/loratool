@@ -359,13 +359,13 @@ Example with the default settings, using MeshCore and RNode:
 
 Create `boards/<name>/` with that chip's HAL, then:
 
-1. Build a `lora_phy::LoRa` for its radio and pins.
+1. Build the `lora-phy` driver for its radio and pins.
 2. Install a `log` backend and an `embassy-time` driver.
 3. Implement `loratool_core::Board`: node id, firmware version, battery, save settings,
    reboot, bootloader, and optionally temperature, reset info, watchdog and low power.
 4. For the console (USB serial, UART...): feed received bytes to
    `loratool_core::host::Input::feed`.
-5. Load saved settings (`settings::init`) and call `loratool_core::run(&mut lora, &mut board, seed)`.
+5. Load what's saved (`storage::load`), call `Node::start`, then `Node::start_radio` in a loop.
 
 ## License
 
