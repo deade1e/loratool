@@ -335,11 +335,8 @@ pub(crate) fn airtime_limits() -> (u16, u16) {
 /// RNode's preamble: enough symbols for ~24 ms (6 ms above 30 kbps), at
 /// least 18 (RNode_Firmware `Utilities.h`).
 pub(crate) fn rnode_preamble(s: &Settings) -> u16 {
-    let bw = s.bandwidth_hz as f32;
-    let sym_ms = (1u32 << s.sf) as f32 / bw * 1000.0;
-    let bitrate = s.sf as f32 * ((4.0 / s.cr as f32) / ((1u32 << s.sf) as f32 / (bw / 1000.0))) * 1000.0;
-    let target_ms = if bitrate > 30_000.0 { 24.0 - 18.0 } else { 24.0 };
-    let symbols = target_ms / sym_ms;
+    let target_ms = if s.bitrate() > 30_000.0 { 24.0 - 18.0 } else { 24.0 };
+    let symbols = target_ms / s.symbol_ms();
     if symbols < 18.0 { 18 } else { libm_ceil(symbols) as u16 }
 }
 
@@ -959,7 +956,7 @@ pub(crate) fn send_phy_stats(s: &Settings) {
 /// `CMD_STAT_PHYPRM` payload: symbol time (µs), symbol rate (baud),
 /// preamble (symbols, ms), CSMA slot (ms), DIFS (ms), each u16 BE.
 fn phy_stats(s: &Settings) -> [u8; 12] {
-    let sym_ms = (1u32 << s.sf) as f32 / s.bandwidth_hz as f32 * 1000.0;
+    let sym_ms = s.symbol_ms();
     let lst = (sym_ms * 1000.0).min(u16::MAX as f32) as u16;
     let lsr = (s.bandwidth_hz >> s.sf).min(u16::MAX as u32) as u16;
     let prs = s.tx_preamble();

@@ -205,6 +205,16 @@ impl Settings {
         ((1u64 << self.sf) * 1_000_000) / self.bandwidth_hz as u64
     }
 
+    /// Symbol time in ms, in floats like RNode_Firmware (same rounding).
+    pub(crate) fn symbol_ms(&self) -> f32 {
+        (1u32 << self.sf) as f32 / self.bandwidth_hz as f32 * 1000.0
+    }
+
+    /// Bits per second, as RNode_Firmware calculates it (`updateBitrate`).
+    pub(crate) fn bitrate(&self) -> f32 {
+        self.sf as f32 * ((4.0 / self.cr as f32) / ((1u32 << self.sf) as f32 / (self.bandwidth_hz as f32 / 1000.0))) * 1000.0
+    }
+
     /// Time-on-air in microseconds for a payload of `len` bytes (Semtech's
     /// formula, explicit header). Low Data Rate Optimisation is switched on
     /// by the radio driver when a symbol lasts 16 ms or more.

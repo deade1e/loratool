@@ -48,10 +48,9 @@ pub(crate) struct Timing {
 }
 
 pub(crate) fn timing(s: &Settings) -> Timing {
-    let sym_ms = (1u32 << s.sf) as f32 / s.bandwidth_hz as f32 * 1000.0;
-    let bitrate = s.sf as f32 * ((4.0 / s.cr as f32) / ((1u32 << s.sf) as f32 / (s.bandwidth_hz as f32 / 1000.0))) * 1000.0;
+    let bitrate = s.bitrate();
     let slot_min = if bitrate > 30_000.0 { 24 - 18 } else { 24 };
-    let mut slot = ((sym_ms * 12.0) as u16).min(100);
+    let mut slot = ((s.symbol_ms() * 12.0) as u16).min(100);
     if slot < 24 {
         slot = slot_min;
     }
