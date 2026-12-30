@@ -51,6 +51,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: esp-rs/xtensa-toolchain@v1.6
+        env:
+          # Without it the GitHub API's rate limit is shared with other runners.
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           buildtargets: esp32s3
           default: true
