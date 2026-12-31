@@ -18,9 +18,18 @@
 //!   proof; then the link's packets are passed on in both directions. The
 //!   proof of any other packet finds its way back by the packet's hash.
 //!
-//! Different from Reticulum: a small fixed table (the path heard or used
-//! longest ago makes room for a new one), nothing survives a reboot, and paths last 7 days whether used or not. New links are refused while the
-//! link table is full of working ones.
+//! Different from Reticulum (compared with 1.6.2):
+//! - A small fixed table: the path heard or used longest ago makes room for a
+//!   new one. Nothing survives a reboot.
+//! - Paths last 7 days whether used or not. Reticulum drops never used ones
+//!   after 1.75 hours, or 17.5 on interfaces below 25 kbit/s. So we answer
+//!   path requests for a destination that is gone for longer.
+//! - A link that is never established doesn't change the path. Reticulum marks
+//!   it unresponsive if the destination or the sender is one hop away: then
+//!   the same announce heard over a longer way can replace it. We keep the
+//!   path until a newer announce comes. Matters only with several transport
+//!   nodes.
+//! - New links are refused while the link table is full of working ones.
 
 use super::announce::{self, Announce, Keys};
 use super::identity::{self, SIGNATURE_LEN};
