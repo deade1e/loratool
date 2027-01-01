@@ -11,6 +11,9 @@
 //!   slots) up to 7 %, then bands 2..4 (15..29, 30..44, 45..59);
 //! - a slot is 12 symbols, clamped to 24..100 ms (6 ms minimum above 30 kbps).
 //!
+//! Different from RNode: loud interference that never stops doesn't block us
+//! forever (`LOUD_RECAL_MS`).
+//!
 //! It samples the channel every [`SAMPLE_MS`] while something is queued, and
 //! every [`IDLE_SAMPLE_MS`] otherwise, so the CPU can sleep.
 
@@ -32,6 +35,9 @@ pub(crate) const INTERFERENCE_DB: i16 = 11;
 /// wrong noise floor (LNA gain change, new antenna...): estimate it again.
 const RECAL_MS: u64 = 2500;
 const RECAL_LIMIT_DBM: i16 = -83;
+/// The same at any level. Longer than any transmission, so that we don't take
+/// one for noise and talk over it.
+const LOUD_RECAL_MS: u64 = 30_000;
 const BANDS: u8 = 4;
 const WINDOWS_PER_BAND: u8 = 15;
 const BAND_1_MAX_AIRTIME_PCT: i64 = 7;
@@ -132,12 +138,15 @@ pub(crate) struct NoiseFloor {
     samples: [i16; 128],
     n: usize,
     next: usize,
+    /// Start of the current interference: at any level, and below
+    /// `RECAL_LIMIT_DBM`.
     interference_since: Option<Instant>,
+    low_since: Option<Instant>,
 }
 
 impl NoiseFloor {
     pub(crate) const fn new() -> Self {
-        Self { samples: [0; 128], n: 0, next: 0, interference_since: None }
+        Self { samples: [0; 128], n: 0, next: 0, interference_since: None, low_since: None }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -164,18 +173,18 @@ impl NoiseFloor {
     /// Feed a valid RSSI sample taken while no frame was arriving.
     pub(crate) fn sample(&mut self, rssi: i16, now: Instant) {
         if self.is_interference(rssi) {
-            // Persistent "interference" at a low level: re-estimate.
-            if rssi < RECAL_LIMIT_DBM {
-                let since = *self.interference_since.get_or_insert(now);
-                if now - since >= Duration::from_millis(RECAL_MS) {
-                    self.reset();
-                }
-            } else {
-                self.interference_since = None;
+            // Persistent: it's the noise floor that changed.
+            let since = *self.interference_since.get_or_insert(now);
+            let low_since = (rssi < RECAL_LIMIT_DBM).then(|| self.low_since.unwrap_or(now));
+            self.low_since = low_since;
+            if now - since >= Duration::from_millis(LOUD_RECAL_MS)
+                || low_since.is_some_and(|t| now - t >= Duration::from_millis(RECAL_MS))
+            {
+                self.reset();
             }
             return;
         }
-        self.interference_since = None;
+        (self.interference_since, self.low_since) = (None, None);
         self.samples[self.next] = rssi;
         self.next = (self.next + 1) % self.samples.len();
         self.n = (self.n + 1).min(self.samples.len());
@@ -260,5 +269,32 @@ mod tests {
         nf.sample(-90, ms(1000));
         nf.sample(-90, ms(3500));
         assert_eq!(nf.get(), None);
+    }
+
+    #[test]
+    fn loud_noise_doesnt_block_forever() {
+        let mut nf = NoiseFloor::new();
+        nf.sample(-110, ms(0));
+        // Loud for 29 s, then a quiet moment: a transmission, floor kept.
+        for t in 1..30 {
+            nf.sample(-60, ms(t * 1000));
+        }
+        nf.sample(-110, ms(30_000));
+        assert_eq!(nf.get(), Some(-110));
+        // Loud without a break, moving around the limit: after 30 s it's the
+        // new floor.
+        for t in 31..61 {
+            nf.sample(if t % 2 == 0 { -84 } else { -80 }, ms(t * 1000));
+            assert!(nf.is_interference(-80));
+        }
+        nf.sample(-80, ms(61_000));
+        assert_eq!(nf.get(), None);
+        nf.sample(-80, ms(61_010));
+        assert!(!nf.is_interference(-80));
+        // Quiet again: it follows down.
+        for t in 0..128 {
+            nf.sample(-110, ms(62_000 + t * 10));
+        }
+        assert_eq!(nf.get(), Some(-110));
     }
 }
