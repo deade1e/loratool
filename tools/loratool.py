@@ -94,7 +94,7 @@ PRESETS = [
 
 MAGIC, LAYOUT = b"LRS", 4
 REPEAT, TRANSPORT = 1, 2  # "forward"
-RXSLEEP = 4  # stored in the same byte
+RXSLEEP, MESHCORE = 4, 8  # stored in the same byte
 ANNOUNCE = 1800  # "announce" on (0 = off)
 FIELDS = "<IIBBBbHHIBBBB"  # bytes 4..28
 NAMES = ["freq", "bw", "sf", "cr", "sync", "power", "preamble",
@@ -115,12 +115,13 @@ def decode(b):
         sys.exit("board uses another settings layout: update this tool")
     s = dict(zip(NAMES, struct.unpack(FIELDS, b[4:28])))
     s["rxsleep"] = s["forward"] & RXSLEEP
-    s["forward"] &= ~RXSLEEP
+    s["meshcore"] = s["forward"] & MESHCORE
+    s["forward"] &= ~(RXSLEEP | MESHCORE)
     return s
 
 
 def encode(s):
-    s = {**s, "forward": s["forward"] | s["rxsleep"]}
+    s = {**s, "forward": s["forward"] | s["rxsleep"] | s["meshcore"]}
     body = MAGIC + bytes([LAYOUT]) + struct.pack(FIELDS, *(s[n] for n in NAMES))
     return body + struct.pack("<I", fnv1a(body))
 
@@ -132,18 +133,20 @@ def fmt(s):
         "bw=" + unset(s["bw"], lambda v: f"{v / 1e3:g} kHz"),
         "sf=" + unset(s["sf"], str),
         "cr=" + unset(s["cr"], lambda v: f"4/{v}"),
-        f"sync=0x{s['sync']:02x}", "preamble=" + (f"{rnode_preamble(s)} (auto)" if s["forward"] == TRANSPORT and not missing(s) else str(s["preamble"])),
+        f"sync=0x{s['sync']:02x}", "preamble=" + preamble(s),
         f"power={s['power']} dBm",
         "announce=" + ("on" if s["announce"] else "off"),
         "repeat=" + ("on" if s["forward"] == REPEAT else "off"),
         "transport=" + ("on" if s["forward"] == TRANSPORT else "off"),
+        "meshcore=" + ("on" if s["meshcore"] else "off"),
         "duty=" + ("off" if s["duty"] == 0 else f"{s['duty']}%"),
         "rxsleep=" + ("on" if s["rxsleep"] else "off"),
     ])
 
 
 # ---- INFO: status record (status.rs layout) + radio state + radio errors
-# + airtime used in the last hour + version (+ 0, transport id, paths, links, forwarded) ----
+# + airtime used in the last hour + version (+ 0, state of the transport and
+# MeshCore modes that are on: host.rs, ModeInfo) ----
 
 RESET = ["unknown", "power-on", "reset pin", "watchdog", "software", "lockup"]
 RADIO = ["on", "off (not configured)", "off (low battery)",
@@ -156,7 +159,9 @@ def fmt_info(r, settings):
      lbs, lbt, duty_drops) = struct.unpack("<3s3sIIH7IhBHIII", r[:61])
     radio = r[61]
     errs, air_ms = struct.unpack("<II", r[62:70])
-    version, _, transport = r[70:].partition(b"\0")
+    version, _, modes = r[70:].partition(b"\0")
+    transport = modes[:22] if len(modes) in (22, 58) else b""
+    meshcore = modes[-36:] if len(modes) in (36, 58) else b""
     duty = settings["duty"]
     budget = "no duty-cycle limit" if duty == 0 else f"of {duty * 36} s allowed ({duty}%)"
     d, rem = divmod(up, 86400)
@@ -175,7 +180,10 @@ def fmt_info(r, settings):
         f"dropped     {qfull} queue full, {duty_drops} duty-cycle limit",
         f"airtime     {air_ms / 1000:.1f} s in the last hour, {budget}",
     ] + ([f"transport   id {transport[:16].hex()}, {transport[16]} paths, {transport[17]} links, "
-          f"{int.from_bytes(transport[18:22], 'little')} packets forwarded"] if len(transport) == 22 else []))
+          f"{int.from_bytes(transport[18:22], 'little')} packets forwarded"] if transport else [])
+      + ([f"meshcore    key {meshcore[:32].hex()}, {int.from_bytes(meshcore[32:], 'little')} packets forwarded"
+          if any(meshcore[:32]) else "meshcore    OFF: this board's key starts with 00 or FF, which MeshCore reserves"]
+         if meshcore else []))
 
 
 def missing(s):
@@ -224,6 +232,7 @@ SETTERS = {
     "preamble": ("preamble", int),
     "power": ("power", int),
     "repeat": ("forward", lambda v: REPEAT * on_off(v)),
+    "meshcore": ("meshcore", lambda v: MESHCORE * on_off(v)),
     "duty": ("duty", parse_duty),
     "rxsleep": ("rxsleep", lambda v: RXSLEEP * on_off(v)),
 }
@@ -235,10 +244,11 @@ SET_HELP = """keys:
   cr <5..8|4/5..4/8>   coding rate
   sync <byte>          legacy sync word, e.g. 0x12
   preamble <n>         preamble symbols the network uses, 6..1000 (automatic in
-                       transport mode)
+                       transport and MeshCore mode)
   power <dBm>          -9..22
   repeat <on|off>      retransmit received frames (blind repeater), instead of
-                       Reticulum transport
+                       Reticulum transport or meshcore
+  meshcore <on|off>    MeshCore repeater; also together with Reticulum transport
   duty <percent|off>   max share of each hour spent transmitting
   rxsleep <on|off>     let the radio sleep between checks for a preamble, if the
                        network's is long enough (see `info`)
@@ -346,6 +356,15 @@ def rnode_preamble(s):
     symbol_ms = (1 << s["sf"]) / s["bw"] * 1000
     bitrate = s["sf"] * 4 / s["cr"] / symbol_ms * 1000
     return max(18, math.ceil((6 if bitrate > 30_000 else 24) / symbol_ms))
+
+
+def preamble(s):
+    """Symbols sent, as `Settings::tx_preamble` in settings.rs."""
+    auto = []
+    if not missing(s):
+        auto += [rnode_preamble(s)] if s["forward"] == TRANSPORT else []
+        auto += [32 if s["sf"] <= 8 else 16] if s["meshcore"] else []
+    return f"{max(auto)} (auto)" if auto else str(s["preamble"])
 
 
 def warn(text):
@@ -602,7 +621,7 @@ def main():
         elif a.cmd == "clear":
             s = decode(b.hw(HW_GET))
             s.update(freq=0, bw=0, sf=0, cr=0, sync=0x12, preamble=16, power=22,
-                     announce=ANNOUNCE, forward=0, duty=10, rxsleep=0)
+                     announce=ANNOUNCE, forward=0, meshcore=0, duty=10, rxsleep=0)
             apply(b, s, not a.no_save)
         elif a.cmd == "save":
             s = decode(b.hw(HW_GET))

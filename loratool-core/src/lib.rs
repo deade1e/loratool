@@ -1,6 +1,7 @@
 //! loratool, hardware-independent part: a LoRa tool that listens on a
 //! channel and logs every frame, works as a KISS / RNode modem, announces
-//! itself on Reticulum, and can act as a transport node or a blind repeater.
+//! itself on Reticulum, and can act as a transport node, a MeshCore repeater or
+//! a blind repeater.
 //!
 //! "Blind" repeating = it never parses payloads: it receives a LoRa frame,
 //! checks it hasn't seen it recently, waits a random moment, checks the
@@ -21,8 +22,8 @@
 //! then call [`Node::start`], and [`Node::start_radio`] in a loop: it only
 //! returns when the radio doesn't start.
 //!
-//! Layout: `node` is the main loop; `repeater`, `rns` and `battery` are
-//! the features it runs; `host`, `rnode`, `ble` and `settings` are the
+//! Layout: `node` is the main loop; `repeater`, `meshcore`, `rns` and `battery`
+//! are the features it runs; `host`, `rnode`, `ble` and `settings` are the
 //! interface to the host.
 //!
 //! Embedded Rust primer for readers coming from std Rust:
@@ -48,6 +49,7 @@ pub mod config;
 pub mod console;
 mod csma;
 pub mod host;
+mod meshcore;
 mod node;
 mod repeater;
 pub mod rnode;

@@ -5,6 +5,8 @@
 //!   the console gets the received frames ([`crate::rnode`])
 //! - `repeat on`: forward frames ([`crate::repeater`])
 //! - `transport on`: Reticulum transport node ([`crate::rns::transport`])
+//! - `meshcore on`: MeshCore repeater ([`crate::meshcore`]), with or without
+//!   transport
 //! - `announce on`: announce our own Reticulum address, answer its messages
 //!   ([`crate::rns::lxmf_service`]), with or without transport
 //! - low-battery cutoff ([`crate::battery`])
@@ -24,6 +26,7 @@ use crate::config::*;
 use crate::csma::{self, NoiseFloor};
 use crate::airtime::Airtime;
 use crate::hash;
+use crate::meshcore::Meshcore;
 use crate::repeater::{Repeater, Verdict};
 use crate::rnode::{self, Reassembler};
 use crate::rns::identity::{Identity, SECRET_LEN};
@@ -102,11 +105,13 @@ pub struct Node {
     /// RNode and transport mode: halves of split packets.
     rnode_rx: Reassembler,
     transport: &'static mut Transport,
+    meshcore: &'static mut Meshcore,
 }
 
-/// Large, so it's a static rather than part of `Node`, which is built on the
-/// stack.
+// Large, so they're statics rather than part of `Node`, which is built on the
+// stack.
 static TRANSPORT: ConstStaticCell<Transport> = ConstStaticCell::new(Transport::new());
+static MESHCORE: ConstStaticCell<Meshcore> = ConstStaticCell::new(Meshcore::new());
 
 /// Why the listen phase ended.
 enum Listen {
@@ -119,7 +124,7 @@ enum Listen {
 impl Node {
     /// `seed` should come from a hardware RNG so that several nodes powered
     /// up together don't pick identical delays.
-    const fn new(seed: u32, transport: &'static mut Transport) -> Self {
+    const fn new(seed: u32, transport: &'static mut Transport, meshcore: &'static mut Meshcore) -> Self {
         Self {
             queue: Deque::new(),
             rng: Prng(seed | 1), // xorshift must never be seeded with 0
@@ -148,23 +153,25 @@ impl Node {
             cw_band: 1,
             rnode_rx: Reassembler::new(),
             transport,
+            meshcore,
         }
     }
 
     /// Get ready, before starting the radio. Only once. `seed` should come
     /// from a hardware RNG (random delays), `identity` from
     /// [`storage::load_or_make_identity`]; without one there's no transport
-    /// mode and no address of our own.
+    /// or MeshCore mode and no address of our own.
     pub fn start<B: Board>(board: &mut B, seed: u32, identity: Option<[u8; SECRET_LEN]>) -> Self {
-        let transport = TRANSPORT.take();
+        let (transport, meshcore) = (TRANSPORT.take(), MESHCORE.take());
         if let Some(secret) = identity {
+            meshcore.set_identity(Identity::from_secret(&secret));
             let identity = Identity::from_secret(&secret);
             transport.set_id(*identity.hash());
             transport.set_lxmf(LxmfService::new(identity, storage::load_contacts(board.storage()).unwrap_or_default()));
         }
         // rnodeconf shows the node id as the device serial number.
         rnode::set_serial(board.node_id());
-        Self::new(seed, transport)
+        Self::new(seed, transport, meshcore)
     }
 
     /// Start the radio and run the node on it, forever. Returns only if the
@@ -219,6 +226,19 @@ impl Node {
         }
     }
 
+    /// Queue what the MeshCore repeater wants to send by now.
+    async fn run_meshcore<B: Board>(&mut self, board: &mut B) {
+        if self.can_queue() && self.meshcore.advert_due(Instant::now()) {
+            let name = own_name(&self.status(board).await);
+            let now = Instant::now();
+            self.meshcore.advert(now, self.transport.lxmf().and_then(|l| l.time(now)), &name);
+        }
+        while self.can_queue() {
+            let Some(f) = self.meshcore.poll(Instant::now()) else { return };
+            self.queue_frame(&f, None);
+        }
+    }
+
     /// Drop queued frames meant for other radio settings: an RNode host's once
     /// it left or turned the radio off, and ours once an RNode host has set its own.
     /// `session`: the current one.
@@ -248,13 +268,18 @@ impl Node {
             return;
         }
         for f in frames {
-            let mut data = [0u8; 255];
-            data[..f.len()].copy_from_slice(&f);
-            let _ = self.queue.push_back(Frame { session, len: f.len() as u8, data });
-            // Ours: don't repeat it when another repeater echoes it back.
-            if session.is_none() {
-                self.repeater.remember(hash(&f), Instant::now());
-            }
+            self.queue_frame(&f, session);
+        }
+    }
+
+    /// Queue one frame as is, if there's room.
+    fn queue_frame(&mut self, f: &[u8], session: Option<u32>) {
+        let mut data = [0u8; 255];
+        data[..f.len()].copy_from_slice(f);
+        let _ = self.queue.push_back(Frame { session, len: f.len() as u8, data });
+        // Ours: don't repeat it when another repeater echoes it back.
+        if session.is_none() {
+            self.repeater.remember(hash(f), Instant::now());
         }
     }
 
@@ -286,8 +311,18 @@ impl Node {
         if self.battery.shutdown_pending {
             return;
         }
+        if s.meshcore {
+            let random = self.rng.next();
+            let airtime = |len| s.airtime_us(len as u32, s.tx_preamble()).div_ceil(1000);
+            if !self.meshcore.on_frame(buf, snr_q, now, random, airtime) {
+                self.stats.queue_full += 1;
+            }
+        }
+        // With MeshCore around, skip what can't be from an RNode: taken for
+        // half of a split packet it would spoil a real one.
+        let reticulum = !s.meshcore || rnode::is_frame(buf);
         // Without transport it only handles our own address.
-        if let Some(packet) = self.rnode_rx.push(buf) {
+        if reticulum && let Some(packet) = self.rnode_rx.push(buf) {
             let random = self.rng.next();
             let airtime = |len| rnode::airtime_ms(s, len);
             if let Some(out) = self.transport.on_packet(&packet, now, random, airtime) {
@@ -448,15 +483,18 @@ async fn serve<B: Board>(req: Request, board: &mut B, n: &mut Node, radio: Radio
             b[status::LEN] = if sleeps { INFO_SLEEPING } else { radio as u8 };
             b[status::LEN + 1..status::LEN + 5].copy_from_slice(&n.radio_errors.to_le_bytes());
             b[status::LEN + 5..].copy_from_slice(&(n.airtime.used_ms(Instant::now()) as u32).to_le_bytes());
-            let transport = settings::get().transport.then(|| {
-                let mut t = [0u8; host::TRANSPORT_INFO_LEN];
-                t[1..17].copy_from_slice(n.transport.id().unwrap_or(&[0; 16]));
-                t[17] = n.transport.path_count() as u8;
-                t[18] = n.transport.link_count() as u8;
-                t[19..].copy_from_slice(&n.transport.forwarded().to_le_bytes());
-                t
-            });
-            host::INFO_REPLY.signal((b, transport));
+            // `MODE_INFO_MAX` fits both.
+            let mut modes = host::ModeInfo::new();
+            if settings::get().transport {
+                let _ = modes.extend_from_slice(n.transport.id().unwrap_or(&[0; 16]));
+                let _ = modes.extend_from_slice(&[n.transport.path_count() as u8, n.transport.link_count() as u8]);
+                let _ = modes.extend_from_slice(&n.transport.forwarded().to_le_bytes());
+            }
+            if settings::get().meshcore {
+                let _ = modes.extend_from_slice(n.meshcore.key().unwrap_or(&[0; 32]));
+                let _ = modes.extend_from_slice(&n.meshcore.forwarded().to_le_bytes());
+            }
+            host::INFO_REPLY.signal((b, modes));
         }
         // RNode mode. Dropped while the radio is off.
         Request::HostData { packet, raw, session } => {
@@ -523,6 +561,9 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         board.feed_watchdog();
         check_host(board);
         node.run_reticulum(board, s).await;
+        if s.meshcore {
+            node.run_meshcore(board).await;
+        }
 
         // Something queued (received, ours, `send`): back to sampling the
         // channel quickly.
@@ -551,11 +592,12 @@ async fn listen<RK: RadioKind, DLY: DelayNs, B: Board>(
         }
         let asleep = mode.is_some() && mode == sleeping;
 
-        // Wake up for the next channel sample, battery check, announce or
-        // transport packet, or when a frame should have arrived by now.
+        // Wake up for the next channel sample, battery check, announce,
+        // transport or MeshCore packet, or when a frame should have arrived by now.
         let transport = if s.transport && node.can_queue() { node.transport.next() } else { None };
         let lxmf = if node.can_queue() { node.transport.next_lxmf() } else { None };
-        let wake = [lxmf, in_flight_until, node.battery.next_check(), node.next_stats, Some(node.next_sample), transport]
+        let meshcore = if s.meshcore && node.can_queue() { node.meshcore.next() } else { None };
+        let wake = [lxmf, in_flight_until, node.battery.next_check(), node.next_stats, Some(node.next_sample), transport, meshcore]
             .into_iter()
             .flatten()
             .min();
@@ -670,6 +712,7 @@ async fn session<RK: RadioKind, DLY: DelayNs, B: Board>(
     // An RNode host's settings are only for the radio.
     if !rnode::active() {
         node.transport.set_routing(s.transport);
+        node.meshcore.set_on(s.meshcore, Instant::now());
         node.transport.set_announce(s.announce, Instant::now());
     }
     // RNode mode: report the radio timing now, channel statistics every second.
@@ -953,7 +996,8 @@ mod tests {
     #[test]
     fn stale_frames_are_dropped() {
         static T: ConstStaticCell<Transport> = ConstStaticCell::new(Transport::new());
-        let mut n = Node::new(1, T.take());
+        static M: ConstStaticCell<Meshcore> = ConstStaticCell::new(Meshcore::new());
+        let mut n = Node::new(1, T.take(), M.take());
         for (byte, session) in [(1, None), (2, Some(7)), (3, None), (4, Some(8))] {
             n.queue_packet(&[byte], true, session);
         }

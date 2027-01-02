@@ -47,6 +47,8 @@ pub struct Settings {
     pub repeat: bool,
     /// Reticulum transport node (see `rns`). Not together with `repeat`.
     pub transport: bool,
+    /// MeshCore repeater (see `meshcore`). Not together with `repeat`.
+    pub meshcore: bool,
     /// Max percent of each hour spent transmitting (1..=100); 0 = no limit.
     pub duty_percent: u8,
     /// While idle, let the radio sleep for as long as it can still catch the
@@ -73,6 +75,7 @@ impl Settings {
         announce: true,
         repeat: false,
         transport: false,
+        meshcore: false,
         duty_percent: DEFAULT_DUTY_PERCENT,
         rx_sleep: false,
         implicit_len: 0,
@@ -104,6 +107,9 @@ impl Settings {
         }
         if self.repeat && self.transport {
             return Err("repeat and transport can't both be on");
+        }
+        if self.repeat && self.meshcore {
+            return Err("repeat and meshcore can't both be on");
         }
         if self.duty_percent > 100 {
             return Err("duty must be 1..100 percent, or off");
@@ -163,10 +169,20 @@ impl Settings {
         ((s & 0xF0) << 8) | 0x0400 | ((s & 0x0F) << 4) | 0x0004
     }
 
-    /// Preamble length to send. A transport node talks to RNodes and uses
-    /// theirs; otherwise the setting decides.
+    /// Shortest and longest preamble of the networks we're part of: RNode's
+    /// for transport, MeshCore's, or else the setting.
+    fn preambles(&self) -> (u16, u16) {
+        let rnode = (self.transport && self.is_complete()).then(|| crate::rnode::rnode_preamble(self));
+        // `preambleLengthForSF` in MeshCore.
+        let meshcore = (self.meshcore && self.is_complete()).then_some(if self.sf <= 8 { 32 } else { 16 });
+        let (a, b) = (rnode.or(meshcore), meshcore.or(rnode));
+        let (a, b) = (a.unwrap_or(self.preamble), b.unwrap_or(self.preamble));
+        (a.min(b), a.max(b))
+    }
+
+    /// Preamble length to send: long enough for all our networks.
     pub fn tx_preamble(&self) -> u16 {
-        if self.transport && self.is_complete() { crate::rnode::rnode_preamble(self) } else { self.preamble }
+        self.preambles().1
     }
 
     /// Preamble length the receiver is set to. It must not be shorter than the
@@ -183,13 +199,13 @@ impl Settings {
     /// Worst case: a preamble starts when a listening window is a bit too
     /// short to notice it. The radio then sleeps, wakes up (`wake_us`) and
     /// needs a whole window before the preamble ends. So what's left to sleep
-    /// is the preamble minus two windows. Relies on senders using
-    /// [`Self::tx_preamble`].
+    /// is the preamble minus two windows. Relies on senders using at least the
+    /// shortest of [`Self::preambles`].
     pub fn rx_sleep_us(&self, wake_us: u32) -> Option<(u32, u32)> {
         if !self.rx_sleep || !self.is_complete() {
             return None;
         }
-        let symbols = (self.tx_preamble() as u64).checked_sub(2 * RX_DETECT_SYMBOLS)?;
+        let symbols = (self.preambles().0 as u64).checked_sub(2 * RX_DETECT_SYMBOLS)?;
         let sleep = (symbols * self.symbol_us()).checked_sub(wake_us as u64)?;
         // One symbol more: windows don't start on a symbol's edge.
         let listen = (RX_DETECT_SYMBOLS + 1) * self.symbol_us();
@@ -258,7 +274,7 @@ impl Settings {
         // Not read any more; older versions had a setting for it.
         b[18..20].copy_from_slice(&self.rx_preamble().to_le_bytes());
         b[20..24].copy_from_slice(&if self.announce { ANNOUNCE_ON } else { 0 }.to_le_bytes());
-        b[24] = self.repeat as u8 | (self.transport as u8) << 1 | (self.rx_sleep as u8) << 2;
+        b[24] = self.repeat as u8 | (self.transport as u8) << 1 | (self.rx_sleep as u8) << 2 | (self.meshcore as u8) << 3;
         b[25] = self.duty_percent;
         // b[26] and b[27] are unused; older versions had settings there.
         let sum = crate::hash(&b[..28]);
@@ -295,6 +311,7 @@ impl Settings {
             repeat: b[24] & 1 != 0,
             transport: b[24] & 2 != 0,
             rx_sleep: b[24] & 4 != 0,
+            meshcore: b[24] & 8 != 0,
             duty_percent: b[25],
             implicit_len: 0,
         };
@@ -331,7 +348,8 @@ impl core::fmt::Display for Settings {
         )?;
         let onoff = |b: bool| if b { "on" } else { "off" };
         write!(f, " announce={}", onoff(self.announce))?;
-        write!(f, " repeat={} transport={} duty=", onoff(self.repeat), onoff(self.transport))?;
+        write!(f, " repeat={} transport={}", onoff(self.repeat), onoff(self.transport))?;
+        write!(f, " meshcore={} duty=", onoff(self.meshcore))?;
         match self.duty_percent {
             0 => write!(f, "off")?,
             p => write!(f, "{}%", p)?,
@@ -409,6 +427,11 @@ mod tests {
         // RNodes' is longer than the minimum: we can hear them in any mode.
         let fast = Settings { bandwidth_hz: 500_000, ..s };
         assert_eq!((fast.tx_preamble(), fast.rx_preamble()), (16, 47));
+        // MeshCore's depends on the SF; with both on, the longer one is sent.
+        let m = Settings { meshcore: true, ..s };
+        assert_eq!((m.tx_preamble(), Settings { sf: 9, ..m }.tx_preamble()), (32, 16));
+        let both = Settings { transport: true, ..m };
+        assert_eq!((both.preambles(), both.tx_preamble(), both.rx_preamble()), ((24, 32), 32, 32));
         let unset = Settings { transport: true, ..Settings::UNCONFIGURED };
         assert_eq!((unset.tx_preamble(), unset.rx_preamble()), (16, 32));
     }
@@ -499,6 +522,9 @@ mod tests {
         let r = Settings { repeat: true, ..EU_NARROW };
         assert_eq!(Settings::from_bytes(&r.to_bytes()), Some(r));
         assert!(Settings { repeat: true, ..t }.validate().is_err());
+        let m = Settings { meshcore: true, ..t };
+        assert_eq!(Settings::from_bytes(&m.to_bytes()), Some(m));
+        assert!(Settings { repeat: true, transport: false, ..m }.validate().is_err());
         // Incomplete settings are never loaded.
         assert_eq!(Settings::from_bytes(&Settings::UNCONFIGURED.to_bytes()), None);
         assert_eq!(Settings::from_bytes(&[0xFF; 28]), None); // erased flash

@@ -13,6 +13,9 @@ and [lora-phy](https://github.com/lora-rs/lora-rs). One board, several jobs:
   RNode / Reticulum.
 - **Reticulum transport** (experimental, `reticulum transport on`): a standalone transport node with LoRa as its only
   interface. Learns paths from announces, answers path requests, forwards packets, links and proofs
+- **MeshCore repeater** (experimental, `set meshcore on`): forwards flooded and direct MeshCore packets and adverts
+  itself. Can run together with Reticulum transport, if both networks use the same radio settings (see
+  [MeshCore repeater](#meshcore-repeater))
 
 Built mainly for unattended solar nodes: low-battery cutoff with automatic recovery, a
 hardware watchdog, a duty-cycle limit and periodic announces.
@@ -105,6 +108,18 @@ frame ─►│ CRC ok? ─► seen in last 60 s? ─► queue (FIFO) │
 - If the radio reports a preamble, the repeater waits for the frame to finish before
   transmitting over it.
 
+## MeshCore repeater
+
+Unlike repeat mode it reads the packets' routing part: it adds its id to the path of flooded ones, and forwards direct
+ones only if it's next on their path. Limits and waits are those of MeshCore's own repeater with its default settings.
+
+- It uses the board's Reticulum identity, whose Ed25519 key is its MeshCore key (`info` shows it).
+- It adverts itself to its neighbours 60 s after boot and every 2 hours, and to the whole mesh every 47 hours.
+- Adverts carry the time, which the board only learns from an allowed Reticulum contact (see `reticulum allow`). Until
+  then, apps that already know it ignore its adverts after a reboot. Forwarding doesn't need the time.
+- With Reticulum on the same channel, one of its frames may rarely be taken for a MeshCore packet and sent on.
+- Missing: remote administration, regions (packets limited to one aren't forwarded), discovery requests.
+
 ## Features
 
 | | |
@@ -176,6 +191,7 @@ reset it; programs that clear them one at a time do.
 loratool-core/              portable no_std library
   src/node.rs               main loop: owns radio + board, listen → channel free → TX
   src/repeater.rs           blind repeater: dedup, forward or not
+  src/meshcore.rs           MeshCore repeater: packets, paths, adverts
   src/rns/                  Reticulum transport mode: packets, identities, announces, paths
   src/status.rs             status record for the host, short version for announces
   src/battery.rs            low-battery cutoff decisions
@@ -292,14 +308,15 @@ saved: ... repeat=on ... duty=5% ...
 | `bw <kHz>` | 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500 |
 | `sf <7..12>` / `cr <5..8>` | spreading factor / coding rate 4/5..4/8 |
 | `sync <byte>` | legacy sync word, e.g. `0x12` |
-| `preamble <n>` | preamble symbols the network uses: sent as is. When receiving the board expects at least 32, and at least what RNodes send, so shorter ones are fine too. Set it if your network uses more than that: a receiver that expects fewer than are sent can miss most frames. Default **16**. With `transport on` RNode's length is used instead |
+| `preamble <n>` | preamble symbols the network uses: sent as is. When receiving the board expects at least 32, and at least what RNodes send, so shorter ones are fine too. Set it if your network uses more than that: a receiver that expects fewer than are sent can miss most frames. Default **16**. With `transport on` RNode's length is used instead, with `meshcore on` MeshCore's, with both the longer one |
 | `power <dBm>` | -9..22 |
 | `repeat <on\|off>` | retransmit received frames (blind repeater); off = listen and log only. Default **off** |
+| `meshcore <on\|off>` | [MeshCore repeater](#meshcore-repeater), instead of `repeat` (experimental). Default **off** |
 | `duty <percent\|off>` | max share of each hour spent transmitting; frames over budget are dropped. Default **10%** (EU 869.4–869.65 MHz limit). `preset` sets the band's limit (values from Meshtastic's region table: EU 868/433 and TH 10%, US/AU/NZ/BR none): to use another, set `duty` after it |
-| `rxsleep <on\|off>` | save power: while idle the radio sleeps for as long as it can still catch a preamble of the length the network uses (`preamble`, or RNode's with `transport on`). Works only if that is long enough: with RNodes at SF8/250 kHz an RA-01SH sleeps almost half the time; boards whose radio has a TCXO (HT-RA62, Heltec) wake up too slowly for that and need faster settings, e.g. SF7/250 kHz. At slow settings there's little or no room. `info` tells if it's in use. Senders with a shorter preamble are missed, and so may be very weak ones. Not in RNode mode. Default **off** |
+| `rxsleep <on\|off>` | save power: while idle the radio sleeps for as long as it can still catch a preamble of the length the network uses (`preamble`, or RNode's with `transport on` and MeshCore's with `meshcore on`). Works only if that is long enough: with RNodes at SF8/250 kHz an RA-01SH sleeps almost half the time; boards whose radio has a TCXO (HT-RA62, Heltec) wake up too slowly for that and need faster settings, e.g. SF7/250 kHz. At slow settings there's little or no room. `info` tells if it's in use. Senders with a shorter preamble are missed, and so may be very weak ones. Not in RNode mode. Default **off** |
 
 **Known limit:** every `loratool.py` command, even `info`, briefly puts the board in KISS
-mode. Repeating, transport and announces pause, and frames arriving in that moment can be missed. Now and then is fine; don't poll a working repeater in a
+mode. Repeating, transport, MeshCore and announces pause, and frames arriving in that moment can be missed. Now and then is fine; don't poll a working repeater in a
 loop.
 
 ### Reticulum settings

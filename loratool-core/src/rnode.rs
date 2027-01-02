@@ -874,6 +874,11 @@ pub(crate) fn frames(packet: &[u8], random: u8, raw: bool) -> heapless::Vec<heap
     out
 }
 
+/// Can this be a frame made by [`frames`] (or an RNode)? Going by its header.
+pub(crate) fn is_frame(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|h| h & 0x0F & !FLAG_SPLIT == 0)
+}
+
 /// Time on air of a packet of `len` bytes, sent as [`frames`] does.
 pub(crate) fn airtime_ms(s: &Settings, len: usize) -> u64 {
     let frame = |data: usize| s.airtime_us(data as u32 + 1, s.tx_preamble());

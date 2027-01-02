@@ -54,13 +54,15 @@ pub(crate) static ALLOW_REPLY: Signal<CriticalSectionRawMutex, Result<lxmf_servi
 /// INFO data from the node: the status record (`status.rs` layout), the
 /// radio state (0 on, 1 off, 2 low battery, 3 failed, 4 on with `rxsleep`), radio errors since boot (u32
 /// LE) and airtime used in the last hour, ms (u32 LE, what the duty-cycle
-/// limit counts); the version string goes here when replying; then, only in
-/// transport mode, a 0 byte, the transport id, the number of paths and
-/// links (u8 each) and packets forwarded (u32 LE).
+/// limit counts); the version string goes here when replying; then, in
+/// transport or MeshCore mode, a 0 byte and [`ModeInfo`].
 pub(crate) const INFO_LEN: usize = crate::status::LEN + 1 + 4 + 4;
-pub(crate) const TRANSPORT_INFO_LEN: usize = 1 + crate::rns::HASH_LEN + 1 + 1 + 4;
-pub(crate) type TransportInfo = [u8; TRANSPORT_INFO_LEN];
-pub(crate) static INFO_REPLY: Signal<CriticalSectionRawMutex, ([u8; INFO_LEN], Option<TransportInfo>)> =
+/// Only for the modes that are on. Transport: id, number of paths and links
+/// (u8 each), packets forwarded (u32 LE). MeshCore: public key (zeros: ours
+/// can't be used there), packets forwarded (u32 LE).
+pub(crate) const MODE_INFO_MAX: usize = (crate::rns::HASH_LEN + 1 + 1 + 4) + (32 + 4);
+pub(crate) type ModeInfo = heapless::Vec<u8, MODE_INFO_MAX>;
+pub(crate) static INFO_REPLY: Signal<CriticalSectionRawMutex, ([u8; INFO_LEN], ModeInfo)> =
     Signal::new();
 
 /// KISS input from the host. One per link (serial port, Bluetooth connection).
@@ -127,12 +129,13 @@ impl Input {
                 HostAction::HwInfo => {
                     INFO_REPLY.reset();
                     REQUESTS.send(Request::Info).await;
-                    let mut data: heapless::Vec<u8, { INFO_LEN + 16 + TRANSPORT_INFO_LEN }> = heapless::Vec::new();
-                    let (info, transport) = INFO_REPLY.wait().await;
+                    let mut data: heapless::Vec<u8, { INFO_LEN + 16 + 1 + MODE_INFO_MAX }> = heapless::Vec::new();
+                    let (info, modes) = INFO_REPLY.wait().await;
                     let _ = data.extend_from_slice(&info);
                     let _ = data.extend_from_slice(crate::VERSION.as_bytes());
-                    if let Some(t) = transport {
-                        let _ = data.extend_from_slice(&t);
+                    if !modes.is_empty() {
+                        let _ = data.push(0);
+                        let _ = data.extend_from_slice(&modes);
                     }
                     rnode::hw_reply_data(rnode::HW_INFO, &data).await;
                 }

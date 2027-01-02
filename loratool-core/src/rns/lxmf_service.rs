@@ -348,7 +348,8 @@ impl LxmfService {
         Some(out)
     }
 
-    fn time(&self, now: Instant) -> Option<u64> {
+    /// The time (unix s), once a contact told us.
+    pub(crate) fn time(&self, now: Instant) -> Option<u64> {
         self.clock.map(|(t, at)| t + now.saturating_duration_since(at).as_secs())
     }
 
